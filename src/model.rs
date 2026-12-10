@@ -1,0 +1,334 @@
+//! 插件与地图界面共用的多语言数据契约；源码锚点保留版本证据。
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+pub fn stable_id(prefix: &str, value: &str) -> String {
+    format!("{prefix}-{:x}", Sha256::digest(value.as_bytes()))
+}
+pub fn content_hash(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Position {
+    pub line: u32,
+    pub character: u32,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRange {
+    pub start: Position,
+    pub end: Position,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageIdentity {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// 优先保留 Cargo 的真实来源标识；相同版本号不能证明来自同一个包源。
+    pub source: String,
+    #[serde(default)]
+    pub checksum: Option<String>,
+    #[serde(default)]
+    pub manifest_path: String,
+    #[serde(default)]
+    pub workspace: bool,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceAnchor {
+    pub project_id: String,
+    pub package: PackageIdentity,
+    pub snapshot_id: String,
+    /// 项目代码用项目相对路径；已解析的外部包保留真实源码路径。
+    pub path: String,
+    pub symbol: String,
+    pub kind: String,
+    pub range: SourceRange,
+    pub content_hash: String,
+    pub excerpt: String,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    #[serde(default)]
+    pub unsaved: bool,
+    #[serde(default)]
+    pub analysis_config: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphNode {
+    pub id: String,
+    pub name: String,
+    pub qualified_name: String,
+    /// project | package | target | module | file | struct | enum | union | trait | impl | function | method | constant | type | macro
+    pub kind: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub package_id: String,
+    #[serde(default)]
+    pub source: Option<SourceAnchor>,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub documentation: String,
+    #[serde(default)]
+    pub external: bool,
+    #[serde(default)]
+    pub entry_point: bool,
+    #[serde(default)]
+    pub conditions: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEdge {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    /// contains | declares-dependency | resolves-dependency | calls | references | implements | uses-type
+    pub kind: String,
+    /// confirmed 表示证据已确认；candidate 仅为候选，语法扫描不能假报已解析的动态调用。
+    pub confidence: String,
+    pub evidence: String,
+    #[serde(default)]
+    pub source: Option<SourceAnchor>,
+    #[serde(default)]
+    pub conditions: Vec<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Coverage {
+    pub files_discovered: usize,
+    pub files_analyzed: usize,
+    pub truncated: bool,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInfo {
+    pub id: String,
+    pub root: String,
+    pub name: String,
+    pub language: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AnalysisConfig {
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub max_nodes: usize,
+    pub features: Vec<String>,
+    pub target: String,
+    pub exclude: Vec<String>,
+    pub use_cargo_metadata: bool,
+}
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            max_files: 800,
+            max_file_bytes: 512 * 1024,
+            max_nodes: 6000,
+            features: vec![],
+            target: String::new(),
+            exclude: vec![
+                ".atlas".into(),
+                ".git".into(),
+                "target".into(),
+                "node_modules".into(),
+            ],
+            use_cargo_metadata: false,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Graph {
+    pub schema_version: u32,
+    pub snapshot_id: String,
+    pub project: ProjectInfo,
+    pub config: AnalysisConfig,
+    pub packages: Vec<PackageIdentity>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub coverage: Coverage,
+}
+#[derive(Clone, Debug, Default)]
+pub struct InputFile {
+    pub path: String,
+    pub text: String,
+    pub unsaved: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct ProjectInput {
+    pub root: String,
+    pub project_id: String,
+    pub files: Vec<InputFile>,
+    pub cargo_metadata: Option<String>,
+    pub git_commit: Option<String>,
+    pub config: AnalysisConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiConfig {
+    /// host-agent（默认）、compatible-api 或 disabled；不能在失败后悄悄切换模型后端。
+    pub mode: String,
+    pub provider_id: String,
+    pub endpoint: String,
+    pub model: String,
+    pub secret_name: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AtlasConfig {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub analysis: AnalysisConfig,
+    pub ai: AiConfig,
+}
+impl Default for AtlasConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            project_id: String::new(),
+            analysis: AnalysisConfig::default(),
+            ai: AiConfig {
+                mode: "host-agent".into(),
+                secret_name: "atlas-model-key".into(),
+                ..Default::default()
+            },
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteRevision {
+    pub id: String,
+    pub body: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub origin: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteBinding {
+    pub id: String,
+    pub anchor: SourceAnchor,
+    pub revision_id: String,
+    #[serde(default)]
+    pub migrated_from: Option<String>,
+    pub confirmed_at: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Note {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    /// library-source | project-usage
+    pub scope: String,
+    pub status: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub revisions: Vec<NoteRevision>,
+    pub bindings: Vec<NoteBinding>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingRecord {
+    pub id: String,
+    pub title: String,
+    pub question: String,
+    pub anchors: Vec<SourceAnchor>,
+    pub summary: String,
+    #[serde(default)]
+    pub candidate_changes: Vec<String>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub verification_clues: Vec<String>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisRecord {
+    pub id: String,
+    pub request_id: String,
+    pub kind: String,
+    pub title: String,
+    pub markdown: String,
+    pub anchors: Vec<SourceAnchor>,
+    pub graph_snapshot_id: String,
+    pub origin: String,
+    /// draft | saved | historical
+    pub status: String,
+    pub created_at: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRequest {
+    pub id: String,
+    pub project_id: String,
+    pub kind: String,
+    pub question: String,
+    pub graph_snapshot_id: String,
+    pub anchors: Vec<SourceAnchor>,
+    /// pending | handed-off | streaming | completed | cancelled | failed
+    pub status: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub result_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewState {
+    pub selected_node: Option<String>,
+    pub focused_node: Option<String>,
+    pub expanded: Vec<String>,
+    pub pinned: Vec<String>,
+    pub hidden: Vec<String>,
+    pub path: Vec<String>,
+    pub filters: Vec<String>,
+    pub query: String,
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+    pub tab: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceData {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub config: AtlasConfig,
+    pub notes: Vec<Note>,
+    pub readings: Vec<ReadingRecord>,
+    pub analyses: Vec<AnalysisRecord>,
+    pub requests: Vec<AiRequest>,
+    pub view: ViewState,
+}

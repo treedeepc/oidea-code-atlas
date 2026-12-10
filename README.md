@@ -1,33 +1,127 @@
-# Atlas
+# TreeDeep Atlas
 
-An OpenIDEA plugin.
+**用于读懂真实项目的源码阅读工作区。** 以项目地图建立方向感，沿源码关系阅读具体实现，保存与源码版本绑定的学习笔记，并通过 AI 辅助解释架构、设计模式与开发维护问题。
 
-```sh
-cargo test                       # logic, against the SDK's mock host
-openidea-plugin build            # → dist/plugin.wasm, validated like an install
-openidea-plugin link             # load this folder in the IDE (Settings › Plugins)
-```
+公共模型面向多语言，当前实现以 **Rust** 为范围。收费、商业许可、激活、代码加密和项目数据加密均不属于第一版。
 
-`plugin.toml` declares the commands, so they appear in Find Action before the
-code is loaded, and the capabilities the code needs. `src/lib.rs` implements
-them with the `openidea-plugin` SDK.
+## 使用流程
 
-**官方参考文档：**
-https://openidea.sh/zh/plugins/quickstart
-https://openidea.sh/zh/plugins/architecture
-https://openidea.sh/zh/plugins/manifest
-https://openidea.sh/zh/plugins/capabilities
-https://openidea.sh/zh/plugins/lifecycle
-https://openidea.sh/zh/plugins/guides/commands
-https://openidea.sh/zh/plugins/guides/language-features
-https://openidea.sh/zh/plugins/guides/diagnostics
-https://openidea.sh/zh/plugins/guides/views
-https://openidea.sh/zh/plugins/guides/file-actions
-https://openidea.sh/zh/plugins/guides/run-targets
-https://openidea.sh/zh/plugins/guides/indexing
-https://openidea.sh/zh/plugins/guides/database
-https://openidea.sh/zh/plugins/guides/mcp
-https://openidea.sh/zh/plugins/testing
-https://openidea.sh/zh/plugins/publishing/packaging
-https://openidea.sh/zh/plugins/publishing/marketplace
-https://openidea.sh/zh/plugins/publishing/self-hosted
+1. 在 OpenIDEA 中打开 Rust 项目，执行 **Atlas：打开源码阅读工作区**。
+2. 点击“分析项目”，查看总览、入口与分析边界。
+3. 在“地图探索”中搜索符号，展开模块、聚焦节点、查看上下游或加入阅读路径。
+4. 从右栏查看源码、打开编辑器位置，或请求解释、架构分析、模式分析与随读学习。
+5. 给节点添加笔记，将路径整理成开发/维护阅读摘要；保存视图后可恢复阅读位置。
+6. 通过导出保留可迁移的完整阅读成果，或显式导入其它项目的成果。
+
+地图操作：Mac 触控板双指上下左右滑动用于平移，捏合用于缩放；Ctrl / Command 加滚动也可缩放。默认使用紧凑分层与依赖网格布局，大图先呈现选中范围的关联，可开启“全部连线”。布局升级首次适应画布，同时保留选择与阅读路径。
+
+本地联调可运行 `openidea-plugin link .`，随后在 OpenIDEA 的设置 → 插件中加载变更；`openidea-plugin links` 可核对链接目录。
+
+插件不会使用演示节点冒充当前项目。未发现源码、权限不足、语言服务不可用、分析被截断或旧源码已变化时，界面应呈现对应状态。
+
+## 地图与 Rust 分析
+
+使用 syn 解析包、构建目标、模块、类型、trait、impl、函数/方法、常量与宏等结构。Cargo 清单和锁文件用于发现依赖；用户明确启用 Cargo metadata 后，可以使用本机已缓存的解析信息补充准确包身份和依赖关系。
+
+结构包含、元数据确认的依赖与语言服务返回的关系保留证据；仅靠语法得到的调用或实现关系标为候选。动态派发、复杂宏、条件编译及未发现文件的缺口明确记录，不把静态结构图描述为完整运行时调用图。
+
+第三方依赖默认折叠。其内部源码只在具备来源信息且宿主允许读取对应 Cargo 缓存时按需加载；外部源码在 Atlas 内预览，宿主原生编辑器能否打开仍受宿主项目边界限制。
+
+图数据、源码摘录、查询结果与消息传输有容量上限。较大项目优先局部阅读，覆盖信息说明未分析或截断的范围。
+
+## 笔记与项目数据
+
+所有项目配置和学习成果保存在当前被阅读项目根的 .atlas/ 中；浏览外部库不会改变保存目录。默认生成 .atlas/.gitignore，避免将私人阅读记录和缓存自动提交。
+
+笔记同时保留正文修订、源码来源、版本、内容指纹及摘录。源码变更后，需要明确确认迁移；旧绑定和旧正文继续保留。相同包名/版本但不同来源不会自动匹配。库源码学习笔记可以在显式导入后按精确来源复用，项目使用笔记保留原项目语境。
+
+保存使用版本清单和不可变记录。过期修订、损坏数据和写入失败会报错并保留已有成果。宿主没有跨文件事务与跨进程锁，多窗口同时编辑同一份项目数据仍需避免。
+
+详细格式、容量和恢复行为见 [项目数据格式与恢复](docs/storage-format.md)。
+
+## AI 接入
+
+| 模式 | 配置 | 行为 |
+| --- | --- | --- |
+| 宿主 Agent 协作 | 在设置中填写宿主已配置的 Agent provider ID | 创建带源码上下文的待发送任务；用户在宿主发送，Agent 可通过 Atlas MCP 工具读取指定上下文、提交结构化分析草稿 |
+| 兼容 API | 明确填写完整 chat/completions 端点、模型和密钥 | 使用公开 HTTP/SSE 接口，将增量结果与最终分析回传 Atlas |
+| 停用 | 选择 disabled | 保留本地地图、源码阅读、笔记和记录能力 |
+
+宿主公开接口创建的是待发送任务，不代表模型已经开始执行。Atlas 的取消操作会阻止继续接收该请求的结果，不会假称已经取消宿主 Agent 自身的任务。
+
+兼容 API 密钥使用宿主秘密服务，.atlas/ 中只保存秘密名称。后端不会在失败后自动切换，也不会自动选择用户未配置的模型。源码在用户主动发起相应 AI 操作后才进入该后端的上下文。
+
+AI 结果保留项目、请求、图快照和来源引用。过期、取消、未知引用以及冲突的重复结果不会覆盖已有分析。架构和设计模式解释属于需要结合源码复核的分析，不保证还原作者全部意图。
+
+## 开发与验证
+
+依赖 Rust、wasm32-wasip2 构建目标及与 OpenIDEA 对应的 openidea-plugin CLI。当前 Cargo.lock 锁定 v0.1.59 SDK，插件要求公开 API 1.22 及以上的兼容宿主。
+
+~~~sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+bun test tests/ui-core.test.js
+openidea-plugin build
+openidea-plugin check
+openidea-plugin pack --out dist/treedeep.atlas-0.1.0.oiplugin
+~~~
+
+只读分析真实项目：
+
+~~~sh
+cargo run --locked --example inspect -- /path/to/rust-project
+~~~
+
+该入口不会写入被检查项目，也不会运行项目代码或调用模型。带 --graph 时向标准输出完整图 JSON，供开发期验收使用。
+
+目录分工：
+
+| 目录/文件 | 职责 |
+| --- | --- |
+| src/analysis/ | Rust 与 Cargo 结构分析、来源范围和覆盖信息 |
+| src/model.rs | 多语言关系图与版本化阅读数据契约 |
+| src/notes.rs | 笔记修订、同源判断和显式迁移 |
+| src/store.rs | .atlas/ 版本清单、记录校验、导入与导出 |
+| src/bridge.rs | 宿主项目/编辑器/语义能力与网页消息桥 |
+| src/ai.rs、src/ai/ | AI 上下文、流式接入与 MCP Schema |
+| web/ | 无 CDN 的静态地图阅读界面 |
+| tests/、examples/ | 开发验证，不作为运行依赖 |
+| docs/ | 设计、实施和验收记录 |
+
+核心逻辑使用中文注释说明设计原因、版本身份、权限边界与失败恢复。测试和示例属于源码仓库；安装包应只包含运行所需 WASM、静态资源、Schema、图标和说明文件。
+
+第三方依赖声明与原始许可文本随包保存在 [third-party-notices.txt](web/third-party-notices.txt)。
+
+## 文档
+
+- [产品与架构设计](docs/atlas-design.md)
+- [V1 实现计划](docs/implementation-v1.md)
+- [项目数据格式与恢复](docs/storage-format.md)
+- [版本说明](CHANGELOG.md)
+
+作者：TreeDeep
+
+邮箱：shushen@treedeep.cn
+
+官网：[https://treedeep.cn](https://treedeep.cn)
+
+## 官方参考文档
+
+- [quickstart](https://openidea.sh/zh/plugins/quickstart)
+- [architecture](https://openidea.sh/zh/plugins/architecture)
+- [manifest](https://openidea.sh/zh/plugins/manifest)
+- [capabilities](https://openidea.sh/zh/plugins/capabilities)
+- [lifecycle](https://openidea.sh/zh/plugins/lifecycle)
+- [commands](https://openidea.sh/zh/plugins/guides/commands)
+- [language-features](https://openidea.sh/zh/plugins/guides/language-features)
+- [diagnostics](https://openidea.sh/zh/plugins/guides/diagnostics)
+- [views](https://openidea.sh/zh/plugins/guides/views)
+- [file-actions](https://openidea.sh/zh/plugins/guides/file-actions)
+- [run-targets](https://openidea.sh/zh/plugins/guides/run-targets)
+- [indexing](https://openidea.sh/zh/plugins/guides/indexing)
+- [database](https://openidea.sh/zh/plugins/guides/database)
+- [mcp](https://openidea.sh/zh/plugins/guides/mcp)
+- [testing](https://openidea.sh/zh/plugins/testing)
+- [packaging](https://openidea.sh/zh/plugins/publishing/packaging)
+- [marketplace](https://openidea.sh/zh/plugins/publishing/marketplace)
+- [self-hosted](https://openidea.sh/zh/plugins/publishing/self-hosted)

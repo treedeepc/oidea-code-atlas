@@ -1,54 +1,69 @@
-//! Atlas: an OpenIDEA plugin.
+//! TreeDeep Atlas：版本绑定的 Rust 源码阅读工作区。
+pub mod ai;
+pub mod analysis;
+pub mod bridge;
+pub mod model;
+pub mod notes;
+pub mod store;
 
-use openidea_plugin::{Error, Invocation, NotificationLevel, Plugin, host, register_plugin};
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::{Context, Error, Event, Invocation, McpProvider, Plugin, register_plugin};
 
 #[derive(Default)]
 pub struct Main {
-    greetings: u32,
+    bridge: bridge::AtlasBridge,
 }
 
 impl Plugin for Main {
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        match id {
-            "say-hello" => {
-                // Instance state lasts until the plugin is idle for a while;
-                // keep what must survive in `host::storage`.
-                self.greetings += 1;
-                let body = format!("Hello #{} from Atlas!", self.greetings);
-                host::notify(NotificationLevel::Info, "Atlas", &body);
-                Ok(None)
-            }
-            "line-count" => {
-                let editor = ctx.editor().ok_or("no file is open")?;
-                let text = editor.document()?.text;
-                Ok(Some(format!("{} lines in {}", text.lines().count(), editor.path())))
-            }
-            _ => Err(format!("unknown command {id}").into()),
+    fn activate(&mut self, context: &Context) -> Result<(), Error> {
+        self.bridge.activate(context)
+    }
+    fn deactivate(&mut self) {
+        self.bridge.deactivate();
+    }
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        _arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        self.bridge.command(id, ctx)
+    }
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        self.bridge.events(events, ctx);
+    }
+}
+
+impl Views for Main {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        _ctx: &Invocation,
+    ) -> Result<View, Error> {
+        if view != bridge::VIEW_ID {
+            return Err(Error::NotFound(format!("view {view}")));
+        }
+        // 正式网页由 manifest 的 web 字段加载；保留声明式回退，避免伪造静态演示数据。
+        Ok(View::message("TreeDeep Atlas 正在加载源码阅读工作区。"))
+    }
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != bridge::VIEW_ID {
+            return Err(Error::NotFound(format!("view {view}")));
+        }
+        match event {
+            ViewEvent::Message(message) => self.bridge.handle_message(&message, ctx),
+            ViewEvent::Button(id) => self.bridge.command(&id, ctx).map(|_| ()),
+            _ => Ok(()),
         }
     }
 }
 
-register_plugin!(Main);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use openidea_plugin::mock::MockHost;
-
-    #[test]
-    fn says_hello() {
-        let host = MockHost::install();
-        let mut plugin = Main::default();
-        plugin.run_command("say-hello", &host.invocation(), None).unwrap();
-        plugin.run_command("say-hello", &host.invocation(), None).unwrap();
-        assert_eq!(host.notifications()[1].body, "Hello #2 from Atlas!");
-    }
-
-    #[test]
-    fn counts_lines() {
-        let host = MockHost::install();
-        host.open_editor("/project/src/main.rs", "rust", "fn main() {\n}\n", &[]);
-        let out = Main::default().run_command("line-count", &host.invocation(), None).unwrap();
-        assert_eq!(out.as_deref(), Some("2 lines in /project/src/main.rs"));
+impl McpProvider for Main {
+    fn call(&mut self, tool: &str, arguments: &str, ctx: &Invocation) -> Result<String, Error> {
+        self.bridge.mcp(tool, arguments, ctx)
     }
 }
+
+// v0.1.59 的真实 SDK 可组合这些导出；Wasm 编译会校验所有相关 trait 约束。
+register_plugin!(Main, views, mcp);

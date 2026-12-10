@@ -1,0 +1,1410 @@
+import {
+  NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, canUpdateRequest,
+  text, array, clamp, shortHash, label, lines, prettyTime, currentProject, snapshot,
+  normalizeWorkspace, normalizeGraph, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent,
+  visibleGraph, layoutGraph, shortestPath, findNode, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
+  relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
+  viewForSave, restoreView, collectAnchors, validateBundle, RequestGate
+} from "./atlas-core.js";
+import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
+
+const $ = id => document.getElementById(id);
+const $$ = selector => [...document.querySelectorAll(selector)];
+const host = window.openidea;
+const connected = Boolean(host && typeof host.postMessage === "function" && typeof host.onMessage === "function");
+const gate = new RequestGate();
+const transport = new ChunkAssembler();
+let state = { graph: null, workspace: normalizeWorkspace(null), projectRoot: "", status: connected ? "loading" : "disconnected", warnings: [], capabilities: {} };
+let view = restoreView(null, null);
+let graphIndex = indexGraph(null);
+const ui = {
+  tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true,
+  direction: null, focusHistory: [], detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null,
+  layout: null, visible: null, listOverride: null, flowIndex: -1, activeNoteId: null,
+  noteDrafts: new Map(), notePreferences: new Map(), readingDrafts: new Map(), reading: null,
+  requestStreams: new Map(), pending: new Set(), timers: new Map(), initialProject: null, commandSelection: null,
+  viewDirty: false, settingsDirty: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null
+};
+const now = () => new Date().toISOString();
+const uid = prefix => prefix + "-" + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+const selectedNode = () => graphIndex.nodes.get(view.selectedNode) || null;
+const revision = () => state.workspace.revision;
+const isBusy = type => [...ui.pending].some(id => gate.get(id)?.type === type);
+
+// 所有项目文本、源码和模型输出都走 textContent；禁止将其拼成 HTML 或 SVG 标记。
+function element(tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (value != null) node.textContent = text(value);
+  return node;
+}
+function svgElement(tag, attributes = {}, value) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, val] of Object.entries(attributes)) node.setAttribute(key, text(val));
+  if (value != null) node.textContent = text(value);
+  return node;
+}
+function button(value, className, action, title) {
+  const node = element("button", className, value);
+  node.type = "button";
+  if (title) node.title = title;
+  node.addEventListener("click", action);
+  return node;
+}
+function showBanner(message, kind = "") {
+  $("banner").hidden = !message;
+  $("banner").className = "banner " + kind;
+  $("banner-text").textContent = message;
+}
+function toast(message, kind = "") {
+  clearTimeout(ui.toastTimer);
+  $("toast-region").replaceChildren(element("div", "toast " + kind, message));
+  ui.toastTimer = setTimeout(() => $("toast-region").replaceChildren(), kind === "error" ? 7000 : 4500);
+}
+function errorMessage(error) { return text(error?.message || error || "操作未完成"); }
+
+function send(type, payload = {}, meta = {}) {
+  if (!connected) { showBanner("尚未连接宿主。请在 OpenIDEA 的 Atlas 工具窗口中打开此页面。", "warning"); return null; }
+  payload = boundPayload(type, state, payload);
+  const requestId = gate.begin(type, state, payload);
+  Object.assign(gate.get(requestId), meta);
+  ui.pending.add(requestId);
+  try {
+    // 正式宿主桥接收字符串。请求 ID 仅关联 UI 状态，项目和源码归属仍由两端分别校验。
+    const messages = encodeTransport({ requestId, type, payload }, currentProject(state), uid("transfer"));
+    for (const message of messages) host.postMessage(message);
+    ui.timers.set(requestId, setTimeout(() => {
+      if (!ui.pending.has(requestId)) return;
+      ui.pending.delete(requestId);
+      renderStatus();
+      toast("宿主尚未完成「" + (type === "refresh" ? "分析项目" : type) + "」。输入已保留，可稍后重试。", "error");
+    }, type === "ai-request" ? 120000 : 45000));
+    renderStatus();
+    return requestId;
+  } catch (error) {
+    gate.finish(requestId); ui.pending.delete(requestId);
+    showBanner("无法发送请求：" + errorMessage(error), "error");
+    renderStatus();
+    return null;
+  }
+}
+function finishRequest(id) {
+  ui.pending.delete(id);
+  clearTimeout(ui.timers.get(id));
+  ui.timers.delete(id);
+  return gate.finish(id);
+}
+function responseHasState(data) { return data && data.workspace && Object.hasOwn(data, "graph"); }
+async function receive(raw) {
+  let message;
+  try { message = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return; }
+  if (message?.type === "transport-chunk") {
+    const assembled = transport.push(message);
+    if (assembled) return receive(assembled);
+    return;
+  }
+  const entry = gate.get(message?.requestId);
+  // 切换节点、项目或源码快照之后，旧响应不得覆盖当前阅读栏或保存状态。
+  const checked = responseHasState(message?.data) ? { ...message, type: "state" } : message;
+  if (!gate.accepts(checked, state, view.selectedNode)) {
+    if (message?.requestId) finishRequest(message.requestId);
+    renderStatus();
+    return;
+  }
+  if (message.type === "progress") { receiveProgress(message.data || {}); return; }
+  if (message.ok === false || message.error) {
+    finishRequest(message.requestId);
+    const code = text(message.error?.code || "HOST_ERROR");
+    const explanation = text(message.error?.message || "宿主未完成请求");
+    showBanner(explanation + " [" + code + "]", "error");
+    ui.lastErrorType = entry?.type || message.type;
+    if (entry?.type === "select-node") { ui.sourceLoading = false; ui.sourceError = explanation; renderSource(); }
+    if (entry?.type === "import") $("import-status").textContent = explanation;
+    if (entry?.type === "save-config" || entry?.type === "set-secret") $("settings-status").textContent = explanation;
+    renderStatus();
+    return;
+  }
+  const data = message.data || {};
+  if (entry?.type && ui.lastErrorType === entry.type) { showBanner(""); ui.lastErrorType = null; }
+  if (responseHasState(data)) {
+    acceptState(data, entry);
+    if (message.requestId) finishRequest(message.requestId);
+    renderStatus();
+    return;
+  }
+  switch (entry?.type || message.type) {
+    case "select-node":
+      if (!entry && data.node) { ui.commandSelection = data; applyCommandSelection(); }
+      if (data.node?.id === view.selectedNode) {
+        ui.detail = data; ui.sourceLoading = false; ui.sourceError = "";
+        renderInspector();
+      }
+      break;
+    case "ai-request":
+      if (data.request) mergeRequest(data.request);
+      if (data.analysis) mergeAnalysis(data.analysis);
+      toast(data.delivery === "host-prefill" ? "已预填宿主 Agent；等待明确执行和 Atlas 结果回写。" : "AI 请求已提交，结果会绑定本次源码快照。");
+      renderAnalysis();
+      break;
+    case "ai-cancel":
+      if (data.request) mergeRequest(data.request);
+      else {
+        const request = state.workspace.requests.find(r => r.id === entry?.payload.requestId);
+        if (request) request.status = "cancelled";
+      }
+      toast("已停止 Atlas 接收此请求。宿主会话或远端生成不一定同步中止。");
+      renderAnalysis();
+      break;
+    case "export":
+      if (typeof data.content === "string") await saveExport(data);
+      else toast("宿主未返回导出内容；请检查默认导出目录。", "error");
+      break;
+    case "open-source": toast("已请求在宿主编辑器中打开源码。"); break;
+    case "set-secret":
+      $("config-secret-value").value = "";
+      $("settings-status").textContent = "密钥已存入宿主秘密服务。";
+      toast("密钥已保存到宿主秘密服务。"); break;
+    case "semantic": toast(data.message || "语义关系已请求。"); break;
+    default: break;
+  }
+  if (message.requestId) finishRequest(message.requestId);
+  renderStatus();
+}
+function mergeRequest(request) {
+  if (request.projectId !== currentProject(state)) return;
+  const list = state.workspace.requests;
+  const index = list.findIndex(item => item.id === request.id);
+  if (index >= 0) { if (canUpdateRequest(list[index], request)) list[index] = request; } else list.push(request);
+}
+function mergeAnalysis(analysis) {
+  if (analysis.graphSnapshotId !== snapshot(state) ||
+    state.workspace.requests.some(request => request.id === analysis.requestId && request.status === "cancelled")) return;
+  const list = state.workspace.analyses;
+  const index = list.findIndex(item => item.id === analysis.id);
+  if (index >= 0) list[index] = analysis; else list.push(analysis);
+}
+function receiveProgress(data) {
+  if (data.saved === false) {
+    showBanner(data.message || "AI 请求状态尚未写入项目，请检查保存错误后重试。", "warning");
+    ui.lastErrorType = "ai-state-unsaved";
+  }
+  if (data.request && state.workspace.requests.some(request => request.id === data.request.id && request.status === "cancelled")) return;
+  if (data.request) mergeRequest(data.request);
+  if (data.analysis) mergeAnalysis(data.analysis);
+  if (data.delta && data.request?.id) {
+    const previous = ui.requestStreams.get(data.request.id) || "";
+    ui.requestStreams.set(data.request.id, (previous + text(data.delta)).slice(-512000));
+  }
+  if (data.message) $("footer-coverage").textContent = text(data.message);
+  renderAnalysis(); renderStatus();
+}
+function acceptState(data, entry) {
+  const previousProject = currentProject(state);
+  const previousSnapshot = snapshot(state);
+  const layoutAnchorId = ui.layoutAnchorId || view.selectedNode;
+  const previousPosition = ui.layout?.positions.get(layoutAnchorId);
+  const previousScreen = previousPosition ? { x: previousPosition.x * view.zoom + view.panX, y: previousPosition.y * view.zoom + view.panY } : null;
+  const incoming = { ...data, graph: normalizeGraph(data.graph), workspace: normalizeWorkspace(data.workspace),
+    warnings: array(data.warnings), capabilities: data.capabilities || {}, projectRoot: text(data.projectRoot) };
+  const nextProject = currentProject(incoming);
+  const projectChanged = previousProject !== nextProject || state.projectRoot !== incoming.projectRoot;
+  if (projectChanged && ui.reading?.dirty) ui.readingDrafts.set(ui.reading.projectId + ":" + ui.reading.id, ui.reading);
+  state = incoming;
+  graphIndex = indexGraph(state.graph);
+  if (projectChanged || ui.initialProject === null) {
+    transport.clear();
+    ui.initialProject = nextProject;
+    ui.settingsDirty = false;
+    $("config-secret-value").value = "";
+    for (const dialog of $$("dialog[open]")) dialog.close();
+    view = restoreView(state.workspace.view, state.graph);
+    ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "overview";
+    readFiltersFromView();
+    ui.detail = null; ui.focusHistory = []; ui.activeNoteId = null;
+    ui.reading = null; ui.viewDirty = false; ui.sourceError = "";
+    ui.requestStreams.clear();
+    // 旧布局的坐标无法直接用于分区网格；首次恢复只适应画布，保留选择、路径和筛选。
+    ui.fitPending = !state.workspace.view?.zoom || !array(state.workspace.view?.filters).includes("layout:compact-v2");
+    createReading(false);
+    if (previousProject && projectChanged) showBanner("已切换项目。上一项目的未保存草稿仍保留在当前页面内存中。");
+  } else if (previousSnapshot !== snapshot(state)) {
+    // 新图沿用仍存在的节点 ID；草稿保留旧锚点，必须经显式确认才可改绑。
+    view = restoreView(view, state.graph);
+    ui.detail = null; ui.sourceError = "";
+    if (ui.viewDirty) toast("源码快照已更新；阅读视角保留，笔记版本需要重新核对。");
+  }
+  if (entry?.type === "save-note") acknowledgeNoteSave(entry);
+  if (entry?.type === "save-reading") {
+    const draft = ui.readingDrafts.get(entry.readingKey);
+    if (draft && readingFingerprint(draft) === entry.fingerprint) {
+      draft.dirty = false; draft.updatedAt = entry.payload.record.updatedAt;
+    }
+  }
+  if (entry?.type === "migrate-note") {
+    const draft = ui.noteDrafts.get(entry.draftKey);
+    if (draft && sameAnchor(entry.anchor, selectedNode()?.source)) draft.anchor = entry.anchor;
+    $("migration-dialog").close();
+    toast("新增了当前版本绑定，旧版本与历史修订已保留。");
+  }
+  if (entry?.type === "save-config") {
+    if (configFingerprint(readConfigForm()) === entry.fingerprint) {
+      ui.settingsDirty = false; $("settings-dialog").close();
+    }
+    toast("项目配置已保存；模型不会自动调用。");
+  }
+  if (entry?.type === "save-view") {
+    const unchanged = JSON.stringify(viewForSave(view, ui.tab)) === entry.fingerprint;
+    if (unchanged) ui.viewDirty = false;
+    toast(unchanged ? "当前视图与阅读路径已保存。" : "提交时的视图已保存；之后的视角变化仍未保存。");
+  }
+  if (entry?.type === "save-note") toast("笔记修订已保存，版本来源保持可追溯。");
+  if (entry?.type === "save-reading") toast("阅读记录已保存。");
+  if (entry?.type === "import") {
+    $("import-dialog").close(); $("import-status").textContent = "";
+    const report = data.importReport;
+    if (report) {
+      const message = "已导入 " + report.imported + " 项，跳过 " + report.skipped + " 项，保留 " + report.conflicts + " 项冲突副本。";
+      toast(message);
+      if (report.conflicts || report.warnings?.length) showBanner(message + " " + array(report.warnings).join("；"), "warning");
+    } else toast("导入已合并。");
+  }
+  if (state.status === "stale") showBanner("当前地图来自较早的源码快照。请重新分析，再核对版本绑定。", "warning");
+  else if (state.status === "error") showBanner(state.warnings.join("；") || "项目分析未完成。已有记录仍可阅读。", "error");
+  else if (entry?.type === "refresh" || entry?.type === "ready") showBanner("");
+  applyCommandSelection();
+  renderAll();
+  if (!projectChanged && previousScreen && !ui.fitPending) keepNodePosition(layoutAnchorId, previousScreen);
+  ui.layoutAnchorId = null;
+  if (view.selectedNode && !ui.detail && (projectChanged || previousSnapshot !== snapshot(state))) loadSelection();
+}
+function applyCommandSelection() {
+  const data = ui.commandSelection;
+  if (!data?.node || !graphIndex.nodes.has(data.node.id)) return;
+  if (data.node.source?.projectId && data.node.source.projectId !== currentProject(state)) { ui.commandSelection = null; return; }
+  view.selectedNode = data.node.id; view.focusedNode = null; view.query = "";
+  view.expanded = [...new Set([...view.expanded, ...ancestors(data.node.id, graphIndex)])];
+  ui.tab = "map"; ui.kind = "all"; ui.direction = null; ui.detail = data; ui.sourceLoading = false;
+  ui.commandSelection = null; ui.fitPending = true; ui.viewDirty = true;
+}
+function readFiltersFromView() {
+  ui.kind = array(view.filters).find(f => f.startsWith("kind:"))?.slice(5) || "all";
+  ui.edgeKind = array(view.filters).find(f => f.startsWith("edge:"))?.slice(5) || "all";
+  ui.candidates = !array(view.filters).includes("confirmed-only");
+  ui.allEdges = array(view.filters).includes("all-edges");
+  ui.direction = array(view.filters).find(f => f.startsWith("direction:"))?.slice(10) || null;
+}
+function updateFilters() {
+  view.filters = ["kind:" + ui.kind, "edge:" + ui.edgeKind, ...(ui.candidates ? [] : ["confirmed-only"]),
+    ...(ui.direction ? ["direction:" + ui.direction] : []), ...(ui.allEdges ? ["all-edges"] : []), "layout:compact-v2"];
+}
+function markViewDirty() { ui.viewDirty = true; updateFilters(); renderStatus(); }
+function renderAll() { renderStatus(); renderTabs(); renderOverview(); renderMap(); renderInspector(); renderJournal(); }
+function renderTabs() {
+  for (const tab of ["overview", "map", "records"]) $(tab + "-panel").hidden = ui.tab !== tab;
+  for (const button of $$("[data-tab]")) {
+    const active = button.dataset.tab === ui.tab;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
+  }
+}
+function setTab(tab) {
+  ui.tab = tab; view.tab = tab; markViewDirty(); renderTabs();
+  if (tab === "map") { renderMap(); if (ui.fitPending) requestAnimationFrame(fitGraph); }
+  if (tab === "records") renderJournal();
+}
+function renderStatus() {
+  const busy = isBusy("ready") || isBusy("refresh");
+  const status = !connected ? "disconnected" : busy ? "loading" : state.status || "empty";
+  const labels = { disconnected: "未连接宿主", loading: "正在分析", ready: "已就绪", empty: "等待分析",
+    partial: "部分覆盖", stale: "快照待更新", cached: "缓存快照", error: "需要重试" };
+  $("connection-status").className = "status-pill " + status;
+  $("connection-status").lastElementChild.textContent = labels[status] || status;
+  $("project-name").textContent = state.graph?.project?.name || (state.projectRoot ? state.projectRoot.split("/").filter(Boolean).at(-1) : "源码阅读工作区");
+  $("project-path").textContent = state.projectRoot || "等待项目上下文";
+  $("refresh").disabled = !connected || busy;
+  $("refresh").querySelector("span").textContent = busy ? "分析中…" : state.graph ? "重新分析" : "分析项目";
+  $("empty-analyze").disabled = !connected || busy;
+  $("save-view").disabled = !connected || !currentProject(state) || isBusy("save-view");
+  $("restore-view").disabled = !state.graph;
+  $("export").disabled = !connected || !currentProject(state) || isBusy("export");
+  $("confirm-import").disabled = !connected || isBusy("import");
+  $("save-config").disabled = !connected || !currentProject(state) || isBusy("save-config");
+  $("set-secret").disabled = !connected || isBusy("set-secret");
+  $("confirm-migration").disabled = !connected || isBusy("migrate-note");
+  $("save-reading").disabled = !connected || !currentProject(state) || isBusy("save-reading");
+  $("records-count").textContent = state.workspace.readings.length + state.workspace.notes.length;
+  $("footer-project").replaceChildren(element("span", "status-dot"), document.createTextNode(
+    currentProject(state) ? (state.graph?.project?.name || "当前项目") : "等待宿主"));
+  const coverage = state.graph?.coverage;
+  $("footer-coverage").textContent = coverage ? coverage.filesAnalyzed + " / " + coverage.filesDiscovered + " 文件 · " +
+    (coverage.truncated ? "已截断" : state.status === "stale" ? "快照待更新" : "仅静态证据") : "仅展示已获得的源码证据";
+  $("footer-revision").textContent = ".atlas/ · " + (revision() ? "r" + revision() : "尚未保存");
+  const noteDirty = [...ui.noteDrafts.values()].some(d => d.projectId === currentProject(state) && d.dirty);
+  $("footer-dirty").textContent = noteDirty || ui.reading?.dirty ? "有未保存草稿" : ui.viewDirty ? "视图未保存" : "";
+  $("save-note").disabled = !connected || !selectedNode()?.source || noteNeedsMigration() || isBusy("save-note");
+  $("ai-send").disabled = !connected || !selectedNode()?.source || state.workspace.config.ai.mode === "disabled" || isBusy("ai-request");
+}
+function renderOverview() {
+  const graph = state.graph;
+  const hasGraph = Boolean(graph?.nodes.length);
+  $("empty-overview").hidden = hasGraph;
+  $("overview-content").hidden = !hasGraph;
+  $("empty-message").textContent = !connected ?
+    "此页面需要宿主提供项目与文件上下文。请在 OpenIDEA 的 Atlas 工具窗口打开；静态页面不会伪造分析结果。" :
+    "分析工作区中的包、模块与符号，保留来源和覆盖范围。阅读成果会保存在当前项目的 .atlas/。";
+  $("overview-snapshot").textContent = hasGraph ? "snapshot / " + shortHash(graph.snapshotId) : "尚未分析";
+  if (!hasGraph) return;
+  $("overview-intro").textContent = graph.project.name + " · 从包和入口出发，沿着可以核对的关系阅读。";
+  const ownPackages = graph.packages.filter(p => p.workspace);
+  const metrics = [[ownPackages.length, "工作区包"], [graph.nodes.length, "源码节点"],
+    [graph.edges.length, "关系 · 含候选"], [state.workspace.notes.length + state.workspace.readings.length, "阅读成果"]];
+  $("metrics").replaceChildren(...metrics.map(([value, name]) => {
+    const node = element("div", "metric");
+    node.append(element("div", "metric-value", value), element("div", "metric-label", name));
+    return node;
+  }));
+  const packages = ownPackages.length ? ownPackages : graph.packages.filter(p => !p.source || p.source === "workspace");
+  $("package-list").replaceChildren(...packages.slice(0, 40).map(pkg => {
+    const node = graph.nodes.find(n => n.kind === "package" && n.packageId === pkg.id);
+    const row = button("", "package-row", () => { setTab("map"); if (node) { selectNode(node.id); focusNode(node.id); } });
+    const content = element("span", "package-row-content"), title = element("span", "package-row-title");
+    title.append(element("strong", "", pkg.name), element("span", "badge", pkg.version || "workspace"));
+    content.append(title, element("span", "package-row-path", pkg.manifestPath || pkg.source || "工作区包"));
+    row.append(element("span", "package-icon", "◇"), content, element("span", "subtle", "↗"));
+    return row;
+  }));
+  if (!packages.length) $("package-list").append(element("p", "list-empty", "未获得工作区包信息。可在地图中查看已解析节点。"));
+  const externals = graph.packages.filter(p => !p.workspace).length;
+  if (externals) $("package-list").append(element("div", "list-empty", externals + " 个外部依赖默认折叠；在地图中按需展开。"));
+  const entries = graph.nodes.filter(n => n.entryPoint).slice(0, 8);
+  $("entry-list").replaceChildren(...entries.map(node => {
+    const row = button("", "", () => { setTab("map"); selectNode(node.id, true); });
+    row.append(element("strong", "", node.qualifiedName || node.name),
+      element("span", "subtle", node.source?.path || label(node.kind)));
+    return row;
+  }));
+  if (!entries.length) $("entry-list").append(element("p", "list-empty", "当前覆盖范围内没有可确认的入口标记。"));
+  const coverage = graph.coverage;
+  const partial = coverage.truncated || coverage.errors?.length || coverage.limitations?.length;
+  $("coverage-badge").textContent = partial ? "PARTIAL" : "STATIC";
+  $("coverage-detail").replaceChildren(element("p", "coverage-line", coverage.filesAnalyzed + " / " + coverage.filesDiscovered + " 个文件已分析。"));
+  const details = [...array(coverage.errors), ...array(coverage.limitations), ...array(state.warnings)];
+  if (coverage.truncated) details.unshift("触及分析上限：这张图不是完整项目图。");
+  for (const message of [...new Set(details)].slice(0, 8)) $("coverage-detail").append(element("p", "coverage-line warning", message));
+  if (!details.length) $("coverage-detail").append(element("p", "coverage-line", "结构来自静态源码。宏展开、动态派发与运行时行为需要另行验证。"));
+  $("continuation-copy").textContent = state.workspace.readings.length ?
+    "已有 " + state.workspace.readings.length + " 份阅读摘要与 " + state.workspace.notes.length + " 条版本笔记，可继续整理与验证。" :
+    "沿地图挑选节点，记录问题、证据与待验证的想法。";
+}
+
+function graphOptions() { return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction }; }
+function renderMap() {
+  $("node-search").value = view.query;
+  $("kind-filter").value = ui.kind;
+  $("edge-filter").value = ui.edgeKind;
+  $("show-candidates").checked = ui.candidates;
+  $("show-all-edges").checked = ui.allEdges;
+  const workspace = document.querySelector(".map-workspace");
+  workspace.classList.toggle("list-hidden", ui.listOverride === false);
+  workspace.classList.toggle("list-visible", ui.listOverride === true);
+  $("node-sidebar").hidden = ui.listOverride === false;
+  $("toggle-node-list").setAttribute("aria-expanded", String(ui.listOverride !== false));
+  $("show-hidden").hidden = !view.hidden.length;
+  $("show-hidden").textContent = "恢复隐藏 (" + view.hidden.length + ")";
+  $("focus-back").disabled = !ui.focusHistory.length && !view.focusedNode;
+  const focused = graphIndex.nodes.get(view.focusedNode);
+  $("breadcrumbs").replaceChildren(button("项目地图", "text-button", resetMap));
+  if (focused) $("breadcrumbs").append(document.createTextNode(" / "), element("span", "", focused.name + (ui.direction === "upstream" ? " · 上游" : ui.direction === "downstream" ? " · 下游" : "")));
+  ui.visible = visibleGraph(state.graph, view, graphOptions());
+  ui.layout = layoutGraph(ui.visible.nodes, state.graph);
+  $("node-count").textContent = ui.visible.total;
+  renderNodeList();
+  renderSvg();
+  const empty = !ui.visible.nodes.length;
+  $("graph-empty").hidden = !empty;
+  $("graph-empty").querySelector("h2").textContent = state.graph ? "没有符合条件的节点" : "地图将在分析后出现";
+  $("graph-empty").querySelector("p").textContent = state.graph ? "调整搜索、过滤或聚焦范围，或恢复隐藏节点。" : "这里仅展示项目的真实结构和证据。";
+  $("graph-info").textContent = !empty ? ui.visible.nodes.length + " 个节点 · " + ui.drawnEdges + " / " + ui.visible.edges.length + " 条连线" +
+    (ui.drawnEdges < ui.visible.edges.length ? " · 选中节点展开关系" : "") +
+    (ui.visible.truncated ? " · 画布显示前 " + GRAPH_LIMIT + " 个，请聚焦或搜索" : "") : "";
+  for (const node of $$(".needs-node")) node.disabled = !selectedNode();
+  $("selected-label").textContent = selectedNode()?.qualifiedName || selectedNode()?.name || "选择节点以查看源码";
+  $("pin-node").textContent = view.pinned.includes(view.selectedNode) ? "取消固定" : "固定";
+  $("pin-node").setAttribute("aria-pressed", String(view.pinned.includes(view.selectedNode)));
+  renderPath();
+  applyTransform();
+  if (ui.tab === "map" && ui.fitPending) requestAnimationFrame(fitGraph);
+}
+function renderNodeList() {
+  const list = $("node-list"), visible = ui.visible;
+  const fragment = document.createDocumentFragment();
+  for (const node of visible.allNodes.slice(0, 1000)) {
+    const row = element("div", "node-item" + (node.id === view.selectedNode ? " active" : ""));
+    row.setAttribute("role", "listitem");
+    const depth = Math.min(3, ancestors(node.id, graphIndex).length);
+    row.style.paddingLeft = depth * 6 + "px";
+    const expandable = graphIndex.children.has(node.id) || node.external && node.kind === "package";
+    const expanded = view.expanded.includes(node.id);
+    const toggle = button(expandable ? expanded ? "⌄" : "›" : "·", "expand-button", () => toggleExpansion(node.id));
+    toggle.disabled = !expandable;
+    toggle.setAttribute("aria-label", (expanded ? "折叠 " : "展开 ") + node.name);
+    if (expandable) toggle.setAttribute("aria-expanded", String(expanded));
+    const select = button("", "node-select", () => selectNode(node.id), node.qualifiedName + "\n" + label(node.kind));
+    if (node.id === view.selectedNode) select.setAttribute("aria-current", "true");
+    select.append(element("span", "node-kind-glyph" + (node.external ? " external" : ""), kindGlyph(node.kind)),
+      element("span", "", node.name));
+    row.append(toggle, select);
+    if (view.pinned.includes(node.id)) row.append(element("span", "pin-indicator", "◆"));
+    fragment.append(row);
+  }
+  if (!visible.total) fragment.append(element("p", "list-empty", state.graph ? "没有匹配结果。" : "分析后显示真实节点。"));
+  if (visible.total > 1000) fragment.append(element("p", "list-empty", "列表显示前 1000 个节点，请继续搜索缩小范围。"));
+  list.replaceChildren(fragment);
+}
+function kindGlyph(kind) {
+  return ({ project: "A", package: "P", target: "T", module: "M", file: "F", function: "ƒ",
+    method: "ƒ", struct: "S", enum: "E", trait: "Tr", impl: "I", type: "Ty", macro: "!", union: "U" })[kind] || "·";
+}
+function renderSvg() {
+  const edges = document.createDocumentFragment(), nodes = document.createDocumentFragment();
+  const groups = document.createDocumentFragment();
+  for (const zone of ui.layout.groups) {
+    const group = svgElement("g", { class: "graph-group " + zone.kind, "aria-hidden": "true" });
+    group.append(svgElement("rect", { x: zone.x, y: zone.y, width: zone.width, height: zone.height, rx: 8 }),
+      svgElement("text", { x: zone.x + 20, y: zone.y + 28 }, zone.label));
+    groups.append(group);
+  }
+  $("graph-groups").replaceChildren(groups);
+  ui.drawnEdges = 0;
+  const positions = ui.layout.positions;
+  for (const edge of ui.visible.edges) {
+    const a = positions.get(edge.from), b = positions.get(edge.to);
+    if (!a || !b) continue;
+    const from = graphIndex.nodes.get(edge.from), to = graphIndex.nodes.get(edge.to);
+    const inPath = view.path.some((id, i) => id === edge.from && view.path[i + 1] === edge.to);
+    const incident = edge.from === view.selectedNode || edge.to === view.selectedNode;
+    const structural = edge.kind === "contains" && from.external === to.external &&
+      (!from.external || from.packageId === to.packageId) && (graphIndex.children.get(edge.from)?.length || 0) <= 6;
+    // 大图默认收起非当前关系，避免依赖扇出淹没节点；证据列表和“全部连线”始终可访问完整关系。
+    if (!ui.allEdges && ui.visible.nodes.length > 18 && !inPath && !incident && !structural) continue;
+    ui.drawnEdges++;
+    let route;
+    if (Math.abs(a.y - b.y) < a.height) {
+      const right = b.x >= a.x;
+      const startX = a.x + (right ? a.width : 0), endX = b.x + (right ? 0 : b.width);
+      const centerY = a.y + a.height / 2, bend = (startX + endX) / 2;
+      route = "M" + startX + " " + centerY + " C" + bend + " " + centerY + " " + bend + " " +
+        (b.y + b.height / 2) + " " + endX + " " + (b.y + b.height / 2);
+    } else {
+      const down = b.y > a.y, startX = a.x + a.width / 2, endX = b.x + b.width / 2;
+      const startY = a.y + (down ? a.height : 0), endY = b.y + (down ? 0 : b.height);
+      const bend = (startY + endY) / 2;
+      route = "M" + startX + " " + startY + " C" + startX + " " + bend + " " + endX + " " + bend + " " + endX + " " + endY;
+    }
+    const classes = ["graph-edge", edge.confidence === "candidate" ? "candidate" : "",
+      inPath ? "in-path" : edge.from === view.selectedNode || edge.to === view.selectedNode ? "selected-edge" : ""].join(" ");
+    const path = svgElement("path", { d: route, class: classes, "marker-end": "url(#edge-arrow)" });
+    path.append(svgElement("title", {}, label(edge.kind, EDGE_LABELS) + " · " +
+      (edge.confidence === "candidate" ? "候选关系，尚未语义确认" : "已确认关系") + "\n" + edge.evidence));
+    edges.append(path);
+  }
+  for (const node of ui.visible.nodes) {
+    const p = positions.get(node.id);
+    const className = "graph-node" + (node.id === view.selectedNode ? " selected" : "") +
+      (node.external ? " external" : "") + (view.path.includes(node.id) ? " in-path" : "");
+    const group = svgElement("g", { class: className, transform: "translate(" + p.x + " " + p.y + ")",
+      tabindex: "0", role: "button", "aria-label": label(node.kind) + " " + node.qualifiedName +
+        (node.external ? "，外部依赖" : "") + (node.id === view.selectedNode ? "，已选择" : "") });
+    group.append(svgElement("title", {}, node.qualifiedName + "\n" + (node.source ? anchorSummary(node.source) : label(node.kind))),
+      svgElement("rect", { class: "node-box", width: p.width, height: p.height, rx: 5 }),
+      svgElement("rect", { class: "node-accent", x: 0, y: 14, width: 3, height: 38, rx: 1 }),
+      svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name.length > 27 ? node.name.slice(0, 25) + "…" : node.name),
+      svgElement("text", { class: "node-meta", x: 14, y: 47 }, label(node.kind) +
+        (node.external ? " · 外部" : node.entryPoint ? " · 入口" : "") +
+        (node.source?.package?.version ? " · " + node.source.package.version : "")));
+    if (view.pinned.includes(node.id)) group.append(svgElement("text", { class: "node-marker", x: 202, y: 17 }, "◆"));
+    const children = graphIndex.children.get(node.id)?.length || 0;
+    if (children && !view.expanded.includes(node.id)) group.append(svgElement("text", { class: "node-marker", x: 180, y: 48 }, "+" + children));
+    group.addEventListener("click", () => selectNode(node.id));
+    group.addEventListener("dblclick", event => { event.preventDefault(); toggleExpansion(node.id); });
+    group.addEventListener("keydown", event => {
+      if (event.key === "Enter") { event.preventDefault(); selectNode(node.id); }
+      if (event.key === " ") { event.preventDefault(); toggleExpansion(node.id); }
+    });
+    nodes.append(group);
+  }
+  $("graph-edges").replaceChildren(edges);
+  $("graph-nodes").replaceChildren(nodes);
+}
+function applyTransform() {
+  $("graph-transform").setAttribute("transform", "translate(" + view.panX + " " + view.panY + ") scale(" + view.zoom + ")");
+  $("zoom-label").textContent = Math.round(view.zoom * 100) + "%";
+}
+function fitGraph() {
+  if (ui.tab !== "map" || !ui.layout || !ui.visible?.nodes.length) return;
+  const rect = $("graph-viewport").getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  view.zoom = clamp(Math.min((rect.width - 40) / ui.layout.width, (rect.height - 50) / ui.layout.height, 1), .02, 3);
+  view.panX = Math.max(18, (rect.width - ui.layout.width * view.zoom) / 2);
+  view.panY = Math.max(18, (rect.height - ui.layout.height * view.zoom) / 2);
+  ui.fitPending = false;
+  applyTransform(); markViewDirty();
+}
+function zoomGraph(factor, position) {
+  const rect = $("graph-viewport").getBoundingClientRect();
+  const x = position?.x ?? rect.width / 2, y = position?.y ?? rect.height / 2;
+  const zoom = clamp(view.zoom * factor, .02, 3);
+  const ratio = zoom / view.zoom;
+  view.panX = x - (x - view.panX) * ratio;
+  view.panY = y - (y - view.panY) * ratio;
+  view.zoom = zoom;
+  applyTransform(); markViewDirty();
+}
+function keepNodePosition(id, screen) {
+  const position = ui.layout?.positions.get(id);
+  if (!position || !screen) return;
+  view.panX = screen.x - position.x * view.zoom; view.panY = screen.y - position.y * view.zoom;
+  applyTransform();
+}
+function centerNode(id) {
+  const position = ui.layout?.positions.get(id);
+  const rect = $("graph-viewport").getBoundingClientRect();
+  if (!position || !rect.width) return;
+  view.panX = rect.width / 2 - (position.x + position.width / 2) * view.zoom;
+  view.panY = rect.height / 2 - (position.y + position.height / 2) * view.zoom;
+  applyTransform();
+}
+function toggleExpansion(id) {
+  const oldPosition = ui.layout?.positions.get(id);
+  const oldScreen = oldPosition ? { x: oldPosition.x * view.zoom + view.panX, y: oldPosition.y * view.zoom + view.panY } : null;
+  const node = graphIndex.nodes.get(id);
+  if (!node) return;
+  if (view.expanded.includes(id)) view.expanded = view.expanded.filter(value => value !== id);
+  else {
+    view.expanded = [...view.expanded, id];
+    // 外部依赖只有用户显式展开后才申请读取，默认不会扩大源码访问范围。
+    if (node.external && node.kind === "package" && !graphIndex.children.has(id)) {
+      ui.layoutAnchorId = id;
+      send("expand-dependency", { packageId: node.packageId });
+    }
+  }
+  markViewDirty(); renderMap(); keepNodePosition(id, oldScreen);
+}
+function focusNode(id, direction = null) {
+  if (!graphIndex.nodes.has(id)) return;
+  ui.focusHistory.push({ focusedNode: view.focusedNode, expanded: [...view.expanded], direction: ui.direction,
+    zoom: view.zoom, panX: view.panX, panY: view.panY });
+  view.focusedNode = id;
+  ui.direction = direction;
+  view.expanded = [...new Set([...view.expanded, id, ...ancestors(id, graphIndex)])];
+  markViewDirty(); renderMap(); fitGraph();
+}
+function focusBack() {
+  const previous = ui.focusHistory.pop();
+  if (previous) { Object.assign(view, previous); ui.direction = previous.direction; }
+  else { view.focusedNode = null; ui.direction = null; }
+  markViewDirty(); renderMap();
+}
+function resetMap() {
+  view.focusedNode = null; view.query = ""; view.hidden = []; view.expanded = initialExpanded(state.graph);
+  ui.direction = null; ui.focusHistory = []; ui.kind = "all"; ui.edgeKind = "all";
+  markViewDirty(); renderMap(); fitGraph();
+}
+function selectNode(id, reveal = false) {
+  const node = graphIndex.nodes.get(id);
+  if (!node) return;
+  const changed = view.selectedNode !== id;
+  ui.layoutAnchorId = null;
+  view.selectedNode = id;
+  if (reveal) {
+    view.hidden = view.hidden.filter(value => value !== id && !ancestors(id, graphIndex).includes(value));
+    view.expanded = [...new Set([...view.expanded, ...ancestors(id, graphIndex)])];
+    if (view.focusedNode && !ancestors(id, graphIndex).includes(view.focusedNode) && id !== view.focusedNode) {
+      view.focusedNode = null; ui.direction = null;
+    }
+    view.query = ""; ui.kind = "all";
+  }
+  if (changed) {
+    ui.detail = null; ui.sourceError = "";
+    ui.activeNoteId = ui.notePreferences.get(currentProject(state) + ":" + id) || null;
+  }
+  ui.flowIndex = view.path.indexOf(id);
+  markViewDirty(); renderMap(); renderInspector();
+  if (changed || !ui.detail) loadSelection();
+  if (reveal) centerNode(id);
+}
+function loadSelection() {
+  if (!view.selectedNode) return;
+  ui.sourceLoading = true; renderSource();
+  send("select-node", { nodeId: view.selectedNode });
+}
+function renderPath() {
+  $("path-count").textContent = view.path.length;
+  $("reading-path").replaceChildren(...view.path.map((id, index) => {
+    const node = graphIndex.nodes.get(id);
+    const item = element("li");
+    const step = button("", "path-step" + (id === view.selectedNode ? " active" : ""), () => selectNode(id, true));
+    step.append(element("span", "subtle", String(index + 1).padStart(2, "0")), element("span", "", node?.name || "历史节点"));
+    item.append(step);
+    if (index < view.path.length - 1) {
+      const edge = array(state.graph?.edges).find(e => e.from === id && e.to === view.path[index + 1]);
+      const relation = element("span", "subtle", edge ? edge.confidence === "candidate" ? "候选→" : "→" : "·");
+      relation.title = edge ? label(edge.kind, EDGE_LABELS) + "：" + edge.evidence : "阅读顺序；尚无直接关系证据";
+      item.append(relation);
+    }
+    return item;
+  }));
+  $("flow-position").textContent = view.path.length ? (ui.flowIndex >= 0 ? ui.flowIndex + 1 : "—") + " / " + view.path.length + " · 静态阅读" : "选择路径后逐步阅读";
+  $("flow-prev").disabled = !view.path.length || ui.flowIndex <= 0;
+  $("flow-next").disabled = !view.path.length || ui.flowIndex >= view.path.length - 1;
+  $("flow-explain").disabled = !view.path.length;
+  $("path-to-reading").disabled = !view.path.length;
+  const targets = state.graph?.nodes || [];
+  $("path-targets").replaceChildren(...targets.filter(n => n.id !== view.selectedNode).slice(0, 600).map(n => {
+    const option = element("option"); option.value = n.qualifiedName || n.name; return option;
+  }));
+}
+function addToPath() {
+  if (!selectedNode()) return;
+  if (!view.path.includes(view.selectedNode)) view.path = [...view.path, view.selectedNode];
+  ui.flowIndex = view.path.indexOf(view.selectedNode);
+  $("path-panel").open = true;
+  markViewDirty(); renderMap();
+}
+function findPath() {
+  if (!selectedNode()) return toast("先选择起点节点。", "error");
+  const target = findNode(state.graph, $("path-target").value);
+  if (!target) return toast("没有唯一匹配的终点，请输入完整符号名或节点 ID。", "error");
+  const path = shortestPath(state.graph, view.selectedNode, target.id, { candidates: ui.candidates, edgeKind: ui.edgeKind });
+  if (!path.length) return toast("当前证据与关系过滤下，未找到从起点到终点的有向路径。");
+  view.path = path; ui.flowIndex = 0;
+  $("path-panel").open = true;
+  markViewDirty(); renderMap(); fitGraph();
+}
+function renderInspector() {
+  const node = selectedNode();
+  $("inspector-title").textContent = node?.qualifiedName || node?.name || "选一个节点，开始阅读。";
+  $("inspector-kind").textContent = node ? label(node.kind).toUpperCase() + (node.external ? " / EXTERNAL SOURCE" : " / WORKSPACE SOURCE") : "SOURCE READER";
+  $("open-source").disabled = !connected || !node?.source || Boolean(node?.external);
+  $("open-source").title = node?.external ? "外部源码使用 Atlas 预览；宿主原生跳转不可保证" : "在宿主编辑器中打开源码";
+  $("source-anchor").hidden = !node?.source;
+  $("source-anchor").replaceChildren();
+  if (node?.source) {
+    const source = node.source;
+    $("source-anchor").append(element("span", "anchor-package", source.package.name + " @ " + (source.package.version || "workspace")),
+      element("span", "badge", "#" + shortHash(source.contentHash)),
+      element("span", "anchor-path", source.package.source || "来源未记录"),
+      element("span", "anchor-path", source.path + " · L" + (Number(source.range?.start?.line || 0) + 1) + " · snapshot " + shortHash(source.snapshotId)));
+    $("source-anchor").title = anchorDetails(source);
+    if (source.gitCommit) $("source-anchor").append(element("span", "badge", "git " + shortHash(source.gitCommit)));
+    if (source.package.features?.length) $("source-anchor").append(element("span", "anchor-path", "features: " + source.package.features.join(", ")));
+    if (source.unsaved) $("source-anchor").append(element("span", "badge candidate", "未保存源码快照"));
+  }
+  for (const tab of ["source", "analysis", "notes"]) $(tab + "-panel").hidden = ui.inspector !== tab;
+  for (const tab of $$("[data-inspector]")) {
+    const active = tab.dataset.inspector === ui.inspector;
+    tab.classList.toggle("active", active); tab.setAttribute("aria-selected", String(active));
+  }
+  renderSource(); renderAnalysis(); renderNotes(); renderStatus();
+}
+function setInspector(tab) { ui.inspector = tab; renderInspector(); }
+function renderSource() {
+  const node = selectedNode(), source = ui.detail?.source;
+  $("source-empty").hidden = Boolean(node);
+  $("source-content").hidden = !node;
+  if (!node) return;
+  $("source-signature").textContent = node.signature || "";
+  $("source-docs").textContent = node.documentation || node.summary || "";
+  $("source-file").textContent = source?.path || node.source?.path || "此节点无独立源码";
+  let notice = ui.sourceError || (ui.sourceLoading ? "正在读取已验证来源的源码…" : "");
+  if (!notice && source?.historical) notice = "当前展示历史快照，磁盘源码已变化。不会把旧内容标记为当前源码。";
+  if (!notice && !source?.available) notice = source?.error || (node.source?.excerpt ? "完整源码暂不可用，显示分析时保存的源码摘录。" : "此节点暂未获得可预览源码。");
+  if (!notice && node.external) notice = "外部依赖使用 Atlas 自有预览；记录仍保存在当前项目。";
+  $("source-notice").hidden = !notice; $("source-notice").textContent = notice;
+  $("source-notice").className = "inline-notice" + (ui.sourceError || source?.historical ? " warning" : "");
+  const snippet = sourceLines(source, node.source);
+  const fragment = document.createDocumentFragment();
+  for (const row of snippet.rows) {
+    const line = element("div", "code-line" + (row.active ? " active" : ""));
+    line.append(element("span", "line-number", row.number), element("code", "", row.text || " "));
+    fragment.append(line);
+  }
+  $("source-code").replaceChildren(fragment);
+  $("source-code").hidden = !node.source && !source?.text;
+  if (snippet.clipped) $("source-code").append(element("p", "list-empty", "预览已限制为节点附近最多 600 行。可在宿主打开工作区源码查看更多。"));
+  $("source-conditions").replaceChildren(...array(node.conditions).map(condition => element("span", "tag", condition)));
+  const evidence = array(state.graph?.edges).filter(e => e.from === node.id || e.to === node.id);
+  $("evidence-count").textContent = evidence.length;
+  $("evidence-list").replaceChildren(...evidence.slice(0, 100).map(edge => {
+    const other = graphIndex.nodes.get(edge.from === node.id ? edge.to : edge.from);
+    const item = element("div", "evidence-item"), title = element("div", "evidence-title");
+    title.append(element("span", "", (edge.from === node.id ? "→ " : "← ") + label(edge.kind, EDGE_LABELS)),
+      element("span", "badge " + (edge.confidence === "candidate" ? "candidate" : "confirmed"), edge.confidence === "candidate" ? "候选" : "已确认"));
+    if (other) title.append(button(other.qualifiedName || other.name, "text-button", () => selectNode(other.id, true)));
+    item.append(title, element("p", "", edge.evidence || "未附加证据文本"));
+    if (edge.conditions?.length) item.append(element("p", "", "条件：" + edge.conditions.join(" · ")));
+    return item;
+  }));
+  if (!evidence.length) $("evidence-list").append(element("p", "list-empty", "当前没有该节点的关系证据。"));
+  if (evidence.length > 100) $("evidence-list").append(element("p", "list-empty", "此处显示前 100 条关系；请在地图中过滤。"));
+  for (const control of $$("[data-semantic]")) control.disabled = !connected || !node.source || node.external || isBusy("semantic");
+}
+
+function getNote(id) { return state.workspace.notes.find(note => note.id === id) || null; }
+function draftKey(noteId = ui.activeNoteId) { return currentProject(state) + ":" + view.selectedNode + ":" + (noteId || "new"); }
+function noteFingerprint(draft) {
+  return JSON.stringify([draft.title, draft.body, draft.scope, draft.status, draft.tags, draft.author, anchorKey(draft.anchor)]);
+}
+function activeDraft() {
+  const node = selectedNode();
+  if (!node?.source) return null;
+  const key = draftKey();
+  let draft = ui.noteDrafts.get(key);
+  const note = getNote(ui.activeNoteId);
+  if (draft && !draft.dirty && note && note.updatedAt !== draft.savedUpdatedAt) draft = null;
+  if (!draft) {
+    const binding = matchingBinding(note, node.source) || array(note?.bindings).at(-1);
+    draft = {
+      projectId: currentProject(state), nodeId: node.id, noteId: note?.id || null,
+      title: note?.title || "", body: note ? noteBody(note, binding) : "", scope: note?.scope || (node.external ? "library-source" : "project-usage"),
+      status: note?.status || "draft", tags: array(note?.tags).join(", "), author: note?.author || "",
+      anchor: binding?.anchor || node.source, dirty: false, savedUpdatedAt: note?.updatedAt || ""
+    };
+    ui.noteDrafts.set(key, draft);
+  }
+  return draft;
+}
+function noteNeedsMigration() {
+  const source = selectedNode()?.source;
+  const draft = activeDraft();
+  if (!source || !draft) return false;
+  const note = getNote(draft.noteId);
+  return !sameNoteSource(draft.anchor, source, draft.scope) || Boolean(note && !matchingBinding(note, source));
+}
+function chooseNote(id) {
+  ui.activeNoteId = id;
+  ui.notePreferences.set(currentProject(state) + ":" + view.selectedNode, id);
+  renderNotes(); renderStatus();
+}
+function readNoteForm() {
+  const draft = activeDraft();
+  if (!draft) return;
+  Object.assign(draft, { title: $("note-title").value, body: $("note-body").value, scope: $("note-scope").value,
+    status: $("note-status").value, tags: $("note-tags").value, author: $("note-author").value, dirty: true });
+  $("note-dirty").textContent = "未保存的修改";
+  $("note-dirty").classList.add("dirty");
+  renderStatus();
+}
+function renderNotes() {
+  const node = selectedNode();
+  const related = state.workspace.notes.filter(note => relatedNote(note, node));
+  $("note-count").textContent = related.length;
+  $("related-notes").replaceChildren(...related.map(note => {
+    const exact = matchingBinding(note, node?.source);
+    const row = button("", "related-note" + (note.id === ui.activeNoteId ? " active" : ""), () => chooseNote(note.id));
+    row.append(element("strong", "", note.title || "未命名笔记"),
+      element("span", "", (exact ? "当前版本" : "其他版本 / 来源 · 需要显式关联") + " · " + note.revisions.length + " 个修订"));
+    return row;
+  }));
+  const draft = activeDraft();
+  for (const field of ["note-title", "note-body", "note-scope", "note-status", "note-tags", "note-author"]) $(field).disabled = !draft;
+  $("new-note").disabled = !node?.source;
+  $("note-title").value = draft?.title || "";
+  $("note-body").value = draft?.body || "";
+  $("note-scope").value = draft?.scope || "library-source";
+  $("note-scope").disabled = !draft || Boolean(draft.noteId);
+  if (draft?.status && ![...$("note-status").options].some(option => option.value === draft.status)) {
+    const option = element("option", "", draft.status); option.value = draft.status; $("note-status").append(option);
+  }
+  $("note-status").value = draft?.status || "draft";
+  $("note-tags").value = draft?.tags || "";
+  $("note-author").value = draft?.author || "";
+  const migration = noteNeedsMigration();
+  $("migrate-note").hidden = !migration;
+  $("note-state").textContent = !draft ? "选择具有源码锚点的节点后记录笔记。" : migration ?
+    "笔记或草稿绑定的源码版本与当前节点不同。请核对来源后显式新增关联；正文不会自动迁移。" :
+    draft.noteId ? "此修订绑定当前源码。修改正文会新增修订，历史版本保留。" : "新笔记将绑定当前包来源、源码哈希与快照。";
+  $("note-state").className = "inline-notice" + (migration ? " warning" : "");
+  $("note-dirty").textContent = draft?.dirty ? "未保存的修改" : draft?.noteId ? "已保存" : "新笔记";
+  $("note-dirty").classList.toggle("dirty", Boolean(draft?.dirty));
+  const note = getNote(draft?.noteId);
+  $("note-history").hidden = !note;
+  $("note-history-list").replaceChildren();
+  if (note) renderNoteHistory(note);
+}
+function renderNoteHistory(note) {
+  const container = $("note-history-list");
+  for (const binding of note.bindings.slice().reverse()) {
+    const item = element("div", "history-item");
+    const exact = sameNoteSource(binding.anchor, selectedNode()?.source, note.scope);
+    item.append(element("strong", "", exact ? "当前版本绑定" : "保留的历史绑定"),
+      element("p", "", anchorSummary(binding.anchor)),
+      element("p", "", "snapshot " + shortHash(binding.anchor.snapshotId) + " · " + prettyTime(binding.confirmedAt) +
+        (binding.migratedFrom ? " · 显式迁移自 " + shortHash(binding.migratedFrom) : "")));
+    const excerpt = element("details");
+    excerpt.append(element("summary", "subtle", "查看绑定的源码摘录"),
+      element("pre", "history-body", binding.anchor.excerpt || "该历史绑定未保存源码摘录，不能推断原内容。"));
+    item.append(excerpt);
+    container.append(item);
+  }
+  for (const rev of note.revisions.slice().reverse().slice(0, 30)) {
+    const item = element("div", "history-item");
+    item.append(element("strong", "", "正文修订 · " + prettyTime(rev.createdAt)),
+      element("p", "", shortHash(rev.id) + (rev.origin ? " · " + rev.origin : "")));
+    const details = element("details");
+    details.append(element("summary", "subtle", "查看正文"), element("div", "history-body", rev.body));
+    item.append(details, button("复制为新修订草稿", "text-button", () => {
+      const draft = activeDraft();
+      if (!draft) return;
+      draft.body = rev.body; draft.dirty = true;
+      renderNotes(); renderStatus();
+      toast("历史正文已复制为草稿，尚未保存。来源绑定保持不变。");
+    }));
+    container.append(item);
+  }
+}
+function saveNote(event) {
+  event.preventDefault();
+  const draft = activeDraft(), node = selectedNode();
+  if (!draft || !node?.source) return toast("此节点没有可绑定的源码锚点。", "error");
+  readNoteForm();
+  if (!draft.title.trim() || !draft.body.trim()) return toast("请填写笔记标题和正文。", "error");
+  if (noteNeedsMigration()) return openMigration();
+  // 保存发出后继续允许编辑；只有确认正文仍等于已提交版本时，才清除“未保存”标记。
+  send("save-note", { ...(draft.noteId ? { noteId: draft.noteId } : {}), nodeId: node.id,
+    title: draft.title.trim(), body: draft.body, status: draft.status,
+    tags: draft.tags.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+    scope: draft.scope, author: draft.author, expectedRevision: revision(), createdAt: now() },
+    { draftKey: draftKey(), fingerprint: noteFingerprint(draft), anchor: node.source,
+      knownNoteIds: state.workspace.notes.map(note => note.id) });
+}
+function acknowledgeNoteSave(entry) {
+  const draft = ui.noteDrafts.get(entry.draftKey);
+  if (!draft) return;
+  const saved = entry.payload.noteId ? getNote(entry.payload.noteId) : state.workspace.notes.find(note =>
+    !entry.knownNoteIds.includes(note.id) && note.title === entry.payload.title &&
+    latestRevision(note)?.body === entry.payload.body && matchingBinding(note, entry.anchor));
+  const unchanged = noteFingerprint(draft) === entry.fingerprint;
+  if (saved) {
+    draft.noteId = saved.id; draft.savedUpdatedAt = saved.updatedAt;
+    if (unchanged) draft.anchor = entry.anchor;
+    const newKey = draft.projectId + ":" + draft.nodeId + ":" + saved.id;
+    ui.noteDrafts.set(newKey, draft);
+    if (newKey !== entry.draftKey) ui.noteDrafts.delete(entry.draftKey);
+    ui.notePreferences.set(draft.projectId + ":" + draft.nodeId, saved.id);
+    if (view.selectedNode === draft.nodeId) ui.activeNoteId = saved.id;
+  }
+  if (unchanged) draft.dirty = false;
+}
+function openMigration() {
+  const draft = activeDraft(), source = selectedNode()?.source;
+  if (!draft || !source) return;
+  ui.migration = { noteId: draft.noteId, nodeId: view.selectedNode, draftKey: draftKey(),
+    from: draft.anchor, to: source, draftOnly: !draft.noteId };
+  $("migration-from").textContent = anchorDetails(draft.anchor);
+  $("migration-to").textContent = anchorDetails(source);
+  $("confirm-migration").textContent = draft.noteId ? "确认新增关联" : "确认草稿使用当前来源";
+  $("migration-dialog").showModal();
+}
+function confirmMigration() {
+  const migration = ui.migration;
+  if (!migration || !sameAnchor(migration.to, selectedNode()?.source)) {
+    $("migration-dialog").close();
+    return toast("源码版本在确认期间已变化，请重新核对。", "error");
+  }
+  if (migration.draftOnly) {
+    const draft = ui.noteDrafts.get(migration.draftKey);
+    if (draft) { draft.anchor = migration.to; draft.dirty = true; }
+    $("migration-dialog").close(); renderNotes(); renderStatus();
+    return toast("草稿已显式改为当前来源，尚未保存。");
+  }
+  send("migrate-note", { noteId: migration.noteId, nodeId: migration.nodeId,
+    expectedRevision: revision(), createdAt: now() }, { draftKey: migration.draftKey, anchor: migration.to });
+}
+
+function readingFingerprint(record) {
+  return JSON.stringify([record.title, record.question, record.summary, record.candidateChanges,
+    record.constraints, record.verificationClues, record.questions, record.anchors.map(anchorKey)]);
+}
+function createReading(capture = true) {
+  if (ui.reading) ui.readingDrafts.set(ui.reading.projectId + ":" + ui.reading.id, ui.reading);
+  const createdAt = now();
+  ui.reading = { id: uid("reading"), title: "", question: "", summary: "", candidateChanges: [],
+    constraints: [], verificationClues: [], questions: [], createdAt, updatedAt: createdAt,
+    anchors: capture ? collectAnchors(state.graph, view.path.length ? view.path : view.selectedNode ? [view.selectedNode] : []) : [],
+    dirty: false, projectId: currentProject(state) };
+  renderReadingEditor();
+}
+function readReadingForm() {
+  if (!ui.reading) createReading(false);
+  Object.assign(ui.reading, { title: $("reading-title").value, question: $("reading-question").value,
+    summary: $("reading-summary").value, candidateChanges: lines($("reading-changes").value),
+    constraints: lines($("reading-constraints").value), verificationClues: lines($("reading-verification").value),
+    questions: lines($("reading-questions").value), dirty: true });
+  ui.readingDrafts.set(currentProject(state) + ":" + ui.reading.id, ui.reading);
+  $("reading-dirty").textContent = "未保存的修改"; $("reading-dirty").classList.add("dirty");
+  renderStatus();
+}
+function chooseReading(record) {
+  if (ui.reading) ui.readingDrafts.set(ui.reading.projectId + ":" + ui.reading.id, ui.reading);
+  ui.reading = ui.readingDrafts.get(currentProject(state) + ":" + record.id) ||
+    { ...record, anchors: [...array(record.anchors)], dirty: false, projectId: currentProject(state) };
+  renderJournal();
+}
+function renderJournal() {
+  $("reading-count").textContent = state.workspace.readings.length;
+  $("all-note-count").textContent = state.workspace.notes.length;
+  const drafts = [...ui.readingDrafts.values()].filter(record => record.projectId === currentProject(state) &&
+    record.dirty && !state.workspace.readings.some(saved => saved.id === record.id));
+  const records = [...drafts, ...state.workspace.readings.slice().reverse()];
+  $("reading-list").replaceChildren(...records.map(record => {
+    const row = button("", "journal-item" + (record.id === ui.reading?.id ? " active" : ""), () => chooseReading(record));
+    row.append(element("strong", "", record.title || "未命名草稿"),
+      element("p", "", record.question || record.summary || "尚无摘要"),
+      element("div", "journal-meta", (record.dirty ? "未保存草稿 · " : "") + prettyTime(record.updatedAt) +
+        " · " + array(record.anchors).length + " 处引用"));
+    return row;
+  }));
+  if (!records.length) $("reading-list").append(element("p", "list-empty", "还没有阅读记录。带着一个问题，从源码开始。"));
+  $("all-note-list").replaceChildren(...state.workspace.notes.slice().reverse().map(note => {
+    const row = button("", "journal-item", () => {
+      const anchor = note.bindings.at(-1)?.anchor;
+      if (anchor && visitAnchor(anchor)) { ui.activeNoteId = note.id; setInspector("notes"); }
+      else toast("当前地图未包含笔记绑定的源码。请分析对应项目或依赖后查看。", "error");
+    });
+    row.append(element("strong", "", note.title || "未命名笔记"),
+      element("p", "", note.bindings.at(-1)?.anchor?.package?.name + " · " + note.revisions.length + " 个修订"),
+      element("div", "journal-meta", prettyTime(note.updatedAt)));
+    return row;
+  }));
+  if (!state.workspace.notes.length) $("all-note-list").append(element("p", "list-empty", "选择源码节点后添加版本笔记。"));
+  renderReadingEditor();
+}
+function renderReadingEditor() {
+  if (!ui.reading) return;
+  const record = ui.reading;
+  $("reading-title").value = record.title; $("reading-question").value = record.question; $("reading-summary").value = record.summary;
+  $("reading-changes").value = array(record.candidateChanges).join("\n");
+  $("reading-constraints").value = array(record.constraints).join("\n");
+  $("reading-verification").value = array(record.verificationClues).join("\n");
+  $("reading-questions").value = array(record.questions).join("\n");
+  $("reading-dirty").textContent = record.dirty ? "未保存的修改" :
+    state.workspace.readings.some(r => r.id === record.id) ? "已保存" : "新记录";
+  $("reading-dirty").classList.toggle("dirty", Boolean(record.dirty));
+  $("reading-anchors").replaceChildren(...array(record.anchors).map(anchor =>
+    button(anchorSummary(anchor), "anchor-link", () => visitAnchor(anchor))));
+  if (!record.anchors.length) $("reading-anchors").append(element("p", "help-text", "尚未引用源码。可从地图选择节点，或加入当前阅读路径。"));
+}
+function captureReadingAnchors() {
+  if (!ui.reading) createReading(false);
+  const collected = collectAnchors(state.graph, view.path.length ? view.path : view.selectedNode ? [view.selectedNode] : []);
+  if (!collected.length) return toast("先在地图中选择有源码的节点或建立阅读路径。");
+  const all = [...ui.reading.anchors, ...collected], keys = new Set();
+  ui.reading.anchors = all.filter(anchor => { const key = anchorKey(anchor); if (keys.has(key)) return false; keys.add(key); return true; });
+  ui.reading.dirty = true;
+  ui.readingDrafts.set(currentProject(state) + ":" + ui.reading.id, ui.reading);
+  renderReadingEditor(); renderStatus();
+}
+function saveReading(event) {
+  event.preventDefault(); readReadingForm();
+  const draft = ui.reading;
+  if (!draft.title.trim()) return toast("请为这次阅读填写一个标题。", "error");
+  const { dirty, projectId, ...record } = draft;
+  record.updatedAt = now();
+  send("save-reading", { record, expectedRevision: revision() },
+    { fingerprint: readingFingerprint(draft), readingKey: currentProject(state) + ":" + draft.id });
+}
+function visitAnchor(anchor) {
+  const nodes = state.graph?.nodes || [];
+  const exact = nodes.find(node => sameAnchor(node.source, anchor));
+  const related = nodes.filter(node => sameSourceFamily(node.source, anchor));
+  const node = exact || (related.length === 1 ? related[0] : null);
+  if (!node) return false;
+  setTab("map"); selectNode(node.id, true);
+  if (!exact) showBanner("该记录引用的是历史来源；当前显示的是另一源码快照。历史引用不会自动改绑。", "warning");
+  return true;
+}
+
+function renderAnalysis() {
+  const node = selectedNode(), config = state.workspace.config.ai;
+  $("ai-backend-description").textContent = config.mode === "compatible-api" ?
+    "独立兼容 API · " + (config.model || "模型尚未指定") :
+    config.mode === "disabled" ? "本项目已关闭 AI。" : "宿主 Agent · " + (config.providerId || "提供方尚未指定");
+  $("ai-send").textContent = config.mode === "host-agent" ? "预填宿主 Agent" : config.mode === "disabled" ? "AI 已关闭" : "请求模型解读";
+  const ownRequests = state.workspace.requests.filter(request => request.projectId === currentProject(state));
+  const requests = (node ? recordsForSource(ownRequests, node.source) : ownRequests).slice().reverse().slice(0, 8);
+  $("ai-request-list").replaceChildren(...requests.map(request => {
+    const item = element("section", "request-card"), header = element("div", "request-card-header");
+    header.append(element("strong", "", AI_LABELS[request.kind] || request.kind),
+      element("span", "request-status " + request.status, REQUEST_LABELS[request.status] || request.status));
+    item.append(header);
+    if (node && !analysisIsCurrent(request, node.source, snapshot(state), Boolean(ui.detail?.source?.historical))) {
+      item.append(element("p", "", "历史来源请求 · snapshot " + shortHash(request.graphSnapshotId)));
+    }
+    if (request.status === "handed-off") item.append(element("p", "", "只完成了宿主会话预填。等待 Agent 明确执行并通过 Atlas 工具回写。"));
+    if (request.error) item.append(element("p", "", request.error));
+    const stream = ui.requestStreams.get(request.id);
+    if (stream && request.status === "streaming") item.append(element("p", "stream-text", stream));
+    if (ACTIVE_REQUESTS.has(request.status)) item.append(button("停止接收", "text-button", () => send("ai-cancel", { requestId: request.id })));
+    return item;
+  }));
+  const analyses = recordsForSource(state.workspace.analyses, node?.source).slice().reverse();
+  $("analysis-count").textContent = analyses.length;
+  $("analysis-list").replaceChildren(...analyses.slice(0, 25).map(analysis => {
+    const item = element("article", "analysis-item"), meta = element("div", "analysis-meta");
+    const hostRecord = array(ui.detail?.analyses).find(record => record.id === analysis.id);
+    const current = hostRecord?.status !== "historical" &&
+      analysisIsCurrent(analysis, node?.source, snapshot(state), Boolean(ui.detail?.source?.historical));
+    meta.append(element("span", "badge", "AI 解读 · 待核对"),
+      element("span", "", current ? "当前快照" : "历史快照 " + shortHash(analysis.graphSnapshotId)),
+      element("span", "", prettyTime(analysis.createdAt)));
+    item.append(meta, element("h3", "", analysis.title || AI_LABELS[analysis.kind] || "源码解读"),
+      element("div", "analysis-markdown", analysis.markdown));
+    const citations = element("div", "analysis-anchors");
+    for (const anchor of array(analysis.anchors)) citations.append(button(anchor.symbol + " · #" + shortHash(anchor.contentHash),
+      "text-button", () => { if (!visitAnchor(anchor)) toast("此来源未包含在当前图中，保留原始引用。"); }, anchorSummary(anchor)));
+    item.append(citations);
+    return item;
+  }));
+  if (!analyses.length) $("analysis-list").append(element("p", "panel-empty", "这里将显示明确回写的 AI 解读。源码事实以锚点与关系证据为准。"));
+}
+function requestAi(kindOverride) {
+  const config = state.workspace.config.ai;
+  if (config.mode === "disabled") return toast("本项目已关闭 AI，可在设置中显式启用。");
+  if (config.mode === "host-agent" && !config.providerId.trim() ||
+    config.mode === "compatible-api" && (!config.model.trim() || !config.endpoint.trim())) {
+    openSettings();
+    return toast("请先指定 AI 提供方或独立模型配置。");
+  }
+  const path = kindOverride === "flow" || $("ai-use-path").checked ? view.path : [view.selectedNode];
+  const nodeIds = [...new Set(path.filter(id => graphIndex.nodes.get(id)?.source))];
+  if (!nodeIds.length) return toast("请先选择有源码锚点的节点。", "error");
+  const kind = kindOverride || $("ai-kind").value;
+  $("ai-kind").value = kind;
+  send("ai-request", { nodeIds, kind, question: $("ai-question").value, createdAt: now() });
+  setInspector("analysis");
+}
+
+function configFingerprint(config) { return JSON.stringify(config); }
+function openSettings() {
+  if (!ui.settingsDirty) {
+    const config = state.workspace.config, ai = config.ai, analysis = config.analysis || {};
+    $("config-mode").value = ai.mode || "host-agent";
+    $("config-provider").value = ai.providerId || "";
+    $("config-endpoint").value = ai.endpoint || "";
+    $("config-model").value = ai.model || "";
+    $("config-secret-name").value = ai.secretName || "atlas-model-key";
+    $("config-metadata").checked = Boolean(analysis.useCargoMetadata);
+    $("config-max-files").value = analysis.maxFiles || 800;
+    $("config-max-nodes").value = analysis.maxNodes || 6000;
+  }
+  renderConfigMode();
+  $("settings-dialog").showModal();
+}
+function renderConfigMode() {
+  const mode = $("config-mode").value;
+  $("host-config").hidden = mode !== "host-agent";
+  $("api-config").hidden = mode !== "compatible-api";
+  $("disabled-config").hidden = mode !== "disabled";
+}
+function readConfigForm() {
+  return { ...state.workspace.config, schemaVersion: state.workspace.config.schemaVersion || 1,
+    projectId: currentProject(state),
+    ai: { mode: $("config-mode").value, providerId: $("config-provider").value.trim(),
+      endpoint: $("config-endpoint").value.trim(), model: $("config-model").value.trim(),
+      secretName: $("config-secret-name").value.trim() || "atlas-model-key" },
+    analysis: { ...state.workspace.config.analysis, maxFiles: Number($("config-max-files").value),
+      maxNodes: Number($("config-max-nodes").value), useCargoMetadata: $("config-metadata").checked } };
+}
+function saveConfig(event) {
+  event.preventDefault();
+  const config = readConfigForm();
+  if (config.ai.mode === "compatible-api") {
+    let url;
+    try { url = new URL(config.ai.endpoint); } catch { $("settings-status").textContent = "请输入完整的 Chat Completions 地址。"; return; }
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !config.ai.model) {
+      $("settings-status").textContent = "请输入 HTTP(S) 地址和明确模型名称；密钥请通过宿主秘密服务设置。"; return;
+    }
+  }
+  if (!Number.isInteger(config.analysis.maxFiles) || config.analysis.maxFiles < 1 ||
+    config.analysis.maxFiles > 4000 || !Number.isInteger(config.analysis.maxNodes) ||
+    config.analysis.maxNodes < 10 || config.analysis.maxNodes > 20000) {
+    $("settings-status").textContent = "文件上限为 1–4000，节点上限为 10–20000。"; return;
+  }
+  send("save-config", { config, expectedRevision: revision() }, { fingerprint: configFingerprint(config) });
+}
+function setSecret() {
+  const value = $("config-secret-value").value;
+  if (!value.trim()) { $("settings-status").textContent = "请输入要存入宿主的密钥。"; return; }
+  const draft = readConfigForm();
+  if (state.workspace.config.ai.mode !== "compatible-api" ||
+    state.workspace.config.ai.secretName !== draft.ai.secretName || ui.settingsDirty) {
+    $("settings-status").textContent = "请先保存独立 API 配置和密钥名称，再存入密钥。"; return;
+  }
+  // 密钥只发送给宿主秘密服务，不进入配置 JSON、笔记、日志或前端持久存储。
+  send("set-secret", { value });
+}
+async function saveExport(data) {
+  if (typeof host?.saveFile !== "function") {
+    toast("导出副本已由宿主写入项目 .atlas/exports/；当前宿主未提供另存对话框。");
+    return;
+  }
+  try {
+    const filename = text(data.filename).split(/[\\/]/).at(-1) || "atlas-reading-export.json";
+    const destination = await host.saveFile({ name: filename, data: data.content });
+    toast(destination ? "导出副本已另存到所选位置。" : "已取消另存。项目 .atlas/exports/ 中的副本仍保留。");
+  } catch (error) { toast("另存未完成：" + errorMessage(error) + "。项目导出副本仍保留。", "error"); }
+}
+async function chooseImportFile() {
+  if (typeof host?.openFile !== "function") {
+    $("import-status").textContent = "当前宿主未提供文件对话框，请粘贴 JSON 内容。"; return;
+  }
+  try {
+    const file = await host.openFile({});
+    if (!file) return;
+    const content = typeof file.data === "string" ? file.data :
+      new TextDecoder("utf-8", { fatal: true }).decode(file.data instanceof Uint8Array ? file.data : new Uint8Array(file.data));
+    setImportContent(content, file.name);
+  } catch (error) { $("import-status").textContent = errorMessage(error); }
+}
+function setImportContent(content, name = "粘贴内容") {
+  validateBundle(content);
+  // 大型 JSON 只渲染有界预览，完整字节仍在内存中参与后端校验与合并。
+  const large = content.length > 48000;
+  ui.importBundle = large ? content : null;
+  $("import-content").readOnly = large;
+  $("import-content").value = large ? content.slice(0, 4000) + "\n…（有界预览；将提交完整文件内容）" : content;
+  $("import-status").textContent = name + " · " + Math.ceil(new TextEncoder().encode(content).byteLength / 1024) + " KiB · 等待合并确认" +
+    (large ? " · 仅展示前 4000 字符" : "");
+}
+function clearImportContent() {
+  ui.importBundle = null; $("import-content").value = ""; $("import-content").readOnly = false;
+  $("import-status").textContent = ""; $("import-content").focus();
+}
+function confirmImport() {
+  const bundle = ui.importBundle ?? $("import-content").value;
+  try { validateBundle(bundle); } catch (error) { $("import-status").textContent = errorMessage(error); return; }
+  $("import-status").textContent = "正在检查并合并…";
+  send("import", { bundle, expectedRevision: revision() });
+}
+function saveView() {
+  const saved = viewForSave(view, ui.tab);
+  send("save-view", { view: saved, expectedRevision: revision() }, { fingerprint: JSON.stringify(saved) });
+}
+function restoreSavedView() {
+  view = restoreView(state.workspace.view, state.graph);
+  readFiltersFromView();
+  ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "map";
+  ui.focusHistory = []; ui.viewDirty = false; ui.detail = null;
+  ui.fitPending = !array(state.workspace.view?.filters).includes("layout:compact-v2");
+  ui.activeNoteId = ui.notePreferences.get(currentProject(state) + ":" + view.selectedNode) || null;
+  renderAll();
+  if (view.selectedNode) loadSelection();
+  toast("已恢复保存的视图；未保存的笔记与阅读草稿仍保留。");
+}
+function setupEvents() {
+  for (const node of $$("[data-tab]")) node.addEventListener("click", () => setTab(node.dataset.tab));
+  for (const node of $$("[data-go]")) node.addEventListener("click", () => setTab(node.dataset.go));
+  for (const node of $$("[data-inspector]")) node.addEventListener("click", () => setInspector(node.dataset.inspector));
+  for (const node of $$("[data-close-dialog]")) node.addEventListener("click", () => node.closest("dialog").close());
+  $("refresh").addEventListener("click", () => send("refresh"));
+  $("empty-analyze").addEventListener("click", () => send("refresh"));
+  $("settings-open").addEventListener("click", openSettings);
+  $("ai-settings").addEventListener("click", openSettings);
+  $("banner-dismiss").addEventListener("click", () => showBanner(""));
+  $("save-view").addEventListener("click", saveView);
+  $("restore-view").addEventListener("click", restoreSavedView);
+  $("export").addEventListener("click", () => send("export"));
+  $("import-open").addEventListener("click", () => $("import-dialog").showModal());
+  $("import-file").addEventListener("click", chooseImportFile);
+  $("import-clear").addEventListener("click", clearImportContent);
+  $("import-content").addEventListener("paste", event => {
+    const content = event.clipboardData?.getData("text/plain");
+    if (!content || content.length <= 48000) return;
+    event.preventDefault();
+    try { setImportContent(content); } catch (error) { $("import-status").textContent = errorMessage(error); }
+  });
+  $("confirm-import").addEventListener("click", confirmImport);
+
+  let searchTimer;
+  $("node-search").addEventListener("input", () => {
+    view.query = $("node-search").value; markViewDirty();
+    clearTimeout(searchTimer); searchTimer = setTimeout(() => { renderMap(); fitGraph(); }, 90);
+  });
+  $("kind-filter").addEventListener("change", () => { ui.kind = $("kind-filter").value; markViewDirty(); renderMap(); fitGraph(); });
+  $("edge-filter").addEventListener("change", () => { ui.edgeKind = $("edge-filter").value; markViewDirty(); renderMap(); });
+  $("show-candidates").addEventListener("change", () => { ui.candidates = $("show-candidates").checked; markViewDirty(); renderMap(); });
+  $("show-all-edges").addEventListener("change", () => { ui.allEdges = $("show-all-edges").checked; markViewDirty(); renderMap(); });
+  $("focus-node").addEventListener("click", () => focusNode(view.selectedNode));
+  $("upstream").addEventListener("click", () => focusNode(view.selectedNode, "upstream"));
+  $("downstream").addEventListener("click", () => focusNode(view.selectedNode, "downstream"));
+  $("focus-back").addEventListener("click", focusBack);
+  $("reset-map").addEventListener("click", resetMap);
+  $("show-hidden").addEventListener("click", () => { view.hidden = []; markViewDirty(); renderMap(); });
+  $("pin-node").addEventListener("click", () => {
+    view.pinned = view.pinned.includes(view.selectedNode) ? view.pinned.filter(id => id !== view.selectedNode) : [...view.pinned, view.selectedNode];
+    markViewDirty(); renderMap();
+  });
+  $("hide-node").addEventListener("click", () => {
+    if (view.selectedNode) view.hidden = [...new Set([...view.hidden, view.selectedNode])];
+    markViewDirty(); renderMap();
+  });
+  $("toggle-node-list").addEventListener("click", () => {
+    const actuallyVisible = getComputedStyle($("node-sidebar")).display !== "none";
+    ui.listOverride = !actuallyVisible; renderMap();
+  });
+  $("zoom-in").addEventListener("click", () => zoomGraph(1.2));
+  $("zoom-out").addEventListener("click", () => zoomGraph(1 / 1.2));
+  $("zoom-fit").addEventListener("click", fitGraph);
+  $("add-path").addEventListener("click", addToPath);
+  $("find-path").addEventListener("click", findPath);
+  $("path-target").addEventListener("keydown", event => { if (event.key === "Enter") findPath(); });
+  $("clear-path").addEventListener("click", () => { view.path = []; ui.flowIndex = -1; markViewDirty(); renderMap(); });
+  $("flow-prev").addEventListener("click", () => {
+    const index = Math.max(0, ui.flowIndex - 1);
+    if (view.path[index]) selectNode(view.path[index], true);
+  });
+  $("flow-next").addEventListener("click", () => {
+    const index = Math.min(view.path.length - 1, ui.flowIndex + 1);
+    if (view.path[index]) selectNode(view.path[index], true);
+  });
+  $("flow-explain").addEventListener("click", () => requestAi("flow"));
+  $("path-to-reading").addEventListener("click", () => {
+    createReading(true); setTab("records"); $("reading-title").focus();
+  });
+  $("open-source").addEventListener("click", () => { if (view.selectedNode) send("open-source", { nodeId: view.selectedNode }); });
+  $("source-wrap").addEventListener("click", () => {
+    const active = $("source-code").classList.toggle("wrap");
+    $("source-wrap").setAttribute("aria-pressed", String(active));
+  });
+  for (const node of $$("[data-semantic]")) node.addEventListener("click", () => {
+    if (view.selectedNode) send("semantic", { nodeId: view.selectedNode, kind: node.dataset.semantic });
+  });
+  $("ai-send").addEventListener("click", () => requestAi());
+  $("new-note").addEventListener("click", () => chooseNote(null));
+  $("note-form").addEventListener("input", readNoteForm);
+  $("note-form").addEventListener("change", readNoteForm);
+  $("note-form").addEventListener("submit", saveNote);
+  $("migrate-note").addEventListener("click", openMigration);
+  $("confirm-migration").addEventListener("click", confirmMigration);
+  $("new-reading").addEventListener("click", () => { createReading(); renderJournal(); $("reading-title").focus(); });
+  $("reading-form").addEventListener("input", readReadingForm);
+  $("reading-form").addEventListener("submit", saveReading);
+  $("reading-capture").addEventListener("click", captureReadingAnchors);
+  $("settings-form").addEventListener("input", event => { if (event.target.id !== "config-secret-value") ui.settingsDirty = true; });
+  $("settings-form").addEventListener("change", event => {
+    if (event.target.id !== "config-secret-value") ui.settingsDirty = true;
+    renderConfigMode();
+  });
+  $("settings-form").addEventListener("submit", saveConfig);
+  $("set-secret").addEventListener("click", setSecret);
+  setupGraphGestures();
+  document.addEventListener("keydown", event => {
+    const editing = event.target.matches("input,textarea,select,[contenteditable]");
+    if (event.key === "/" && !editing && !document.querySelector("dialog[open]")) {
+      event.preventDefault(); setTab("map"); $("node-search").focus();
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !document.querySelector("dialog[open]")) {
+      event.preventDefault();
+      if (ui.tab === "records") saveReading(event);
+      else if (ui.tab === "map" && ui.inspector === "notes") saveNote(event);
+      else saveView();
+    }
+  });
+  $("node-list").addEventListener("keydown", event => {
+    if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    const buttons = [...$("node-list").querySelectorAll(".node-select")];
+    const index = buttons.indexOf(document.activeElement);
+    if (index < 0) return;
+    event.preventDefault();
+    buttons[clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, buttons.length - 1)]?.focus();
+  });
+  window.addEventListener("beforeunload", event => {
+    const dirty = [...ui.noteDrafts.values()].some(d => d.dirty) || [...ui.readingDrafts.values()].some(d => d.dirty) || ui.reading?.dirty;
+    if (dirty) { event.preventDefault(); event.returnValue = ""; }
+  });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => { if (ui.fitPending && ui.tab === "map") fitGraph(); }).observe($("graph-viewport"));
+  }
+}
+function setupGraphGestures() {
+  const viewport = $("graph-viewport");
+  let drag = null;
+  viewport.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || event.target.closest(".graph-node,button")) return;
+    drag = { x: event.clientX, y: event.clientY, panX: view.panX, panY: view.panY, pointer: event.pointerId };
+    viewport.setPointerCapture(event.pointerId);
+    viewport.classList.add("dragging");
+    viewport.focus({ preventScroll: true });
+  });
+  viewport.addEventListener("pointermove", event => {
+    if (!drag || drag.pointer !== event.pointerId) return;
+    view.panX = drag.panX + event.clientX - drag.x; view.panY = drag.panY + event.clientY - drag.y;
+    applyTransform();
+  });
+  const stop = event => {
+    if (!drag) return;
+    if (viewport.hasPointerCapture(event.pointerId)) viewport.releasePointerCapture(event.pointerId);
+    drag = null; viewport.classList.remove("dragging"); markViewDirty();
+  };
+  viewport.addEventListener("pointerup", stop); viewport.addEventListener("pointercancel", stop);
+  const gesture = { active: false, scale: 1, endedAt: -Infinity };
+  const gesturePoint = event => {
+    const rect = viewport.getBoundingClientRect();
+    return event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom ?
+      { x: event.clientX - rect.left, y: event.clientY - rect.top } : { x: rect.width / 2, y: rect.height / 2 };
+  };
+  viewport.addEventListener("wheel", event => {
+    event.preventDefault();
+    const rect = viewport.getBoundingClientRect(), intent = wheelIntent(event, rect);
+    if (intent.kind === "zoom") {
+      // WebKit 同时发出 gesture 和 ctrl-wheel 时只处理 gesture，避免一次捏合放大两次。
+      if (gesture.active || performance.now() - gesture.endedAt < 120) return;
+      zoomGraph(intent.factor, gesturePoint(event));
+    } else {
+      view.panX += intent.dx; view.panY += intent.dy;
+      applyTransform(); markViewDirty();
+    }
+  }, { passive: false });
+  viewport.addEventListener("gesturestart", event => {
+    event.preventDefault(); gesture.active = true; gesture.scale = Number(event.scale) || 1;
+  }, { passive: false });
+  viewport.addEventListener("gesturechange", event => {
+    if (!gesture.active) return;
+    event.preventDefault();
+    const scale = Number(event.scale);
+    if (Number.isFinite(scale) && scale > 0) {
+      zoomGraph(scale / gesture.scale, gesturePoint(event)); gesture.scale = scale;
+    }
+  }, { passive: false });
+  viewport.addEventListener("gestureend", event => {
+    event.preventDefault(); gesture.active = false; gesture.endedAt = performance.now();
+  }, { passive: false });
+  viewport.addEventListener("keydown", event => {
+    if (event.target !== viewport) return;
+    const actions = { "+": () => zoomGraph(1.2), "=": () => zoomGraph(1.2), "-": () => zoomGraph(1 / 1.2),
+      "0": fitGraph, ArrowLeft: () => { view.panX += 50; }, ArrowRight: () => { view.panX -= 50; },
+      ArrowUp: () => { view.panY += 50; }, ArrowDown: () => { view.panY -= 50; }, Escape: focusBack };
+    if (actions[event.key]) { event.preventDefault(); actions[event.key](); applyTransform(); markViewDirty(); }
+  });
+}
+function applyTheme(theme) {
+  if (!theme) return;
+  document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
+  for (const [key, value] of Object.entries(theme.vars || {})) {
+    if (key.startsWith("--openidea-")) document.documentElement.style.setProperty(key, text(value));
+  }
+}
+
+setupEvents();
+createReading(false);
+renderAll();
+if (connected) {
+  if (host.theme) applyTheme(host.theme);
+  if (typeof host.onThemeChange === "function") host.onThemeChange(applyTheme);
+  host.onMessage(raw => { receive(raw).catch(error => showBanner("处理宿主响应失败：" + errorMessage(error), "error")); });
+  setInterval(() => { if (transport.expire().length) showBanner("大型消息未在 30 秒内完整送达，请重新分析或刷新视图。", "warning"); }, 5000);
+  send("ready");
+} else {
+  showBanner("当前为静态页面，未连接 OpenIDEA 宿主。没有加载任何演示项目或模拟结果。", "warning");
+}

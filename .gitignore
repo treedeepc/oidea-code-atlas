@@ -1,1 +1,8 @@
 /target
+/dist
+/.atlas
+/.superpowers
+*.oiplugin
+.DS_Store
+
+/.openidea/

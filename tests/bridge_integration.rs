@@ -1,0 +1,976 @@
+use openidea_plugin::views::{ViewEvent, Views};
+use openidea_plugin::{
+    Event, FilesChanged, HttpResponse, Location, McpProvider, Plugin, Position, Range,
+    mock::MockHost,
+};
+use openidea_plugin_treedeep_atlas::{Main, ai, model::SourceAnchor};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const ROOT: &str = "/project";
+const SOURCE: &str = "pub fn greet() { helper(); }\nfn helper() {}\nfn caller() { greet(); }\n";
+const CAPS: &[&str] = &[
+    "project.read",
+    "project.write",
+    "editor.read",
+    "events",
+    "agents",
+    "code.semantics",
+    "vcs.read",
+];
+static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+fn setup() -> (MockHost, Main, Value) {
+    let host = MockHost::install().with_capabilities(CAPS);
+    host.add_file(
+        "Cargo.toml",
+        "[package]\nname=\"bridge-demo\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    host.add_file("src/lib.rs", SOURCE);
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    (host, plugin, state)
+}
+
+// 经过真实 Views::handle 和 SDK MockHost 的消息管道，不直接调用内部实现冒充闭环。
+fn latest_binding(host: &MockHost) -> (String, String) {
+    let messages = host.view_messages();
+    for (_, raw) in messages.iter().rev() {
+        let mut value: Value = serde_json::from_str(raw).unwrap();
+        if value["type"] == "transport-chunk" {
+            let transfer = value["data"]["transferId"].as_str().unwrap();
+            let mut chunks = BTreeMap::new();
+            for (_, raw) in messages
+                .iter()
+                .rev()
+                .filter(|(_, raw)| raw.contains(transfer))
+            {
+                let piece: Value = serde_json::from_str(raw).unwrap();
+                chunks.insert(
+                    piece["data"]["index"].as_u64().unwrap(),
+                    piece["data"]["chunk"].as_str().unwrap().to_string(),
+                );
+                if chunks.len() == value["data"]["total"].as_u64().unwrap() as usize {
+                    break;
+                }
+            }
+            let Ok(complete) = serde_json::from_str(&chunks.into_values().collect::<String>())
+            else {
+                continue;
+            };
+            value = complete;
+        }
+        let data = &value["data"];
+        if let (Some(project), Some(snapshot)) = (
+            data["projectId"].as_str(),
+            data["graph"]["snapshotId"]
+                .as_str()
+                .or(data["snapshotId"].as_str()),
+        ) {
+            return (project.to_string(), snapshot.to_string());
+        }
+    }
+    (String::new(), String::new())
+}
+fn current_stream_timer(host: &MockHost) -> String {
+    ai::stream_timer(&latest_binding(host).0)
+}
+fn current_refresh_timer(host: &MockHost) -> String {
+    openidea_plugin_treedeep_atlas::model::stable_id("atlas-refresh", &latest_binding(host).0)
+}
+fn send(plugin: &mut Main, host: &MockHost, kind: &str, mut payload: Value) -> Value {
+    if kind != "ready" {
+        let (project_id, snapshot_id) = latest_binding(host);
+        let object = payload.as_object_mut().unwrap();
+        object.entry("projectId").or_insert(json!(project_id));
+        object
+            .entry("expectedSnapshotId")
+            .or_insert(json!(snapshot_id));
+    }
+    send_unbound(plugin, host, kind, payload)
+}
+fn send_unbound(plugin: &mut Main, host: &MockHost, kind: &str, payload: Value) -> Value {
+    let id = format!("test-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let before = host.view_messages().len();
+    plugin
+        .handle(
+            "atlas",
+            ViewEvent::Message(json!({"requestId":id,"type":kind,"payload":payload}).to_string()),
+            &host.invocation(),
+        )
+        .unwrap();
+    let messages = host.view_messages();
+    let mut chunks: BTreeMap<usize, String> = BTreeMap::new();
+    for (_, message) in &messages[before..] {
+        assert!(
+            message.len() < 8 * 1024 * 1024,
+            "SDK 单条消息限制必须由桥主动遵守"
+        );
+        let value: Value = serde_json::from_str(message).unwrap();
+        if value["requestId"] != id {
+            continue;
+        }
+        if value["type"] == "transport-chunk" {
+            chunks.insert(
+                value["data"]["index"].as_u64().unwrap() as usize,
+                value["data"]["chunk"].as_str().unwrap().into(),
+            );
+        } else {
+            return value;
+        }
+    }
+    assert!(!chunks.is_empty(), "no response for {kind}");
+    serde_json::from_str(&chunks.into_values().collect::<String>()).unwrap()
+}
+
+fn success(plugin: &mut Main, host: &MockHost, kind: &str, payload: Value) -> Value {
+    let reply = send(plugin, host, kind, payload);
+    assert_eq!(reply["ok"], true, "{kind}: {reply}");
+    reply["data"].clone()
+}
+fn node(state: &Value, name: &str) -> Value {
+    state["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["name"] == name)
+        .unwrap_or_else(|| panic!("missing node {name}: {}", state["graph"]))
+        .clone()
+}
+fn host_ai(plugin: &mut Main, host: &MockHost, state: &Value) -> Value {
+    let mut config = state["workspace"]["config"].clone();
+    config["ai"]["mode"] = json!("host-agent");
+    config["ai"]["providerId"] = json!("user-chosen-provider");
+    success(
+        plugin,
+        host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    )
+}
+fn start_ai(plugin: &mut Main, host: &MockHost, state: &Value) -> Value {
+    success(
+        plugin,
+        host,
+        "ai-request",
+        json!({"nodeIds":[node(state,"greet")["id"]],
+        "kind":"explain","question":"解释函数边界","createdAt":"2026-12-11T00:00:00Z"}),
+    )
+}
+fn submission(request: &Value) -> Value {
+    let anchor: SourceAnchor = serde_json::from_value(request["anchors"][0].clone()).unwrap();
+    json!({"projectId":request["projectId"],"requestId":request["id"],"graphSnapshotId":request["graphSnapshotId"],
+        "title":"函数说明","markdown":"源码事实：函数调用 helper。推断：这是入口辅助逻辑。","citations":[ai::anchor_key(&anchor)]})
+}
+fn note_payload(state: &Value) -> Value {
+    json!({"nodeId":node(state,"greet")["id"],"title":"阅读笔记","body":"需要检查边界",
+        "status":"draft","tags":["review"],"scope":"project-usage","author":"reader",
+        "expectedRevision":state["workspace"]["revision"],"createdAt":"2026-12-11T00:00:00Z"})
+}
+
+#[test]
+fn real_view_bridge_analyzes_and_rejects_no_project() {
+    let (host, mut plugin, state) = setup();
+    assert_eq!(state["projectRoot"], ROOT);
+    assert_eq!(state["graph"]["project"]["language"], "rust");
+    assert!(!state["graph"]["nodes"].as_array().unwrap().is_empty());
+    assert!(host.process_runs().is_empty(), "默认不能运行 Cargo");
+    assert!(host.requests().is_empty(), "打开工作区不能调用模型");
+    assert!(host.path_subscriptions().contains_key("document-changed"));
+    plugin
+        .run_command("open", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(host.revealed_views().last().unwrap(), "atlas");
+    host.set_project_root(None);
+    assert_eq!(
+        send(&mut plugin, &host, "ready", json!({}))["error"]["code"],
+        "NO_PROJECT"
+    );
+}
+
+#[test]
+fn source_preview_open_and_unsaved_snapshot_are_real() {
+    let (host, mut plugin, state) = setup();
+    let selected = node(&state, "greet");
+    let preview = success(
+        &mut plugin,
+        &host,
+        "select-node",
+        json!({"nodeId":selected["id"]}),
+    );
+    assert_eq!(preview["source"]["text"], SOURCE);
+    assert_eq!(preview["source"]["available"], true);
+    success(
+        &mut plugin,
+        &host,
+        "open-source",
+        json!({"nodeId":selected["id"]}),
+    );
+    assert_eq!(host.opened_locations()[0].0, "/project/src/lib.rs");
+    host.open_editor(
+        "/project/src/lib.rs",
+        "rust",
+        "pub fn greet() { /* dirty */ }\n",
+        &[(0, 8, 0, 8)],
+    );
+    let refreshed = success(&mut plugin, &host, "refresh", json!({}));
+    assert_eq!(node(&refreshed, "greet")["source"]["unsaved"], true);
+    plugin
+        .run_command("focus-current", &host.invocation(), None)
+        .unwrap();
+}
+
+#[test]
+fn writes_append_notes_conflicts_preserve_and_restart_restores() {
+    let (host, mut plugin, state) = setup();
+    let saved = success(&mut plugin, &host, "save-note", note_payload(&state));
+    assert_eq!(saved["workspace"]["notes"].as_array().unwrap().len(), 1);
+    let mut edit = note_payload(&saved);
+    edit["noteId"] = saved["workspace"]["notes"][0]["id"].clone();
+    edit["body"] = json!("新增理解，不覆盖旧修订");
+    let revised = success(&mut plugin, &host, "save-note", edit);
+    assert_eq!(
+        revised["workspace"]["notes"][0]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        send(&mut plugin, &host, "save-note", note_payload(&state))["error"]["code"],
+        "STALE_REVISION"
+    );
+    let mut restarted = Main::default();
+    let restored = success(&mut restarted, &host, "ready", json!({}));
+    assert_eq!(
+        restored["workspace"]["notes"][0]["revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let exported = success(&mut restarted, &host, "export", json!({}));
+    let project = host.invocation().project().unwrap();
+    assert!(
+        project
+            .read_file(exported["projectPath"].as_str().unwrap())
+            .is_ok()
+    );
+}
+
+#[test]
+fn denied_save_never_changes_in_memory_revision_or_notes() {
+    let (host, mut plugin, state) = setup();
+    let host = host.with_capabilities(&["project.read", "editor.read", "events"]);
+    let reply = send(&mut plugin, &host, "save-note", note_payload(&state));
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], "PERMISSION_DENIED");
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        after["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    assert!(after["workspace"]["notes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn excludes_atlas_and_marks_source_events_without_own_save_loop() {
+    let (host, mut plugin, _) = setup();
+    host.add_file(".atlas/should-not-scan.rs", "fn atlas_private() {}");
+    let state = success(&mut plugin, &host, "refresh", json!({}));
+    assert!(
+        !state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "atlas_private")
+    );
+    plugin.handle_events(
+        &[Event::FilesChanged(FilesChanged {
+            project: Some(ROOT.into()),
+            modified: vec!["/project/.atlas/notes/fake.rs".into()],
+            ..Default::default()
+        })],
+        &host.invocation(),
+    );
+    assert!(!host.timers().contains_key(&current_refresh_timer(&host)));
+    plugin.handle_events(
+        &[Event::FilesChanged(FilesChanged {
+            project: Some(ROOT.into()),
+            modified: vec!["/project/src/lib.rs".into()],
+            ..Default::default()
+        })],
+        &host.invocation(),
+    );
+    assert!(host.timers().contains_key(&current_refresh_timer(&host)));
+    let selected = send(
+        &mut plugin,
+        &host,
+        "select-node",
+        json!({"nodeId":node(&state,"greet")["id"]}),
+    );
+    assert_eq!(selected["data"]["source"]["historical"], true);
+}
+
+#[test]
+fn semantic_results_use_utf16_locations_and_confirmed_evidence() {
+    let (host, mut plugin, state) = setup();
+    host.set_lsp_references(
+        ROOT,
+        "/project/src/lib.rs",
+        Position::new(0, 7),
+        vec![Location {
+            path: "/project/src/lib.rs".into(),
+            range: Range::new(Position::new(2, 14), Position::new(2, 19)),
+        }],
+    );
+    let result = success(
+        &mut plugin,
+        &host,
+        "semantic",
+        json!({"nodeId":node(&state,"greet")["id"],"kind":"references"}),
+    );
+    assert_eq!(result["added"], 1);
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        state["graph"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["kind"] == "references"
+                && edge["confidence"] == "confirmed"
+                && edge["evidence"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("LSP references"))
+    );
+}
+
+#[test]
+fn host_prefill_requires_user_provider_and_mcp_submission_is_idempotent() {
+    let (host, mut plugin, state) = setup();
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-request",
+            json!({
+        "nodeIds":[node(&state,"greet")["id"]],"kind":"explain"})
+        )["error"]["code"],
+        "AI_CONFIG"
+    );
+    let configured = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &configured);
+    assert_eq!(started["delivery"], "host-prefill");
+    assert_eq!(started["request"]["status"], "handed-off");
+    assert_eq!(host.agent_tasks()[0].provider, "user-chosen-provider");
+    assert!(host.requests().is_empty());
+    let request = &started["request"];
+    let context: Value = serde_json::from_str(
+        &plugin
+            .call(
+                "atlas_context",
+                &json!({"projectId":request["projectId"],"requestId":request["id"]}).to_string(),
+                &host.invocation(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        context["sources"][0]["anchor"]["excerpt"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    let body = submission(request);
+    let first: Value = serde_json::from_str(
+        &plugin
+            .call("atlas_submit", &body.to_string(), &host.invocation())
+            .unwrap(),
+    )
+    .unwrap();
+    let repeated: Value = serde_json::from_str(
+        &plugin
+            .call("atlas_submit", &body.to_string(), &host.invocation())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["revision"], repeated["revision"]);
+    assert_eq!(first["analysis"]["id"], repeated["analysis"]["id"]);
+    let mut changed = body.clone();
+    changed["markdown"] = json!("不同的重复结果");
+    assert!(
+        plugin
+            .call("atlas_submit", &changed.to_string(), &host.invocation())
+            .unwrap_err()
+            .to_string()
+            .contains("REQUEST_ALREADY_COMPLETED")
+    );
+    let mut wrong = body;
+    wrong["projectId"] = json!("another-project");
+    assert!(
+        plugin
+            .call("atlas_submit", &wrong.to_string(), &host.invocation())
+            .unwrap_err()
+            .to_string()
+            .contains("PROJECT_MISMATCH")
+    );
+}
+
+#[test]
+fn cancelled_and_changed_source_reject_late_host_results() {
+    let (host, mut plugin, state) = setup();
+    let configured = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &configured);
+    success(
+        &mut plugin,
+        &host,
+        "ai-cancel",
+        json!({"requestId":started["request"]["id"]}),
+    );
+    assert!(
+        plugin
+            .call(
+                "atlas_submit",
+                &submission(&started["request"]).to_string(),
+                &host.invocation()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("REQUEST_CANCELLED")
+    );
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    let other = start_ai(&mut plugin, &host, &state);
+    host.add_file("src/lib.rs", "pub fn greet() { /* source changed */ }\n");
+    assert!(
+        plugin
+            .call(
+                "atlas_submit",
+                &submission(&other["request"]).to_string(),
+                &host.invocation()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("STALE_SOURCE")
+    );
+}
+
+fn compatible(
+    host: MockHost,
+    plugin: &mut Main,
+    state: &Value,
+    response: impl Fn(&str) -> Vec<u8> + 'static,
+) -> (MockHost, Value) {
+    let host = host.with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "events",
+        "net:model.example",
+        "secrets",
+    ]);
+    host.declare_secret(ai::SECRET_NAME);
+    host.set_secret(ai::SECRET_NAME, "test-only-not-a-real-credential");
+    let anchor: SourceAnchor =
+        serde_json::from_value(node(state, "greet")["source"].clone()).unwrap();
+    let citation = ai::anchor_key(&anchor);
+    host.on_fetch(move |request| {
+        assert_eq!(request.timeout_ms, Some(8000));
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization"
+                    && value == "Bearer test-only-not-a-real-credential")
+        );
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/event-stream".into())],
+            body: response(&citation),
+        })
+    });
+    let mut config = state["workspace"]["config"].clone();
+    config["ai"]["mode"] = json!("compatible-api");
+    config["ai"]["endpoint"] = json!("https://model.example/v1/chat/completions");
+    config["ai"]["model"] = json!("mock-only-model");
+    let state = success(
+        plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    (host, state)
+}
+fn sse_result(citation: &str) -> Vec<u8> {
+    let result =
+        json!({"title":"流式结果","markdown":"源码事实与 AI 推断分开。","citations":[citation]})
+            .to_string();
+    format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":result}}]})
+    )
+    .into_bytes()
+}
+
+#[test]
+fn compatible_sse_completes_on_timer_and_secret_stays_out_of_workspace() {
+    let (host, mut plugin, state) = setup();
+    let (host, state) = compatible(host, &mut plugin, &state, sse_result);
+    let started = start_ai(&mut plugin, &host, &state);
+    assert_eq!(started["request"]["status"], "streaming");
+    let timer = host.fire_timer(&current_stream_timer(&host)).unwrap();
+    plugin.handle_events(&[timer], &host.invocation());
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(state["workspace"]["requests"][0]["status"], "completed");
+    assert_eq!(
+        state["workspace"]["analyses"][0]["origin"],
+        "compatible-api"
+    );
+    assert!(
+        !state
+            .to_string()
+            .contains("test-only-not-a-real-credential")
+    );
+    assert!(!host.timers().contains_key(&current_stream_timer(&host)));
+}
+
+#[test]
+fn compatible_cancel_and_malformed_stream_do_not_save_an_analysis() {
+    let (host, mut plugin, state) = setup();
+    let (host, state) = compatible(host, &mut plugin, &state, sse_result);
+    let started = start_ai(&mut plugin, &host, &state);
+    success(
+        &mut plugin,
+        &host,
+        "ai-cancel",
+        json!({"requestId":started["request"]["id"]}),
+    );
+    plugin.handle_events(
+        &[Event::Timer(current_stream_timer(&host))],
+        &host.invocation(),
+    );
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        after["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    host.on_fetch(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: b"data: {bad-json}\n\n".to_vec(),
+        })
+    });
+    let started = start_ai(&mut plugin, &host, &after);
+    plugin.handle_events(
+        &[host.fire_timer(&current_stream_timer(&host)).unwrap()],
+        &host.invocation(),
+    );
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    let request = after["workspace"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == started["request"]["id"])
+        .unwrap();
+    assert_eq!(request["status"], "failed");
+    assert!(
+        after["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn compatible_late_stream_checks_live_hash_even_without_file_event() {
+    let (host, mut plugin, state) = setup();
+    let (host, state) = compatible(host, &mut plugin, &state, sse_result);
+    start_ai(&mut plugin, &host, &state);
+    host.add_file(
+        "src/lib.rs",
+        "pub fn greet() { /* changed before commit */ }\n",
+    );
+    plugin.handle_events(
+        &[host.fire_timer(&current_stream_timer(&host)).unwrap()],
+        &host.invocation(),
+    );
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(state["workspace"]["requests"][0]["status"], "failed");
+    assert!(
+        state["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn metadata_requires_explicit_opt_in_and_denied_process_falls_back_honestly() {
+    let (host, mut plugin, state) = setup();
+    assert!(host.process_runs().is_empty());
+    let mut config = state["workspace"]["config"].clone();
+    config["analysis"]["useCargoMetadata"] = json!(true);
+    let state = success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    assert!(state["warnings"].as_array().unwrap().iter().any(|warning| {
+        warning.as_str().unwrap().contains("Cargo metadata")
+            && warning.as_str().unwrap().contains("process:cargo")
+    }));
+    assert!(!state["graph"]["nodes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn large_unicode_source_uses_lossless_bounded_transport_chunks() {
+    let (host, mut plugin, state) = setup();
+    let mut config = state["workspace"]["config"].clone();
+    config["analysis"]["maxFileBytes"] = json!(2 * 1024 * 1024);
+    success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    let source = format!("// {}\npub fn greet() {{}}\n", "源码🙂".repeat(110_000));
+    host.add_file("src/lib.rs", &source);
+    let state = success(&mut plugin, &host, "refresh", json!({}));
+    let before = host.view_messages().len();
+    let preview = success(
+        &mut plugin,
+        &host,
+        "select-node",
+        json!({"nodeId":node(&state,"greet")["id"]}),
+    );
+    assert_eq!(preview["source"]["text"], source);
+    let messages = host.view_messages();
+    assert!(
+        messages[before..].iter().any(
+            |(_, raw)| serde_json::from_str::<Value>(raw).unwrap()["type"] == "transport-chunk"
+        )
+    );
+}
+
+#[test]
+fn ai_context_budget_keeps_source_once_and_rejects_unknown_citations() {
+    use openidea_plugin_treedeep_atlas::model::*;
+    let excerpt = "中🙂".repeat(50_000);
+    let anchor = SourceAnchor {
+        project_id: "p".into(),
+        snapshot_id: "s".into(),
+        excerpt: excerpt.clone(),
+        ..Default::default()
+    };
+    let graph = Graph {
+        project: ProjectInfo {
+            id: "p".into(),
+            ..Default::default()
+        },
+        snapshot_id: "s".into(),
+        nodes: vec![GraphNode {
+            id: "n".into(),
+            source: Some(anchor.clone()),
+            ..Default::default()
+        }],
+        edges: vec![GraphEdge {
+            from: "n".into(),
+            to: "n".into(),
+            source: Some(anchor.clone()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let request = AiRequest {
+        id: "r".into(),
+        project_id: "p".into(),
+        graph_snapshot_id: "s".into(),
+        anchors: vec![anchor],
+        ..Default::default()
+    };
+    let context = ai::request_context(&graph, &request).unwrap();
+    assert!(context.to_string().len() < 96 * 1024);
+    assert_eq!(context["sources"][0]["anchor"]["excerpt"], "");
+    assert!(context["sources"][0]["excerpt"].as_str().unwrap().len() <= 8 * 1024);
+    let invalid = ai::AiResult {
+        title: "标题".into(),
+        markdown: "内容".into(),
+        citations: vec!["invented".into()],
+    };
+    assert!(
+        ai::validate_result(&invalid, &request)
+            .unwrap_err()
+            .starts_with("INVALID_CITATION")
+    );
+}
+
+#[test]
+fn historical_reading_remains_editable_without_rebinding_original_sources() {
+    let (host, mut plugin, state) = setup();
+    let anchor = node(&state, "greet")["source"].clone();
+    let record = json!({"id":"","title":"历史阅读","question":"原始边界","anchors":[anchor.clone()],
+        "summary":"初始理解","candidateChanges":[],"constraints":[],"verificationClues":[],"questions":[],
+        "createdAt":"2026-12-11T00:00:00Z","updatedAt":"2026-12-11T00:00:00Z"});
+    let saved = success(
+        &mut plugin,
+        &host,
+        "save-reading",
+        json!({"record":record,"expectedRevision":0}),
+    );
+    host.add_file("src/lib.rs", "pub fn greet() { /* new version */ }\n");
+    let refreshed = success(&mut plugin, &host, "refresh", json!({}));
+    let mut edited = saved["workspace"]["readings"][0].clone();
+    edited["summary"] = json!("后续理解，仍引用旧版本");
+    edited["anchors"] = json!([]);
+    let updated = success(
+        &mut plugin,
+        &host,
+        "save-reading",
+        json!({"record":edited,"expectedRevision":refreshed["workspace"]["revision"]}),
+    );
+    assert_eq!(updated["workspace"]["readings"][0]["anchors"][0], anchor);
+    assert_eq!(
+        updated["workspace"]["readings"][0]["summary"],
+        "后续理解，仍引用旧版本"
+    );
+    let mut malicious = updated["workspace"]["readings"][0].clone();
+    let mut foreign = anchor;
+    foreign["path"] = json!("../outside.rs");
+    malicious["anchors"] = json!([foreign]);
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "save-reading",
+            json!({
+        "record":malicious,"expectedRevision":updated["workspace"]["revision"]})
+        )["error"]["code"],
+        "SOURCE_MISMATCH"
+    );
+}
+
+#[test]
+fn explicit_refresh_recovers_external_manifest_revision_conflict() {
+    use openidea_plugin_treedeep_atlas::{bridge::HostFiles, store::AtlasStore};
+    let (host, mut plugin, state) = setup();
+    let saved = success(&mut plugin, &host, "save-note", note_payload(&state));
+    let project = host.invocation().project().unwrap();
+    let files = HostFiles { project: &project };
+    let store = AtlasStore::new(&files, ROOT);
+    let mut concurrent = store.load().unwrap();
+    let revision = concurrent.revision;
+    concurrent.view.query = "other-window".into();
+    store.save(&mut concurrent, revision).unwrap();
+    let failed = send(&mut plugin, &host, "save-note", note_payload(&saved));
+    assert_eq!(failed["error"]["code"], "STALE_REVISION");
+    let reloaded = success(&mut plugin, &host, "refresh", json!({}));
+    assert_eq!(reloaded["workspace"]["revision"], concurrent.revision);
+    assert_eq!(reloaded["workspace"]["view"]["query"], "other-window");
+}
+
+#[test]
+fn exported_large_bundle_round_trips_through_reordered_inbound_chunks() {
+    let (host, mut plugin, mut state) = setup();
+    for index in 0..6 {
+        let mut payload = note_payload(&state);
+        payload["title"] = json!(format!("长笔记 {index}"));
+        payload["body"] = json!("阅读内容🙂".repeat(12_000));
+        state = success(&mut plugin, &host, "save-note", payload);
+    }
+    let exported = success(&mut plugin, &host, "export", json!({}));
+    let request_id = "large-import-roundtrip";
+    let raw = json!({"requestId":request_id,"type":"import","payload":{
+        "projectId":state["projectId"],"bundle":exported["content"],"expectedRevision":state["workspace"]["revision"]
+    }}).to_string();
+    assert!(raw.len() > 1024 * 1024);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < raw.len() {
+        let mut end = (start + 200 * 1024).min(raw.len());
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        parts.push(raw[start..end].to_owned());
+        start = end;
+    }
+    let before = host.view_messages().len();
+    for index in (0..parts.len()).rev() {
+        let message = json!({"requestId":request_id,"type":"transport-chunk","payload":{
+            "projectId":state["projectId"],"transferId":"roundtrip","index":index,"total":parts.len(),"chunk":parts[index]
+        }}).to_string();
+        plugin
+            .handle(
+                "atlas",
+                ViewEvent::Message(message.clone()),
+                &host.invocation(),
+            )
+            .unwrap();
+        if index == parts.len() - 1 {
+            plugin
+                .handle("atlas", ViewEvent::Message(message), &host.invocation())
+                .unwrap();
+            assert_eq!(
+                host.view_messages().len(),
+                before,
+                "不完整分片不得执行导入或伪报完成"
+            );
+        }
+    }
+    let mut replies = BTreeMap::new();
+    for (_, raw) in &host.view_messages()[before..] {
+        let value: Value = serde_json::from_str(raw).unwrap();
+        if value["requestId"] != request_id {
+            continue;
+        }
+        assert_eq!(value["type"], "transport-chunk");
+        replies.insert(
+            value["data"]["index"].as_u64().unwrap(),
+            value["data"]["chunk"].as_str().unwrap().to_owned(),
+        );
+    }
+    let result: Value = serde_json::from_str(&replies.into_values().collect::<String>()).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        result["data"]["workspace"]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(result["data"]["importReport"]["skipped"], 6);
+}
+
+#[test]
+fn source_intents_require_project_and_displayed_snapshot() {
+    let (host, mut plugin, state) = setup();
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "save-note", note_payload(&state))["error"]["code"],
+        "PROJECT_CONTEXT_REQUIRED"
+    );
+    let mut missing_snapshot = note_payload(&state);
+    missing_snapshot["projectId"] = state["projectId"].clone();
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "save-note", missing_snapshot)["error"]["code"],
+        "SNAPSHOT_REQUIRED"
+    );
+    assert_eq!(
+        send_unbound(
+            &mut plugin,
+            &host,
+            "select-node",
+            json!({
+                "projectId":state["projectId"],"nodeId":node(&state,"greet")["id"]
+            })
+        )["error"]["code"],
+        "SNAPSHOT_REQUIRED"
+    );
+}
+
+#[test]
+fn queued_stale_snapshot_cannot_bind_or_migrate_stable_node_id() {
+    let (host, mut plugin, state) = setup();
+    let saved = success(&mut plugin, &host, "save-note", note_payload(&state));
+    let old_node = node(&saved, "greet");
+    let old_snapshot = saved["graph"]["snapshotId"].clone();
+    // 等长改动保留声明范围与 nodeId，专门验证仅靠节点 ID 和成果 revision 无法挡住旧请求。
+    host.add_file("src/lib.rs", &SOURCE.replacen("helper();", "caller();", 1));
+    let refreshed = success(&mut plugin, &host, "refresh", json!({}));
+    assert_eq!(
+        refreshed["workspace"]["revision"],
+        saved["workspace"]["revision"]
+    );
+    assert_eq!(
+        node(&refreshed, "greet")["id"],
+        old_node["id"],
+        "此回归必须覆盖稳定nodeId"
+    );
+    assert_ne!(refreshed["graph"]["snapshotId"], old_snapshot);
+    let mut queued = note_payload(&saved);
+    queued["projectId"] = saved["projectId"].clone();
+    queued["expectedSnapshotId"] = old_snapshot.clone();
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "save-note", queued)["error"]["code"],
+        "STALE_SOURCE"
+    );
+    let migrated = send_unbound(
+        &mut plugin,
+        &host,
+        "migrate-note",
+        json!({
+            "projectId":saved["projectId"],"expectedSnapshotId":old_snapshot,
+            "nodeId":old_node["id"],"noteId":saved["workspace"]["notes"][0]["id"],
+            "expectedRevision":saved["workspace"]["revision"],"createdAt":"2026-12-11T00:02:00Z"
+        }),
+    );
+    assert_eq!(migrated["error"]["code"], "STALE_SOURCE");
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(after["workspace"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        after["workspace"]["notes"][0]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn switching_project_with_same_revision_rejects_queued_source_write() {
+    let (host, mut plugin, state) = setup();
+    host.set_project_root(Some("/other-project"));
+    let other = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        other["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    assert_ne!(other["projectId"], state["projectId"]);
+    let mut queued = note_payload(&state);
+    queued["projectId"] = state["projectId"].clone();
+    queued["expectedSnapshotId"] = state["graph"]["snapshotId"].clone();
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "save-note", queued)["error"]["code"],
+        "PROJECT_MISMATCH"
+    );
+    assert!(
+        success(&mut plugin, &host, "ready", json!({}))["workspace"]["notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn failed_ai_launch_broadcasts_committed_revision_before_next_user_save() {
+    let (host, mut plugin, state) = setup();
+    let state = host_ai(&mut plugin, &host, &state);
+    let host = host.with_capabilities(&["project.read", "project.write", "editor.read", "events"]);
+    let failed = send(
+        &mut plugin,
+        &host,
+        "ai-request",
+        json!({
+            "nodeIds":[node(&state,"greet")["id"]],"kind":"explain","createdAt":"2026-12-11T00:00:00Z"
+        }),
+    );
+    assert_eq!(failed["error"]["code"], "PERMISSION_DENIED");
+    let current: Value = host
+        .view_messages()
+        .iter()
+        .rev()
+        .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .find(|value| value["type"] == "state")
+        .unwrap()["data"]
+        .clone();
+    assert_eq!(current["workspace"]["requests"][0]["status"], "failed");
+    assert_eq!(
+        current["workspace"]["revision"].as_u64(),
+        Some(state["workspace"]["revision"].as_u64().unwrap() + 2)
+    );
+    success(&mut plugin, &host, "save-note", note_payload(&current));
+}
