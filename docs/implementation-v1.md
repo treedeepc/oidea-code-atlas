@@ -67,7 +67,7 @@ SDK Views + Plugin + Event/Mcp接口按实际公开API；views打包web资源id 
 选择节点可读已验证源路径和open_location；LSP definitions/references/implementations补边时保留范围和上限。项目外库从授权Cargo缓存读取并自有预览，不能声称宿主原生跳转可用。
 Cargo metadata只在用户明确启用时通过正式process:cargo运行，offline/locked避免下载或构建；无权限/无工具链保留清单模式与提示。
 公开AI接口：默认宿主Agent协作（provider ID由用户选/填，不自动取内部目录）；预填+MCP工具查询/提交结构化结果，source/request/project校验和幂等，取消只终止Atlas接收。
-可显式配置兼容Chat Completions的独立HTTP后端，读取host::fetch_stream/SSE和宿主secret，真实结果回传UI；不实际调用用户模型或读取凭据进行开发验收。
+可显式配置兼容 Chat Completions 或 Responses 的独立 HTTP 后端，读取host::fetch_stream/SSE和宿主secret，真实结果回传UI；不实际调用用户模型或读取凭据进行开发验收。
 AI上下文严格基于选定节点/局部图与快照，输出引用已知source anchors；AI推断与源码事实分开，晚到结果不能覆盖当前版本。
 错误与取消支持SDK约束；UI取消若不能中断blocking fetch应如实处理，优先采用短调用/定时推进或宿主任务取消机制。
 权限按实际实现声明，project.read/write、editor.read、views/events等必需；net/process/agents/fs/secrets按需要可选并说明。

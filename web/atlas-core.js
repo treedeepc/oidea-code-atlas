@@ -16,7 +16,7 @@ export const AI_LABELS = {
   learn: "随读学习", summary: "阅读摘要", flow: "静态流程讲解"
 };
 export const REQUEST_LABELS = {
-  pending: "等待处理", "handed-off": "等待 IDE Agent 回写", streaming: "正在生成",
+  pending: "等待处理", "handed-off": "已交给 IDE Agent", streaming: "正在生成",
   completed: "已回写", cancelled: "已停止接收", failed: "请求失败"
 };
 export const ACTIVE_REQUESTS = new Set(["pending", "handed-off", "streaming"]);
@@ -631,6 +631,12 @@ export function collectAnchors(graph, ids) {
     if (anchor && !seen.has(key)) { result.push(anchor); seen.add(key); }
   }
   return result;
+}
+/** 手动接收只做文本预算检查，任务、JSON 和源码归属仍由后端统一验证。 */
+export function validateAiResultText(content) {
+  if (typeof content !== "string" || !content.trim()) throw new Error("请粘贴 Agent 输出的 JSON 结果。");
+  if (new TextEncoder().encode(content).byteLength > 1024 * 1024) throw new Error("结果超过 1 MiB，请仅粘贴本次任务的最终 JSON。");
+  return content;
 }
 export function validateBundle(content) {
   if (new TextEncoder().encode(text(content)).byteLength > 8 * 1024 * 1024) throw new Error("导入文件超过 8 MiB，请拆分后再试。");

@@ -55,15 +55,15 @@
 
 | 模式 | 配置 | 行为 |
 | --- | --- | --- |
-| IDE Agent 协作 | 在设置中选择内置 Agent 选项或填写自定义 provider ID | 创建带源码上下文的待发送任务；用户在宿主发送，Agent 可通过 Atlas MCP 工具读取指定上下文、提交结构化分析草稿 |
-| 兼容 API | 明确填写完整 chat/completions 端点、模型和密钥 | 使用公开 HTTP/SSE 接口，将增量结果与最终分析回传 Atlas |
+| IDE Agent 协作 | 在设置中选择内置 Agent 选项或填写自定义 provider ID | 创建带源码上下文的待发送任务；用户发送后通过 MCP 或项目派生文件回写，也可接收已经生成的 JSON 回复 |
+| 兼容 API | 填写完整 /chat/completions 或 /responses 端点、模型和密钥 | 按地址选择对应请求协议，支持流式及一次性 JSON 回复 |
 | 停用 | 选择 disabled | 保留本地地图、源码阅读、笔记和记录能力 |
 
 宿主公开接口创建的是待发送任务，不代表模型已经开始执行。Atlas 的取消操作会阻止继续接收该请求的结果，不会假称已经取消宿主 Agent 自身的任务。
 
 这里复用的是 IDE 设置 → Agents → Coding Agents 中配置的 Agent。内置选项包括 Claude Code（claude）、Codex（codex）、DeepSeek Harness（deepseek-harness）、OpenCode（opencode）和 Hermes Agent（hermes）；自定义/复制实例可填写其实际 ID。这些是已核实的内置标识，不是自动扫描得到的安装或登录状态。公开插件 API 暂不提供 Agent、模型和模式列表。
 
-选择“IDE Agent 协作”后，无需另外填写 Atlas 的兼容 API 密钥。选中节点并点击“AI 解读”，在 IDE 新任务中选择模型、模式和权限并发送。Agent 会话能够使用 Atlas MCP 工具时，可查询本请求上下文并将带来源的分析结果提交回当前项目 .atlas；创建任务本身不会生成分析结果。
+选择“IDE Agent 协作”后，无需另外填写 Atlas 的兼容 API 密钥。选中节点并点击“在 IDE Agent 中解读”，在 IDE 新任务中选择模型、模式和权限并发送。优先通过 Atlas MCP 工具回写；工具不可用时，仅写入当前请求的 .atlas 专用结果文件。任务卡可“检查结果”或“接收结果”，已输出在聊天中的 JSON 无需再次调用模型。创建任务本身不代表执行或结果已保存。
 
 兼容 API 密钥使用宿主秘密服务，.atlas/ 中只保存秘密名称。后端不会在失败后自动切换，也不会自动选择用户未配置的模型。源码在用户主动发起相应 AI 操作后才进入该后端的上下文。
 
@@ -142,3 +142,5 @@ cargo run --locked --example inspect -- /path/to/rust-project
 - [packaging](https://openidea.sh/zh/plugins/publishing/packaging)
 - [marketplace](https://openidea.sh/zh/plugins/publishing/marketplace)
 - [self-hosted](https://openidea.sh/zh/plugins/publishing/self-hosted)
+
+本轮 AI 回写与双协议说明：[ai-roundtrip-responses-2026-12-11.md](docs/ai-roundtrip-responses-2026-12-11.md)。

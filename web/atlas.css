@@ -385,12 +385,16 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .request-list { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 .request-card { border: 1px solid var(--border); border-radius: 4px; padding: 9px 10px; }
 .request-card-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.request-card strong { font-size: 11px; }
-.request-status { color: var(--muted); font-size: 10px; }
+.request-card strong { font-size: 12px; }
+.request-status { color: var(--muted); font-size: 11px; }
 .request-status.failed { color: var(--danger); }
 .request-status.completed { color: var(--success); }
 .request-status.streaming { color: var(--accent); }
 .request-card p { font-size: 11px; margin-top: 6px; color: var(--muted); white-space: pre-wrap; }
+.request-card .request-question { color: var(--fg); max-height: 5.1em; overflow: auto; overflow-wrap: anywhere; }
+.request-meta { font-variant-numeric: tabular-nums; }
+.request-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.request-actions .text-button { padding-inline: 7px; }
 .request-card .stream-text { font: 10px/1.7 var(--mono); max-height: 180px; overflow: auto; }
 .analysis-item { padding: 16px 0; border-bottom: 1px solid var(--border); }
 .analysis-item:last-child { border: none; }
@@ -464,6 +468,13 @@ dialog .field { margin: 15px 0; }
 .migration-comparison section { border: 1px solid var(--border); padding: 12px; border-radius: 4px; }
 .migration-comparison p { font: 10px/1.85 var(--mono); margin-top: 9px; overflow-wrap: anywhere; }
 #import-content { margin-top: 13px; font: 11px/1.7 var(--mono); }
+.ai-result-dialog { width: min(620px, calc(100vw - 32px)); }
+.ai-result-context { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 7px 12px; margin: 15px 0; font-size: 11px; }
+.ai-result-context dt { color: var(--muted); }
+.ai-result-context dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
+#ai-result-question { font-family: var(--sans); }
+#ai-result-content { font: 12px/1.7 var(--mono); }
+#ai-result-status { overflow-wrap: anywhere; }
 .toast-region { position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%); z-index: 100; pointer-events: none; width: min(440px,calc(100% - 32px)); }
 .toast { color: var(--fg); background: var(--surface); box-shadow: 0 2px 8px #0000000d; border: 1px solid var(--border); padding: 10px 14px; border-radius: 4px; font-size: 12px; line-height: 1.65; }
 .toast.error { color: var(--danger); }

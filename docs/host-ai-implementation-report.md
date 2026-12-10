@@ -67,7 +67,7 @@ proc-macro2 1.0.107 的公开 extra::invalidate_current_thread_spans() 用于释
 
 结果必须匹配 projectId、requestId、graphSnapshotId，且引用请求的已知 citation key；保存前再次核对源码 hash。完成请求的同内容重复提交返回既有记录，不增加修订；不同内容、取消、失败、错误后端或过期快照不会覆写当前成果。来源不同的同名包不会混入选择节点的分析列表，旧结果标为 historical。
 
-兼容后端要求显式 compatible-api、完整 /chat/completions 端点和模型名。仅支持 HTTPS 或明确的本机 HTTP，拒绝带用户信息、查询参数或片段的端点。宿主秘密使用已声明 atlas-model-key，通过 Bearer {{secret:atlas-model-key}} 注入；它是插件的宿主秘密，项目配置只保存引用，不保存密钥。
+兼容后端要求显式 compatible-api、完整 /chat/completions 或 /responses 端点和模型名，按地址选择实际协议。仅支持 HTTPS 或明确的本机 HTTP，拒绝带用户信息、查询参数或片段的端点。宿主秘密使用已声明 atlas-model-key，通过 Bearer {{secret:atlas-model-key}} 注入；它是插件的宿主秘密，项目配置只保存引用，不保存密钥。
 
 等待响应头最多 8 秒；随后每 250ms 非阻塞读取最多 64 KiB。SSE 总量上限 2 MiB，结果文本上限 512 KiB；遇到错误事件、无效 JSON、token 截断或无效引用不保存为完整分析。取消立即关闭本地流并保存拒收状态；宿主 Agent 任务仍需用户在宿主中停止。秘密、网络和模型执行验收全部使用 MockHost 合成数据，开发中没有调用真实模型或读取真实凭据。
 
@@ -148,3 +148,7 @@ MockHost 的 start_stream 只模拟进程句柄，不执行 on_process 注册的
 函数、方法、模块、结构体、枚举、trait、union、类型、常量和命名宏使用对应 AST 声明的标识符位置，跳过文档/属性/可见性路径中的同名词。位置按 0-based、UTF-16 坐标交给正式 `host::open_location`，与宿主 `openLocation` 对接编辑器的方式一致。没有命名声明的文件、目标或控制流节点保留已校验源码范围起点。未保存内容优先参与定位，语法 AST 释放后仍清理 Span 映射。
 
 新增三项桥接回归覆盖权限拒绝、固定命令/目标、不支持模式、跨项目、无项目、未知宿主动作、无替代动作以及普通函数/方法/raw 标识符、中文与 emoji 的 UTF-16 坐标、同名属性、无事件时的实时 hash 拒收和未保存位置。外部库边界测试还增加了 external 标记损坏时的路径防线验证。本轮 `cargo test --locked --lib --test bridge_integration` 通过 28 项库测试和 24 项桥接集成测试。
+
+## Agent 结果接收与 Responses 补充
+
+新增 src/bridge/agent_results.rs 与 src/ai/responses.rs，三种接收路径共用来源校验；MCP 握手仅记录运行时状态。文件轮询按项目有界调度，支持空闲实例恢复，失败与暂停不代表 Agent 停止。完整契约、限制与最终验证见 [本轮记录](ai-roundtrip-responses-2026-12-11.md)。

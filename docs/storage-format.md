@@ -75,3 +75,9 @@ view.panelWidths 保存 navigation 与 inspector 两个 CSS 像素宽度。默�
 检测到初始化标记或已有配置而清单缺失时，Atlas 会停止加载并保留文件。recovery.json 是最近一次准备好的完整索引，可能对应尚未提交成功的保存；不得把它自动当成已提交数据。先备份整个 .atlas/，核对其项目身份、记录文件及内容摘要，再由使用者选择恢复索引或从完整导出包恢复。当前版本提供保护和恢复材料，尚未提供自动修复向导。
 
 保存入口也检查初始化标记。只有准备修订为 1、项目身份及完整待保存内容摘要均相同的首次未提交保存允许重试；旧的修订 0 会话不能在清单丢失后重新建立空库。首次失败后若待保存内容已经改变，需先核对恢复材料，不能自动覆盖既有记录。
+
+## IDE Agent 专用回执
+
+.atlas/local/agent-results/<请求派生摘要>.json 仅用于当前请求的原始 JSON 回执，沿用 local 忽略规则。自动接收要求完整 projectId、requestId、graphSnapshotId 与 title、markdown、citations，最大 1 MiB；路径只由已知请求 ID 计算。校验落盘后才形成 analysis 记录，原回执保留供核对，未通过校验的文件不会进入成果清单。
+
+请求增加可选 hostAgent 元数据（taskId、mcpAvailable；contextReceived 在当前会话显示时填充，握手不单独持久化）。旧请求缺字段正常载入，可手动接收。协议地址仍保存为原有 endpoint 字段，无需新增迁移或复制密钥。

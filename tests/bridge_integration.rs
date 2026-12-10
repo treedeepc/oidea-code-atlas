@@ -1164,3 +1164,385 @@ fn source_navigation_uses_current_declaration_identifiers_and_utf16() {
     );
     assert_eq!(result["location"]["line"], 4);
 }
+
+fn write_host_result_file(host: &MockHost, path: &str, text: &str) {
+    // 用 SDK 写入模拟真实落盘；Mock 的 add_file 不会把绝对/相对键视为同一文件。
+    let invocation = host.invocation();
+    invocation
+        .project()
+        .unwrap()
+        .write_file(path, text)
+        .unwrap();
+}
+
+fn host_result_tick(plugin: &mut Main, host: &MockHost, request: &Value) {
+    let timer = ai::host_result_timer(request["projectId"].as_str().unwrap());
+    let event = host.fire_timer(&timer).expect("host result timer");
+    plugin.handle_events(&[event], &host.invocation());
+}
+
+fn request_from_state(state: &Value, id: &Value) -> Value {
+    state["workspace"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| &request["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn host_result_manual_legacy_reply_is_bound_saved_and_idempotent() {
+    let (host, mut plugin, state) = setup();
+    let state = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &state);
+    let request = &started["request"];
+    let full = submission(request);
+    let legacy =
+        json!({"title":full["title"],"markdown":full["markdown"],"citations":full["citations"]});
+    let current = success(&mut plugin, &host, "ready", json!({}));
+    let accepted = success(
+        &mut plugin,
+        &host,
+        "ai-import-result",
+        json!({
+            "requestId":request["id"],"resultText":legacy.to_string(),
+            "expectedRevision":current["workspace"]["revision"]
+        }),
+    );
+    assert_eq!(
+        request_from_state(&accepted, &request["id"])["status"],
+        "completed"
+    );
+    assert_eq!(
+        accepted["workspace"]["analyses"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(accepted["analysis"]["origin"], "host-agent");
+    assert_eq!(host.agent_tasks().len(), 1, "接收回复不重新调用模型");
+    let repeated = success(
+        &mut plugin,
+        &host,
+        "ai-import-result",
+        json!({
+            "requestId":request["id"],"resultText":full.to_string(),
+            "expectedRevision":accepted["workspace"]["revision"]
+        }),
+    );
+    assert_eq!(
+        repeated["workspace"]["revision"],
+        accepted["workspace"]["revision"]
+    );
+    let mut changed = full;
+    changed["markdown"] = json!("另一份不能覆盖的正文");
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-import-result",
+            json!({
+                "requestId":request["id"],"resultText":changed.to_string(),
+                "expectedRevision":accepted["workspace"]["revision"]
+            })
+        )["error"]["code"],
+        "REQUEST_ALREADY_COMPLETED"
+    );
+    plugin.deactivate();
+    let mut reopened = Main::default();
+    reopened.activate(&host.context("treedeep.atlas")).unwrap();
+    let saved = success(&mut reopened, &host, "ready", json!({}));
+    assert_eq!(saved["workspace"]["analyses"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn host_result_manual_rejects_foreign_identity_citation_revision_and_cancel() {
+    let (host, mut plugin, state) = setup();
+    let state = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &state);
+    let request = &started["request"];
+    let current = success(&mut plugin, &host, "ready", json!({}));
+    let revision = current["workspace"]["revision"].clone();
+    let mut wrong = submission(request);
+    wrong["requestId"] = json!("different-request");
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-import-result",
+            json!({
+                "requestId":request["id"],"resultText":wrong.to_string(),"expectedRevision":revision
+            })
+        )["error"]["code"],
+        "REQUEST_MISMATCH"
+    );
+    let mut wrong = submission(request);
+    wrong["citations"] = json!(["invented"]);
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-import-result",
+            json!({
+                "requestId":request["id"],"resultText":wrong.to_string(),"expectedRevision":revision
+            })
+        )["error"]["code"],
+        "INVALID_CITATION"
+    );
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-import-result",
+            json!({
+                "requestId":request["id"],"resultText":submission(request).to_string(),"expectedRevision":0
+            })
+        )["error"]["code"],
+        "STALE_REVISION"
+    );
+    success(
+        &mut plugin,
+        &host,
+        "ai-cancel",
+        json!({"requestId":request["id"]}),
+    );
+    let cancelled = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-import-result",
+            json!({
+                "requestId":request["id"],"resultText":submission(request).to_string(),
+                "expectedRevision":cancelled["workspace"]["revision"]
+            })
+        )["error"]["code"],
+        "REQUEST_CANCELLED"
+    );
+    assert!(
+        cancelled["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn host_result_file_waits_for_complete_bytes_then_accepts_without_mcp() {
+    let (host, mut plugin, state) = setup();
+    host.set_mcp_stdio_command(None);
+    let state = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &state);
+    let request = &started["request"];
+    assert_eq!(request["hostAgent"]["mcpAvailable"], false);
+    let path = format!(
+        "{ROOT}/{}",
+        ai::host_result_path(request["id"].as_str().unwrap())
+    );
+    assert!(host.agent_tasks()[0].prompt.contains(&path));
+    write_host_result_file(&host, &path, "{\"title\":");
+    host_result_tick(&mut plugin, &host, request);
+    host_result_tick(&mut plugin, &host, request);
+    let pending = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&pending, &request["id"])["status"],
+        "handed-off"
+    );
+    assert!(
+        pending["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let count = host.view_messages().len();
+    host_result_tick(&mut plugin, &host, request);
+    assert_eq!(
+        host.view_messages().len(),
+        count,
+        "相同坏内容不应每次轮询重复刷屏"
+    );
+    let full = submission(request);
+    write_host_result_file(&host, &path, &full.to_string());
+    host_result_tick(&mut plugin, &host, request);
+    let pending = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        pending["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    host_result_tick(&mut plugin, &host, request);
+    let saved = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&saved, &request["id"])["status"],
+        "completed"
+    );
+    assert_eq!(saved["workspace"]["analyses"].as_array().unwrap().len(), 1);
+    assert!(!host.timers().contains_key(&ai::host_result_timer(
+        request["projectId"].as_str().unwrap()
+    )));
+    let duplicate: Value = serde_json::from_str(
+        &plugin
+            .call("atlas_submit", &full.to_string(), &host.invocation())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(duplicate["revision"], saved["workspace"]["revision"]);
+    assert_eq!(
+        duplicate["analysis"]["id"],
+        saved["workspace"]["analyses"][0]["id"]
+    );
+    assert!(host.requests().is_empty(), "结果文件接收不发网络模型请求");
+}
+
+#[test]
+fn host_result_file_cannot_select_another_request_or_bypass_cancellation() {
+    let (host, mut plugin, state) = setup();
+    let state = host_ai(&mut plugin, &host, &state);
+    let first = start_ai(&mut plugin, &host, &state);
+    let current = success(&mut plugin, &host, "ready", json!({}));
+    let second = start_ai(&mut plugin, &host, &current);
+    let request = &first["request"];
+    let path = format!(
+        "{ROOT}/{}",
+        ai::host_result_path(request["id"].as_str().unwrap())
+    );
+    write_host_result_file(&host, &path, &submission(&second["request"]).to_string());
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-check-result",
+            json!({"requestId":request["id"]})
+        )["error"]["code"],
+        "REQUEST_MISMATCH"
+    );
+    success(
+        &mut plugin,
+        &host,
+        "ai-cancel",
+        json!({"requestId":request["id"]}),
+    );
+    write_host_result_file(&host, &path, &submission(request).to_string());
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ai-check-result",
+            json!({"requestId":request["id"]})
+        )["error"]["code"],
+        "REQUEST_CANCELLED"
+    );
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        after["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        request_from_state(&after, &second["request"]["id"])["status"],
+        "handed-off"
+    );
+}
+
+#[test]
+fn host_result_file_live_source_hash_rejects_stale_result_without_file_event() {
+    let (host, mut plugin, state) = setup();
+    let state = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &state);
+    let request = &started["request"];
+    let path = format!(
+        "{ROOT}/{}",
+        ai::host_result_path(request["id"].as_str().unwrap())
+    );
+    write_host_result_file(&host, &path, &submission(request).to_string());
+    host.add_file("src/lib.rs", "pub fn greet() { /* revised */ }\n");
+    host_result_tick(&mut plugin, &host, request);
+    host_result_tick(&mut plugin, &host, request);
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        after["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        after["hostReceivers"][request["id"].as_str().unwrap()]["status"],
+        "paused"
+    );
+    assert_eq!(
+        request_from_state(&after, &request["id"])["status"],
+        "handed-off"
+    );
+}
+
+#[test]
+fn host_result_mcp_handshake_is_read_only_and_manual_check_keeps_it() {
+    let (host, mut plugin, state) = setup();
+    host.set_mcp_stdio_command(Some(vec!["openidea".into(), "mcp".into()]));
+    let state = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &state);
+    let request = &started["request"];
+    assert_eq!(request["hostAgent"]["mcpAvailable"], true);
+    let before = success(&mut plugin, &host, "ready", json!({}));
+    plugin
+        .call(
+            "atlas_context",
+            &json!({
+                "projectId":request["projectId"],"requestId":request["id"]
+            })
+            .to_string(),
+            &host.invocation(),
+        )
+        .unwrap();
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        before["workspace"]["revision"],
+        after["workspace"]["revision"]
+    );
+    assert_eq!(
+        request_from_state(&after, &request["id"])["hostAgent"]["contextReceived"],
+        true
+    );
+    let checked = success(
+        &mut plugin,
+        &host,
+        "ai-check-result",
+        json!({"requestId":request["id"]}),
+    );
+    assert_eq!(checked["resultCheck"]["status"], "missing");
+    assert_eq!(
+        request_from_state(&checked, &request["id"])["hostAgent"]["contextReceived"],
+        true
+    );
+    assert_eq!(
+        before["workspace"]["revision"],
+        checked["workspace"]["revision"]
+    );
+}
+
+#[test]
+fn host_result_timer_recovers_after_idle_instance_reclaim_without_ui_ready() {
+    let (host, mut plugin, state) = setup();
+    let state = host_ai(&mut plugin, &host, &state);
+    let started = start_ai(&mut plugin, &host, &state);
+    let request = started["request"].clone();
+    let path = format!(
+        "{ROOT}/{}",
+        ai::host_result_path(request["id"].as_str().unwrap())
+    );
+    write_host_result_file(&host, &path, &submission(&request).to_string());
+    // 模拟宿主空闲回收：计时器仍在，但 Rust 实例的 sessions/receivers 全部丢失。
+    drop(plugin);
+    let mut restored = Main::default();
+    restored.activate(&host.context("treedeep.atlas")).unwrap();
+    host_result_tick(&mut restored, &host, &request);
+    host_result_tick(&mut restored, &host, &request);
+    let state = success(&mut restored, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&state, &request["id"])["status"],
+        "completed"
+    );
+    assert_eq!(state["workspace"]["analyses"].as_array().unwrap().len(), 1);
+    assert_eq!(host.agent_tasks().len(), 1);
+}

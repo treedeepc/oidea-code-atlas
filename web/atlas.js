@@ -5,7 +5,7 @@ import {
   visibleGraph, layoutGraph, shortestPath, findNode, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
-  viewForSave, restoreView, collectAnchors, validateBundle, RequestGate
+  viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
 import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
 
@@ -23,7 +23,7 @@ const ui = {
   direction: null, focusHistory: [], detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
   layout: null, visible: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), readingDrafts: new Map(), reading: null,
-  requestStreams: new Map(), pending: new Set(), timers: new Map(), initialProject: null, commandSelection: null,
+  requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), initialProject: null, commandSelection: null,
   viewDirty: false, settingsDirty: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, bannerOwner: null
 };
 const now = () => new Date().toISOString();
@@ -194,6 +194,9 @@ async function receive(raw) {
     finishRequest(message.requestId);
     const code = text(message.error?.code || "HOST_ERROR");
     const explanation = text(message.error?.message || "宿主未完成请求");
+    if (entry?.type === "ai-import-result" && ui.aiResult?.requestId === entry.payload.requestId) {
+      $("ai-result-status").textContent = explanation + " 输入已保留。";
+    }
     if (code === "STALE_SOURCE") { recoverStaleSource(entry); renderStatus(); return; }
     if (["ready", "refresh"].includes(entry?.type) && ui.staleRecovery?.projectId === currentProject(state)) ui.staleRecovery.phase = "failed";
     if (code === "WINDOW_MODE_UNAVAILABLE" && entry?.type === "set-window-mode" && entry.payload.mode === "window") {
@@ -318,7 +321,7 @@ function acceptState(data, entry) {
     ui.initialProject = nextProject;
     ui.navigationCollapsed = new Set(["dependencies"]);
     ui.selectedEdgeId = null;
-    ui.settingsDirty = false;
+    ui.settingsDirty = false; ui.aiResult = null;
     $("config-secret-value").value = "";
     for (const dialog of $$("dialog[open]")) dialog.close();
     view = restoreView(state.workspace.view, state.graph);
@@ -336,6 +339,27 @@ function acceptState(data, entry) {
     view = restoreView(view, state.graph);
     ui.detail = null; ui.sourceError = ""; ui.selectedEdgeId = null;
     if (ui.viewDirty) toast("源码快照已更新；阅读视角保留，笔记版本需要重新核对。");
+  }
+  if (entry?.type === "ai-import-result") {
+    const request = state.workspace.requests.find(item => item.id === entry.payload.requestId);
+    const accepted = request?.status === "completed" && state.workspace.analyses.some(item => item.requestId === request.id);
+    if (accepted) {
+      const unchanged = ui.aiResultDrafts.get(entry.resultDraftKey) === entry.payload.resultText;
+      if (unchanged) ui.aiResultDrafts.delete(entry.resultDraftKey);
+      if (ui.aiResult?.requestId === request.id) {
+        if (unchanged) { $("ai-result-dialog").close(); ui.aiResult = null; }
+        else $("ai-result-status").textContent = "提交时的解读已保存；之后修改的文本仍保留，请核对。";
+      }
+      toast("已接收并保存 Agent 解读，来源已绑定到原任务。");
+    } else if (ui.aiResult?.requestId === entry.payload.requestId) {
+      $("ai-result-status").textContent = "宿主尚未确认结果已保存，输入已保留。";
+    }
+  }
+  if (entry?.type === "ai-check-result" && data.resultCheck) {
+    const check = data.resultCheck;
+    const message = text(check.message || ({ accepted: "已接收并保存任务结果。", missing: "尚未找到任务结果，可稍后再检查或手动接收。", pending: "当前仍在检查任务结果。" })[check.status] || "结果检查已返回，请核对任务状态。");
+    toast(message);
+    if (ui.aiResult?.requestId === entry.payload.requestId) $("ai-result-status").textContent = message;
   }
   if (entry?.type === "save-note") acknowledgeNoteSave(entry);
   if (entry?.type === "save-reading") {
@@ -467,6 +491,19 @@ function renderStatus() {
   $("footer-dirty").textContent = noteDirty || ui.reading?.dirty ? "有未保存草稿" : ui.viewDirty ? "视图未保存" : "";
   $("save-note").disabled = !connected || !selectedNode()?.source || noteNeedsMigration() || isBusy("save-note");
   $("ai-send").disabled = !connected || !selectedNode()?.source || state.workspace.config.ai.mode === "disabled" || isBusy("ai-request");
+  for (const control of $$("[data-ai-task-action]")) {
+    const request = state.workspace.requests.find(item => item.id === control.dataset.requestId);
+    const allowed = control.dataset.aiTaskAction === "cancel" ? ACTIVE_REQUESTS.has(request?.status) : request?.status === "handed-off";
+    control.disabled = !connected || !allowed || aiTaskBusy(control.dataset.requestId);
+  }
+  const resultRequest = aiResultRequest();
+  $("confirm-ai-result").disabled = !connected || !resultRequest || resultRequest.status !== "handed-off" ||
+    aiTaskBusy(resultRequest.id) || !$("ai-result-content").value.trim();
+  $("confirm-ai-result").textContent = resultRequest && aiTaskBusy(resultRequest.id) ? "正在处理…" : "接收并保存";
+  if ($("ai-result-dialog").open && resultRequest && !ACTIVE_REQUESTS.has(resultRequest.status)) {
+    $("ai-result-status").textContent = resultRequest.status === "completed" ?
+      "此任务的结果已保存，弹窗中的未提交文本仍保留供核对。" : "此任务已停止接收，弹窗中的输入仍保留。";
+  }
 }
 function renderOverview() {
   const graph = state.graph;
@@ -1268,22 +1305,39 @@ function renderAnalysis() {
   $("ai-backend-description").textContent = config.mode === "compatible-api" ?
     "独立兼容 API · " + (config.model || "模型尚未指定") :
     config.mode === "disabled" ? "本项目已关闭 AI。" : "将所选代码和问题带入新任务，请在 IDE 中确认后发送。" + (config.providerId ? " 当前 Agent：" + config.providerId : " 请先在设置中选择 Agent。");
-  $("ai-send").textContent = config.mode === "disabled" ? "AI 已关闭" : "AI 解读";
+  $("ai-send").textContent = config.mode === "host-agent" ? "在 IDE Agent 中解读" : config.mode === "disabled" ? "AI 已关闭" : "AI 解读";
   const ownRequests = state.workspace.requests.filter(request => request.projectId === currentProject(state));
   const requests = (node ? recordsForSource(ownRequests, node.source) : ownRequests).slice().reverse().slice(0, 8);
   $("ai-request-list").replaceChildren(...requests.map(request => {
     const item = element("section", "request-card"), header = element("div", "request-card-header");
+    item.dataset.requestId = request.id;
     header.append(element("strong", "", AI_LABELS[request.kind] || request.kind),
       element("span", "request-status " + request.status, REQUEST_LABELS[request.status] || request.status));
     item.append(header);
+    const metadata = element("p", "request-meta", prettyTime(request.createdAt) + " · 任务 " + text(request.id).slice(-10));
+    metadata.title = request.id; item.append(metadata);
+    if (request.question) item.append(element("p", "request-question", request.question));
     if (node && !analysisIsCurrent(request, node.source, snapshot(state), Boolean(ui.detail?.source?.historical))) {
       item.append(element("p", "", "历史来源请求 · snapshot " + shortHash(request.graphSnapshotId)));
     }
-    if (request.status === "handed-off") item.append(element("p", "", "请在 IDE Agent 中确认并发送任务。分析结果回写后会显示在这里。"));
+    if (request.status === "handed-off") {
+      item.append(element("p", "", "尚未收到结果。Agent 对话结束后，结果仍需传回 Atlas。"));
+      if (request.hostAgent?.contextReceived) item.append(element("p", "", "Agent 已读取此任务的 Atlas 上下文。"));
+      const receiver = state.hostReceivers?.[request.id];
+      if (receiver?.status === "paused") item.append(element("p", "", "自动检查已暂停。可点击“检查结果”重试，或手动接收 JSON。"));
+      else if (receiver?.status === "polling") item.append(element("p", "", "正在检查当前项目的结果文件。"));
+      else if (request.hostAgent?.mcpAvailable === false) item.append(element("p", "", "此任务通过当前项目的结果文件回传，也可手动接收 JSON。"));
+    }
     if (request.error) item.append(element("p", "", request.error));
     const stream = ui.requestStreams.get(request.id);
     if (stream && request.status === "streaming") item.append(element("p", "stream-text", stream));
-    if (ACTIVE_REQUESTS.has(request.status)) item.append(button("停止接收", "text-button", () => send("ai-cancel", { requestId: request.id })));
+    const actions = element("div", "request-actions");
+    if (request.status === "handed-off") {
+      actions.append(aiTaskButton(request, "check", "检查结果", () => send("ai-check-result", { requestId: request.id })),
+        aiTaskButton(request, "receive", "接收结果", () => openAiResult(request)));
+    }
+    if (ACTIVE_REQUESTS.has(request.status)) actions.append(aiTaskButton(request, "cancel", "停止接收", () => send("ai-cancel", { requestId: request.id })));
+    if (actions.childElementCount) item.append(actions);
     return item;
   }));
   const analyses = recordsForSource(state.workspace.analyses, node?.source).slice().reverse();
@@ -1305,6 +1359,47 @@ function renderAnalysis() {
     return item;
   }));
   if (!analyses.length) $("analysis-list").append(element("p", "panel-empty", "这里将显示明确回写的 AI 解读。源码事实以锚点与关系证据为准。"));
+}
+function aiTaskBusy(requestId) {
+  return [...ui.pending].some(id => {
+    const entry = gate.get(id);
+    return ["ai-import-result", "ai-check-result", "ai-cancel"].includes(entry?.type) && entry.payload.requestId === requestId;
+  });
+}
+function aiTaskButton(request, action, title, handler) {
+  const control = button(title, "text-button", handler);
+  control.dataset.aiTaskAction = action; control.dataset.requestId = request.id;
+  control.disabled = !connected || aiTaskBusy(request.id);
+  return control;
+}
+function aiResultRequest() {
+  if (ui.aiResult?.projectId !== currentProject(state)) return null;
+  return state.workspace.requests.find(request => request.id === ui.aiResult.requestId && request.projectId === currentProject(state)) || null;
+}
+function openAiResult(request) {
+  if (request.projectId !== currentProject(state) || request.status !== "handed-off") return;
+  const key = currentProject(state) + ":" + request.id;
+  ui.aiResult = { projectId: currentProject(state), requestId: request.id, key };
+  $("ai-result-request-id").textContent = request.id;
+  $("ai-result-snapshot").textContent = request.graphSnapshotId;
+  $("ai-result-question").textContent = request.question || AI_LABELS[request.kind] || request.kind;
+  $("ai-result-content").value = ui.aiResultDrafts.get(key) || "";
+  $("ai-result-status").textContent = "最多 1 MiB。来源与内容由插件核对后保存。";
+  $("ai-result-dialog").showModal(); renderStatus(); $("ai-result-content").focus();
+}
+function confirmAiResult(event) {
+  event.preventDefault();
+  const request = aiResultRequest();
+  if (!request || request.status !== "handed-off") {
+    $("ai-result-status").textContent = "此任务已不处于接收状态，请核对任务列表。输入已保留。"; return;
+  }
+  let resultText;
+  try { resultText = validateAiResultText($("ai-result-content").value); }
+  catch (error) { $("ai-result-status").textContent = errorMessage(error); return; }
+  ui.aiResultDrafts.set(ui.aiResult.key, resultText);
+  $("ai-result-status").textContent = "正在核对原任务、源码快照与引用…";
+  // 身份来自明确选择的任务卡，绝不以当前选中节点重建结果来源。
+  send("ai-import-result", { requestId: request.id, resultText, expectedRevision: revision() }, { resultDraftKey: ui.aiResult.key });
 }
 function requestAi(kindOverride) {
   const config = state.workspace.config.ai;
@@ -1359,7 +1454,7 @@ function saveConfig(event) {
   const config = readConfigForm();
   if (config.ai.mode === "compatible-api") {
     let url;
-    try { url = new URL(config.ai.endpoint); } catch { $("settings-status").textContent = "请输入完整的 Chat Completions 地址。"; return; }
+    try { url = new URL(config.ai.endpoint); } catch { $("settings-status").textContent = "请输入完整的模型 API 地址（Chat Completions 或 Responses）。"; return; }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !config.ai.model) {
       $("settings-status").textContent = "请输入 HTTP(S) 地址和明确模型名称；密钥请通过宿主秘密服务设置。"; return;
     }
@@ -1466,6 +1561,17 @@ function setupEvents() {
     try { setImportContent(content); } catch (error) { $("import-status").textContent = errorMessage(error); }
   });
   $("confirm-import").addEventListener("click", confirmImport);
+  $("ai-result-form").addEventListener("submit", confirmAiResult);
+  $("ai-result-content").addEventListener("input", () => {
+    const value = $("ai-result-content").value;
+    if (ui.aiResult) ui.aiResultDrafts.set(ui.aiResult.key, value);
+    const request = aiResultRequest();
+    if (request?.status === "handed-off" && !aiTaskBusy(request.id)) {
+      try { validateAiResultText(value); $("ai-result-status").textContent = "最多 1 MiB。来源与内容由插件核对后保存。"; }
+      catch (error) { $("ai-result-status").textContent = errorMessage(error); }
+    }
+    renderStatus();
+  });
 
   let searchTimer;
   $("node-search").addEventListener("input", () => {

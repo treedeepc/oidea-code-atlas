@@ -19,6 +19,7 @@ fn refresh_timer(project_id: &str) -> String {
 }
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+mod agent_results;
 
 #[derive(Debug, Serialize)]
 pub struct BridgeError {
@@ -158,6 +159,7 @@ pub struct AtlasBridge {
     grants: Vec<String>,
     cancelled_requests: BTreeSet<(String, String)>,
     incoming: BTreeMap<String, IncomingTransfer>,
+    host_receivers: BTreeMap<(String, String), agent_results::HostReceiver>,
 }
 
 impl AtlasBridge {
@@ -187,9 +189,11 @@ impl AtlasBridge {
     pub fn deactivate(&mut self) {
         self.streams = ai::Streams::default();
         self.incoming.clear();
+        self.host_receivers.clear();
         for session in self.sessions.values() {
             host::cancel_schedule(&ai::stream_timer(&session.workspace.config.project_id));
             host::cancel_schedule(&refresh_timer(&session.workspace.config.project_id));
+            host::cancel_schedule(&ai::host_result_timer(&session.workspace.config.project_id));
         }
     }
 
@@ -250,11 +254,28 @@ impl AtlasBridge {
     }
 
     fn state(&self, session: &Session) -> Value {
+        // MCP 上下文查询保持只读；握手事实仅作为会话展示信息，不增加成果修订。
+        let mut workspace = session.workspace.clone();
+        for request in &mut workspace.requests {
+            if self
+                .host_receivers
+                .get(&(session.root.clone(), request.id.clone()))
+                .is_some_and(|receiver| receiver.context_received)
+            {
+                let delivery = request
+                    .host_agent
+                    .get_or_insert_with(HostAgentDelivery::default);
+                delivery.mcp_available = true;
+                delivery.context_received = true;
+            }
+        }
         json!({
-            "graph":session.graph,"workspace":session.workspace,"projectRoot":session.root,
+            "graph":session.graph,"workspace":workspace,"projectRoot":session.root,
             "projectId":session.workspace.config.project_id,"status":session.status,"warnings":session.warnings,
+            "hostReceivers":self.host_result_state(session),
             "capabilities":{
-                "hostAgentPrefill":true,"hostAgentExecution":false,"compatibleApi":true,
+                "hostAgentPrefill":true,"hostAgentExecution":false,"hostAgentLifecycle":false,
+                "hostAgentResultFile":true,"hostAgentResultImport":true,"compatibleApi":true,
                 "semantic":true,"externalSources":true,"cargoMetadata":true,"streaming":true,"cancel":true,
                 "windowModeRequests":true,"windowModes":["window","dockPinned"],
                 "windowModeStatus":"host-command-required",
@@ -722,6 +743,12 @@ impl AtlasBridge {
                 if kind == "refresh" || session.dirty || session.graph.is_none() {
                     self.refresh(session, project)?;
                 }
+                if let Err(error) = self.ensure_host_receivers(session) {
+                    session.warnings.push(format!(
+                        "自动结果接收暂不可用，可手动检查：{}",
+                        error.message
+                    ));
+                }
                 Ok(self.state(session))
             }
             "set-window-mode" => self.set_window_mode(session, payload),
@@ -920,6 +947,8 @@ impl AtlasBridge {
             }
             "ai-request" => self.ai_request(session, project, payload),
             "ai-cancel" => self.ai_cancel(session, project, required(payload, "requestId")?),
+            "ai-import-result" => self.ai_import_result(session, project, payload),
+            "ai-check-result" => self.ai_check_result(session, project, payload),
             "set-secret" => {
                 let value = required(payload, "value")?;
                 if value.is_empty() || value.len() > 16 * 1024 {
@@ -1216,8 +1245,30 @@ impl AtlasBridge {
         let mut next = session.workspace.clone();
         next.requests.push(request.clone());
         self.commit(session, project, next, session.workspace.revision)?;
+        let mcp_available = mode == "host-agent" && host::mcp_stdio_command().is_some();
         let launch: Result<Option<String>> = if mode == "host-agent" {
-            ai::hand_off(&session.workspace.config.ai, &context)
+            // 提前创建空的专用派生文件；不截断已有回执，也不改任何项目源码。
+            let path = format!(
+                "{}/{}",
+                session.root.trim_end_matches('/'),
+                ai::host_result_path(&request.id)
+            );
+            let prepare = project.exists(&path).and_then(|exists| {
+                if exists {
+                    Ok(())
+                } else {
+                    project.write_file(&path, "")
+                }
+            });
+            prepare
+                .and_then(|()| {
+                    ai::hand_off(
+                        &session.workspace.config.ai,
+                        &context,
+                        &session.root,
+                        mcp_available,
+                    )
+                })
                 .map(Some)
                 .map_err(BridgeError::from)
         } else {
@@ -1237,6 +1288,13 @@ impl AtlasBridge {
                 return Err(error);
             }
         };
+        if mode == "host-agent" {
+            request.host_agent = Some(HostAgentDelivery {
+                task_id: task_id.clone().unwrap_or_default(),
+                mcp_available,
+                context_received: false,
+            });
+        }
         request.status = if mode == "host-agent" {
             "handed-off"
         } else {
@@ -1264,6 +1322,14 @@ impl AtlasBridge {
             self.streams.cancel(&request.id);
             self.fail_request(session, project, &request.id, &error.to_string());
             return Err(error.into());
+        }
+        if mode == "host-agent"
+            && let Err(error) = self.ensure_host_receivers(session)
+        {
+            session.warnings.push(format!(
+                "自动结果接收暂不可用，可手动检查：{}",
+                error.message
+            ));
         }
         self.post(None, "state", self.state(session))?;
         Ok(
@@ -1296,6 +1362,9 @@ impl AtlasBridge {
         self.streams.cancel(id);
         self.cancelled_requests
             .insert((session.root.clone(), id.into()));
+        self.host_receivers
+            .remove(&(session.root.clone(), id.into()));
+        let _ = self.schedule_host_results(session);
         let mut next = session.workspace.clone();
         let request = next
             .requests
@@ -1457,6 +1526,9 @@ impl AtlasBridge {
             );
             return Err(error);
         }
+        self.host_receivers
+            .remove(&(session.root.clone(), request.id.clone()));
+        let _ = self.schedule_host_results(session);
         self.post(None, "progress", json!({"projectId":session.workspace.config.project_id,
             "snapshotId":request.graph_snapshot_id,
             "request":session.workspace.requests.iter().find(|item| item.id == request.id),"analysis":record}))?;
@@ -1544,7 +1616,18 @@ impl AtlasBridge {
                         return Err(BridgeError::new("REQUEST_NOT_ACTIVE", "请求已完成、取消或失败"));
                     }
                     for anchor in &request.anchors { this.verify_anchor(session, project, anchor)?; }
-                    Ok(ai::request_context(this.current_graph(session)?, request)?)
+                    let context = ai::request_context(this.current_graph(session)?, request)?;
+                    let request_id = request.id.clone();
+                    if request.status == "handed-off" {
+                        let receiver = this.host_receivers.entry((session.root.clone(), request_id)).or_default();
+                        if !receiver.context_received {
+                            receiver.context_received = true;
+                            // 查询仅改变运行时接收信息；调度失败会明确标记 paused，不影响只读上下文。
+                            let _ = this.schedule_host_results(session);
+                            this.post(None, "state", this.state(session))?;
+                        }
+                    }
+                    Ok(context)
                 }
                 "atlas_query" => {
                     let graph = this.current_graph(session)?;
@@ -1710,9 +1793,14 @@ impl AtlasBridge {
             if let Event::ProjectClosed(root) = event {
                 let root = normalize_root(root);
                 self.streams.cancel_project(&root);
+                self.host_receivers
+                    .retain(|(receiver_root, _), _| receiver_root != &root);
                 if let Some(session) = self.sessions.remove(&root) {
                     host::cancel_schedule(&ai::stream_timer(&session.workspace.config.project_id));
                     host::cancel_schedule(&refresh_timer(&session.workspace.config.project_id));
+                    host::cancel_schedule(&ai::host_result_timer(
+                        &session.workspace.config.project_id,
+                    ));
                 }
                 self.incoming.retain(|_, transfer| transfer.root != root);
                 continue;
@@ -1724,13 +1812,22 @@ impl AtlasBridge {
                 continue;
             };
             if !self.sessions.contains_key(&root) {
-                continue;
+                // timer 可跨宿主空闲回收保留；恢复绑定后再按项目专属 ID 判断归属。
+                if !matches!(event, Event::Timer(_)) || self.bind(&project).is_err() {
+                    continue;
+                }
             }
             let project_id = self.sessions[&root].workspace.config.project_id.clone();
             // 宿主定时器名在插件所有窗口共享，必须按项目派生，且只推进所属项目的流。
             if matches!(event, Event::Timer(id) if id == &ai::stream_timer(&project_id)) {
                 let _ = self.with_session(ctx, |this, session, project| {
                     this.tick_streams(session, project)
+                });
+                continue;
+            }
+            if matches!(event, Event::Timer(id) if id == &ai::host_result_timer(&project_id)) {
+                let _ = self.with_session(ctx, |this, session, project| {
+                    this.tick_host_results(session, project)
                 });
                 continue;
             }

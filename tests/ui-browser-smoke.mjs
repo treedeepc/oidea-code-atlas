@@ -33,6 +33,115 @@ const includes = async (page, id, expected) => {
   await page.waitForFunction(([id, value]) => document.getElementById(id)?.textContent.includes(value), [id, expected]);
   return true;
 };
+
+/** 本轮仅验证 Agent 交接接收、错误保留与地址配置；可用同一夹具单独运行。 */
+async function verifyAgentResultFlow(page) {
+  await page.locator('[data-inspector="analysis"]').click();
+  await page.locator("#ai-question").fill("接收任务一：解释索引失败路径");
+  await page.locator("#ai-send").click();
+  await includes(page, "ai-request-list", "已交给 IDE Agent");
+  const first = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.requests.at(-1)));
+  await page.locator("#ai-question").fill("接收任务二：解释保存模块职责");
+  await page.locator("#ai-send").click();
+  const second = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.requests.at(-1)));
+  const card = id => page.locator('.request-card[data-request-id="' + id + '"]');
+  check(first.id !== second.id && (await card(first.id).textContent()).includes(first.question) &&
+    (await card(second.id).textContent()).includes(second.id.slice(-10)) &&
+    (await card(second.id).textContent()).includes("尚未收到结果"),
+    "交接卡片区分问题、时间和任务ID，对话结束不伪称Atlas已收到结果");
+  await page.evaluate(id => {
+    const memory = window.__ATLAS_TEST__, request = memory.state.workspace.requests.find(item => item.id === id);
+    request.hostAgent = { taskId: "fixture-task", mcpAvailable: false, contextReceived: true };
+    memory.state.hostReceivers = { [id]: { status: "paused" } }; memory.pushState();
+  }, second.id);
+  check((await card(second.id).textContent()).includes("自动检查已暂停") &&
+    (await card(second.id).textContent()).includes("已读取此任务") &&
+    !(await card(second.id).textContent()).includes("正在生成"),
+    "结果轮询暂停与上下文已读取分别说明，不把Agent推断为失败或运行中");
+  await card(first.id).getByRole("button", { name: "检查结果", exact: true }).click();
+  await includes(page, "toast-region", "尚未找到任务结果");
+  check(await page.evaluate(id => window.__ATLAS_TEST__.state.workspace.requests.find(item => item.id === id).status === "handed-off", first.id),
+    "检查缺失结果保留交接状态，不伪造完成");
+  await card(first.id).getByRole("button", { name: "接收结果", exact: true }).click();
+  check((await page.locator("#ai-result-request-id").textContent()) === first.id &&
+    (await page.locator("#ai-result-snapshot").textContent()) === first.graphSnapshotId &&
+    await page.locator("#confirm-ai-result").isDisabled(),
+    "手动接收弹窗明确绑定原请求和原快照，空输入不可提交");
+  await page.locator("#ai-result-content").fill("任务一尚未提交的输入");
+  await page.locator("#ai-result-dialog [data-close-dialog]").click();
+  await card(second.id).getByRole("button", { name: "接收结果", exact: true }).click();
+  check(await page.locator("#ai-result-content").inputValue() === "", "不同任务的JSON草稿彼此隔离");
+  await page.locator("#ai-result-content").fill("任务二草稿");
+  await page.locator("#ai-result-dialog [data-close-dialog]").click();
+  await card(first.id).getByRole("button", { name: "接收结果", exact: true }).click();
+  check(await page.locator("#ai-result-content").inputValue() === "任务一尚未提交的输入", "关闭再打开接收弹窗可恢复该任务草稿");
+  await page.locator("#ai-result-content").fill("{invalid");
+  await page.locator("#confirm-ai-result").click();
+  await includes(page, "ai-result-status", "输入已保留");
+  check(await page.locator("#ai-result-dialog").isVisible() && await page.locator("#ai-result-content").inputValue() === "{invalid",
+    "无效结果由后端拒绝，弹窗和原文保留");
+  const beforeOversize = await page.evaluate(() => window.__ATLAS_TEST__.messages.filter(item => item.type === "ai-import-result").length);
+  await page.locator("#ai-result-content").fill("界".repeat(350000));
+  await page.locator("#confirm-ai-result").click();
+  await includes(page, "ai-result-status", "1 MiB");
+  check(await page.evaluate(() => window.__ATLAS_TEST__.messages.filter(item => item.type === "ai-import-result").length) === beforeOversize,
+    "手动结果按UTF-8限制1MiB，超限不发送请求");
+  const legacyResult = JSON.stringify({ title: "旧Agent结果已接收", markdown: "索引失败时保留上下文。<svg onload=alert(1)>", citations: [] });
+  await page.locator("#ai-result-content").fill(legacyResult);
+  check(!(await page.locator("#ai-result-status").textContent()).includes("超过"), "修正超限输入后及时清除已失效的局部错误提示");
+  await page.screenshot({ path: screenshots + "/agent-result-dialog.png", fullPage: true });
+  await page.evaluate(() => { window.__ATLAS_TEST__.failNext = "ai-import-result"; });
+  await page.locator("#confirm-ai-result").click();
+  await includes(page, "ai-result-status", "输入已保留");
+  check(await page.locator("#ai-result-content").inputValue() === legacyResult, "保存失败保留完整Agent JSON，可明确重试");
+  await page.locator("#confirm-ai-result").click();
+  await page.locator("#ai-result-dialog").waitFor({ state: "hidden" });
+  await includes(page, "analysis-list", "旧Agent结果已接收");
+  check(await page.evaluate(({ id, raw }) => {
+    const memory = window.__ATLAS_TEST__, sent = memory.messages.filter(item => item.type === "ai-import-result").at(-1);
+    return sent.payload.requestId === id && sent.payload.resultText === raw &&
+      sent.payload.projectId === memory.state.workspace.config.projectId && Number.isInteger(sent.payload.expectedRevision) &&
+      !Object.hasOwn(sent.payload, "expectedSnapshotId") &&
+      memory.state.workspace.requests.find(item => item.id === id).status === "completed" &&
+      memory.state.workspace.analyses.some(item => item.requestId === id && item.graphSnapshotId === memory.state.graph.snapshotId);
+  }, { id: first.id, raw: legacyResult }) && await page.evaluate(() => window.__ATLAS_TEST__.dialogs === 0),
+    "接收原JSON并经完整state确认落盘，绑定原任务且模型文本按纯文本显示");
+  await page.locator("#refresh").click();
+  await includes(page, "analysis-list", "旧Agent结果已接收");
+  check((await card(first.id).textContent()).includes("已回写") &&
+    await card(first.id).getByRole("button", { name: "接收结果", exact: true }).count() === 0,
+    "已保存结果可经状态刷新恢复，完成任务不再提供重复接收入口");
+  await page.evaluate(() => { window.__ATLAS_TEST__.nextResultCheck = "pending"; });
+  await card(second.id).getByRole("button", { name: "检查结果", exact: true }).click();
+  await includes(page, "toast-region", "当前仍在检查任务结果");
+  check(await page.evaluate(id => window.__ATLAS_TEST__.state.workspace.requests.find(item => item.id === id).status === "handed-off", second.id),
+    "后端pending检查不会把任务提前标为已完成");
+  await page.evaluate(id => {
+    window.__ATLAS_TEST__.resultFiles[id] = JSON.stringify({ title: "从项目结果文件接收", markdown: "保存模块的职责已核对。", citations: [] });
+  }, second.id);
+  await card(second.id).getByRole("button", { name: "检查结果", exact: true }).click();
+  await includes(page, "analysis-list", "从项目结果文件接收");
+  check((await card(second.id).textContent()).includes("已回写") &&
+    await page.evaluate(id => window.__ATLAS_TEST__.messages.some(item => item.type === "ai-check-result" &&
+      item.payload.requestId === id && !Object.hasOwn(item.payload, "expectedSnapshotId")), second.id),
+    "检查结果使用正式项目绑定命令，成功state更新任务和解读列表");
+  await page.screenshot({ path: screenshots + "/agent-results-accepted.png", fullPage: true });
+  await page.locator("#settings-open").click();
+  await page.locator("#config-mode").selectOption("compatible-api");
+  await page.locator("#config-endpoint").fill("https://example.invalid/v1/responses");
+  await page.locator("#config-model").fill("fixture-responses-model");
+  check((await page.locator("#api-config").textContent()).includes("模型 API 地址") &&
+    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/chat/completions") &&
+    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/responses"),
+    "设置同时说明Chat Completions与Responses地址");
+  await page.screenshot({ path: screenshots + "/responses-api-settings.png", fullPage: true });
+  await page.locator("#save-config").click();
+  await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+  check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.endpoint === "https://example.invalid/v1/responses") &&
+    await page.locator("#ai-send").textContent() === "AI 解读",
+    "Responses地址可通过前端校验保存，兼容API按钮保留AI解读文案");
+}
+
 try {
   const empty = await createPage();
   await empty.goto(origin);
@@ -46,7 +155,7 @@ try {
   await page.addInitScript(fixture => {
     const memory = {
       state: fixture, messages: [], callbacks: [], holdNote: false, holdSelect: false, pendingNotes: [], pendingSelect: [],
-      failNext: null, staleNext: null, stalePreviewNext: false, windowError: null, exports: [], imported: [], secretSet: false, dialogs: 0, transfers: new Map()
+      failNext: null, staleNext: null, stalePreviewNext: false, windowError: null, resultFiles: {}, nextResultCheck: null, exports: [], imported: [], secretSet: false, dialogs: 0, transfers: new Map()
     };
     const copy = value => structuredClone(value);
     const emit = message => memory.callbacks.forEach(callback => callback(JSON.stringify(message)));
@@ -54,6 +163,19 @@ try {
       requestId: message.requestId, type, ok: true, data: copy(data)
     }));
     const stateResponse = message => respond(message, memory.state);
+    const receiveResult = (requestId, raw) => {
+      const request = memory.state.workspace.requests.find(item => item.id === requestId);
+      if (!request || request.status !== "handed-off") throw new Error("该任务已不处于接收状态。");
+      if (request.graphSnapshotId !== memory.state.graph.snapshotId) throw new Error("原任务源码快照已变化，请重新发起解读。");
+      const result = JSON.parse(raw.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1"));
+      if (typeof result.title !== "string" || typeof result.markdown !== "string") throw new Error("结果缺少 title 或 markdown。");
+      const analysis = { id: "fixture-result-" + request.id, requestId: request.id, kind: request.kind,
+        title: result.title, markdown: result.markdown, anchors: copy(request.anchors), graphSnapshotId: request.graphSnapshotId,
+        status: "saved", origin: "host-agent", createdAt: new Date().toISOString() };
+      request.status = "completed"; request.resultId = analysis.id; request.error = null;
+      memory.state.workspace.analyses.push(analysis); memory.state.workspace.revision++;
+      return { request, analysis };
+    };
     const saveNote = message => {
       const payload = message.payload, node = memory.state.graph.nodes.find(n => n.id === payload.nodeId);
       let note = memory.state.workspace.notes.find(n => n.id === payload.noteId);
@@ -162,6 +284,25 @@ try {
               status: "handed-off", createdAt: payload.createdAt, resultId: null, error: null };
             memory.state.workspace.requests.push(request);
             respond(message, { request, projectId: request.projectId, snapshotId: request.graphSnapshotId, delivery: "host-prefill" });
+            break;
+          }
+          case "ai-import-result": case "ai-check-result": {
+            try {
+              if (message.type === "ai-check-result") {
+                const pending = memory.nextResultCheck === "pending"; memory.nextResultCheck = null;
+                if (pending || !memory.resultFiles[payload.requestId]) {
+                  respond(message, { ...memory.state, resultCheck: { status: pending ? "pending" : "missing",
+                    message: pending ? "当前仍在检查任务结果。" : "尚未找到任务结果，可稍后再检查或手动接收。" } });
+                  break;
+                }
+              }
+              const result = receiveResult(payload.requestId, message.type === "ai-import-result" ? payload.resultText : memory.resultFiles[payload.requestId]);
+              respond(message, { ...memory.state, ...result, ...(message.type === "ai-check-result" ?
+                { resultCheck: { status: "accepted", message: "已接收并保存任务结果。" } } : {}) });
+            } catch (error) {
+              queueMicrotask(() => emit({ requestId: message.requestId, type: message.type, ok: false,
+                error: { code: "INVALID_AI_RESULT", message: error.message } }));
+            }
             break;
           }
           case "ai-cancel": {
@@ -853,7 +994,7 @@ try {
     window.__ATLAS_TEST__.applyTheme({ dark: false, vars: {} });
   }, Object.keys(themes[0].vars));
   await page.locator("#ai-send").click();
-  await includes(page, "ai-request-list", "等待 IDE Agent 回写");
+  await includes(page, "ai-request-list", "已交给 IDE Agent");
   check(!(await page.locator("#ai-request-list").textContent()).includes("已回写"), "宿主预填不伪报完成");
   const cancelControl = page.locator("#ai-request-list").getByRole("button", { name: "停止接收" });
   await cancelControl.hover();
@@ -874,6 +1015,8 @@ try {
   await includes(page, "banner", "状态尚未写入项目");
   check(await page.locator("#banner").isVisible(), "saved:false持久显示保存失败而不被状态栏覆盖");
   await page.locator("#banner-dismiss").click();
+
+  await verifyAgentResultFlow(page);
 
   await page.locator("#settings-open").click();
   await page.locator("#config-mode").selectOption("compatible-api");

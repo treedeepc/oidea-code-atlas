@@ -1,0 +1,536 @@
+//! 通过 SDK MockHost 运行实际 HTTP 流，不访问真实服务或用户凭据。
+use openidea_plugin::{HttpResponse, mock::MockHost};
+use openidea_plugin_treedeep_atlas::{
+    ai::{self, AiResult, StreamJob, Streams},
+    model::{AiConfig, AiRequest},
+};
+use serde_json::{Value, json};
+
+const ROOT: &str = "/protocol-project";
+const CREDENTIAL: &str = "mock-protocol-key-never-a-real-secret";
+
+fn config(route: &str) -> AiConfig {
+    AiConfig {
+        mode: "compatible-api".into(),
+        endpoint: format!("https://model.example/v1/{route}"),
+        model: "mock-model".into(),
+        ..Default::default()
+    }
+}
+
+fn context() -> Value {
+    json!({"projectId":"project-1","requestId":"request-1","graphSnapshotId":"snapshot-1","sources":[]})
+}
+
+fn result() -> Value {
+    json!({"title":"结构解读","markdown":"源码事实与推断分开。","citations":["source-1"]})
+}
+
+fn response(text: &str) -> Value {
+    json!({
+        "id":"resp-test","object":"response","status":"completed",
+        "error":null,"incomplete_details":null,
+        "output":[
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"不会作为结果正文"}]},
+            {"type":"message","role":"assistant","status":"completed",
+             "content":[{"type":"output_text","text":text,"annotations":[]}]}
+        ]
+    })
+}
+
+fn event(value: Value) -> String {
+    format!(
+        "event: {}\ndata: {value}\n\n",
+        value["type"].as_str().unwrap()
+    )
+}
+
+fn host(content_type: &str, body: Vec<u8>) -> MockHost {
+    let host = MockHost::install().with_capabilities(&["net:model.example", "secrets", "agents"]);
+    host.declare_secret(ai::SECRET_NAME);
+    host.set_secret(ai::SECRET_NAME, CREDENTIAL);
+    let content_type = content_type.to_string();
+    host.on_fetch(move |request| {
+        assert_eq!(request.timeout_ms, Some(8000));
+        assert!(request.headers.iter().any(|(name, value)| {
+            name == "Authorization" && value == &format!("Bearer {CREDENTIAL}")
+        }));
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), content_type.clone())],
+            body: body.clone(),
+        })
+    });
+    host
+}
+
+fn finish(route: &str, content_type: &str, body: Vec<u8>) -> Result<(AiResult, String), String> {
+    let _host = host(content_type, body);
+    let mut streams = Streams::default();
+    streams
+        .start(
+            "request-1",
+            StreamJob::open(ROOT, &config(route), &context()).unwrap(),
+        )
+        .unwrap();
+    let mut delta = String::new();
+    for _ in 0..80 {
+        let mut updates = streams.poll(ROOT);
+        assert_eq!(updates.len(), 1);
+        let update = updates.remove(0).1?;
+        delta.push_str(&update.delta);
+        if let Some(result) = update.result {
+            assert!(!streams.pending_for(ROOT));
+            return Ok((result, delta));
+        }
+    }
+    panic!("fixture did not finish within its bounded byte count");
+}
+
+#[test]
+fn endpoint_selects_actual_paths_and_keeps_existing_url_rules() {
+    for route in [
+        "responses",
+        "chat/completions",
+        "responses/",
+        "proxy/responses",
+    ] {
+        ai::validate_config(&config(route)).unwrap();
+    }
+    for url in [
+        "https://responses",
+        "https://model.example/v1/response",
+        "https://model.example/v1/responses?key=secret",
+        "https://user:secret@model.example/v1/responses",
+        "http://remote.example/v1/responses",
+        "https://model.example/v1/responses#fragment",
+    ] {
+        let mut value = config("responses");
+        value.endpoint = url.into();
+        assert!(ai::validate_config(&value).is_err(), "{url}");
+    }
+    let mut local = config("responses");
+    local.endpoint = "http://127.0.0.1:8811/v1/responses".into();
+    ai::validate_config(&local).unwrap();
+}
+
+#[test]
+fn request_bodies_use_the_selected_protocol_without_extra_model_calls() {
+    for route in ["responses", "chat/completions"] {
+        let host = host(
+            "application/json",
+            response(&result().to_string()).to_string().into_bytes(),
+        );
+        let job = StreamJob::open(ROOT, &config(route), &context()).unwrap();
+        let sent = host.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].url.ends_with(route));
+        let body: Value = serde_json::from_slice(sent[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["model"], "mock-model");
+        assert_eq!(body["stream"], true);
+        if route == "responses" {
+            assert!(body.get("messages").is_none());
+            assert_eq!(body["store"], false);
+            assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+            assert!(body["instructions"].as_str().unwrap().contains("JSON"));
+            assert!(
+                body["input"][0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("request-1")
+            );
+        } else {
+            assert!(body.get("input").is_none());
+            assert_eq!(body["messages"][0]["role"], "system");
+        }
+        drop(job);
+        assert_eq!(host.requests().len(), 1);
+    }
+}
+
+#[test]
+fn responses_stream_uses_final_output_once_across_utf8_chunks() {
+    let mut value = result();
+    value["markdown"] = json!("源码😀".repeat(12_000));
+    let text = value.to_string();
+    let split = text.char_indices().nth(text.chars().count() / 2).unwrap().0;
+    let wire = [
+        event(json!({"type":"response.created","response":{"status":"in_progress","error":null}})),
+        event(json!({"type":"response.output_text.delta","delta":&text[..split]})),
+        event(json!({"type":"response.output_text.delta","delta":&text[split..]})),
+        event(json!({"type":"response.output_text.done","text":text})),
+        event(json!({"type":"response.completed","response":response(&text)})),
+    ]
+    .concat();
+    let (actual, deltas) = finish(
+        "responses",
+        "text/event-stream; charset=utf-8",
+        wire.into_bytes(),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(actual).unwrap(), value);
+    assert_eq!(deltas, text);
+}
+
+#[test]
+fn responses_stream_accepts_completed_payload_without_text_deltas() {
+    let text = result().to_string();
+    let wire = event(json!({"type":"response.completed","response":response(&text)}));
+    let (actual, deltas) = finish("responses", "text/event-stream", wire.into_bytes()).unwrap();
+    assert_eq!(serde_json::to_value(actual).unwrap(), result());
+    assert_eq!(deltas, text);
+}
+
+#[test]
+fn responses_stream_accepts_event_name_when_body_omits_type() {
+    let text = result().to_string();
+    let wire = format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({"response":response(&text)})
+    );
+    assert!(finish("responses", "text/event-stream", wire.into_bytes()).is_ok());
+}
+
+#[test]
+fn both_protocols_accept_bounded_nonstreaming_json() {
+    let text = result().to_string();
+    let chat = json!({
+        "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text,"refusal":null}}]
+    });
+    for (route, body) in [("responses", response(&text)), ("chat/completions", chat)] {
+        let (actual, deltas) = finish(
+            route,
+            "application/json; charset=utf-8",
+            body.to_string().into_bytes(),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(actual).unwrap(), result());
+        assert_eq!(deltas, text);
+    }
+}
+
+#[test]
+fn existing_chat_sse_done_marker_remains_supported() {
+    let text = result().to_string();
+    let wire = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":text}}]})
+    );
+    let (actual, deltas) =
+        finish("chat/completions", "text/event-stream", wire.into_bytes()).unwrap();
+    assert_eq!(serde_json::to_value(actual).unwrap(), result());
+    assert_eq!(deltas, text);
+}
+
+#[test]
+fn responses_terminal_errors_refusals_and_incomplete_never_become_results() {
+    let cases = [
+        (
+            json!({"type":"error","message":"private server detail"}),
+            "AI_BACKEND",
+        ),
+        (
+            json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}),
+            "AI_BACKEND",
+        ),
+        (
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}),
+            "AI_TRUNCATED",
+        ),
+        (
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"other"}}}),
+            "AI_INCOMPLETE",
+        ),
+        (
+            json!({"type":"response.refusal.delta","delta":"refused"}),
+            "AI_REFUSED",
+        ),
+        (
+            json!({"type":"response.refusal.done","refusal":"refused"}),
+            "AI_REFUSED",
+        ),
+    ];
+    for (value, code) in cases {
+        let error = finish("responses", "text/event-stream", event(value).into_bytes())
+            .err()
+            .unwrap();
+        assert!(error.starts_with(code), "{error}");
+        assert!(!error.contains("private server detail"));
+    }
+}
+
+#[test]
+fn chat_refusal_filter_length_and_tools_are_not_saved_as_success() {
+    for (reason, code) in [
+        ("length", "AI_TRUNCATED"),
+        ("content_filter", "AI_REFUSED"),
+        ("tool_calls", "AI_PROTOCOL"),
+    ] {
+        let wire = format!(
+            "data: {}\n\n",
+            json!({
+                "choices":[{"delta":{"content":result().to_string()},"finish_reason":reason}]
+            })
+        );
+        assert!(
+            finish("chat/completions", "text/event-stream", wire.into_bytes())
+                .err()
+                .unwrap()
+                .starts_with(code)
+        );
+    }
+    let wire = format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"refusal":"denied"}}]})
+    );
+    assert!(
+        finish("chat/completions", "text/event-stream", wire.into_bytes())
+            .err()
+            .unwrap()
+            .starts_with("AI_REFUSED")
+    );
+}
+
+#[test]
+fn eof_is_not_a_model_completion_even_if_partial_json_parses() {
+    let text = result().to_string();
+    let response_wire = event(json!({"type":"response.output_text.delta","delta":text}));
+    let chat_wire = format!(
+        "data: {}\n\n",
+        json!({"choices":[{"delta":{"content":text}}]})
+    );
+    for (route, wire) in [
+        ("responses", response_wire),
+        ("chat/completions", chat_wire),
+    ] {
+        assert!(
+            finish(route, "text/event-stream", wire.into_bytes())
+                .err()
+                .unwrap()
+                .starts_with("AI_PROTOCOL")
+        );
+    }
+    let invalid_terminal = format!(
+        "{}data: [DONE]\n\n",
+        event(json!({"type":"response.output_text.delta","delta":text}))
+    );
+    assert!(
+        finish(
+            "responses",
+            "text/event-stream",
+            invalid_terminal.into_bytes()
+        )
+        .err()
+        .unwrap()
+        .starts_with("AI_PROTOCOL")
+    );
+}
+
+#[test]
+fn json_response_status_empty_refusal_and_errors_are_explicit() {
+    let text = result().to_string();
+    let mut incomplete = response(&text);
+    incomplete["status"] = json!("incomplete");
+    incomplete["incomplete_details"] = json!({"reason":"max_output_tokens"});
+    let mut refused = response(&text);
+    refused["output"][1]["content"] = json!([{"type":"refusal","refusal":"denied"}]);
+    let mut failed = response(&text);
+    failed["status"] = json!("failed");
+    failed["error"] = json!({"code":"server_error"});
+    let mut empty = response("");
+    empty["output"] = json!([]);
+    for (body, code) in [
+        (incomplete, "AI_TRUNCATED"),
+        (refused, "AI_REFUSED"),
+        (failed, "AI_BACKEND"),
+        (empty, "AI_EMPTY_RESULT"),
+    ] {
+        assert!(
+            finish(
+                "responses",
+                "application/json",
+                body.to_string().into_bytes()
+            )
+            .err()
+            .unwrap()
+            .starts_with(code)
+        );
+    }
+}
+
+#[test]
+fn model_body_and_raw_transfer_budgets_remain_bounded() {
+    let large = "x".repeat(ai::MAX_AI_TEXT + 1);
+    let wire = event(json!({"type":"response.output_text.delta","delta":large}));
+    assert!(
+        finish("responses", "text/event-stream", wire.into_bytes())
+            .err()
+            .unwrap()
+            .starts_with("AI_LIMIT")
+    );
+    assert!(
+        finish(
+            "responses",
+            "application/json",
+            response(&large).to_string().into_bytes()
+        )
+        .err()
+        .unwrap()
+        .starts_with("AI_LIMIT")
+    );
+    let huge = " ".repeat(2 * 1024 * 1024 + 1);
+    assert!(
+        finish("responses", "application/json", huge.into_bytes())
+            .err()
+            .unwrap()
+            .starts_with("AI_LIMIT")
+    );
+}
+
+#[test]
+fn unsupported_content_type_and_cancel_stop_without_result() {
+    let _host = host("text/html", b"<html>proxy error</html>".to_vec());
+    assert!(
+        StreamJob::open(ROOT, &config("responses"), &context())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("AI_PROTOCOL")
+    );
+    let _host = host(
+        "application/json",
+        response(&result().to_string()).to_string().into_bytes(),
+    );
+    let mut streams = Streams::default();
+    streams
+        .start(
+            "cancel-me",
+            StreamJob::open(ROOT, &config("responses"), &context()).unwrap(),
+        )
+        .unwrap();
+    streams.cancel("cancel-me");
+    assert!(!streams.pending_for(ROOT));
+    assert!(streams.poll(ROOT).is_empty());
+}
+
+fn original_request() -> AiRequest {
+    AiRequest {
+        id: "request-1".into(),
+        project_id: "project-1".into(),
+        graph_snapshot_id: "snapshot-1".into(),
+        ..Default::default()
+    }
+}
+
+fn full_submission() -> Value {
+    let mut body = result();
+    body["projectId"] = json!("project-1");
+    body["requestId"] = json!("request-1");
+    body["graphSnapshotId"] = json!("snapshot-1");
+    body
+}
+
+#[test]
+fn manual_legacy_result_binds_only_to_explicit_request() {
+    let request = original_request();
+    let text = result().to_string();
+    let parsed = ai::parse_submission(&text, &request, true).unwrap();
+    assert_eq!(parsed.request_id, request.id);
+    assert_eq!(parsed.graph_snapshot_id, request.graph_snapshot_id);
+    assert_eq!(serde_json::to_value(parsed.result).unwrap(), result());
+    assert!(ai::parse_submission(&text, &request, false).is_err());
+    let fenced = format!(
+        "\u{60}\u{60}\u{60}json\n{}\n\u{60}\u{60}\u{60}\n",
+        full_submission()
+    );
+    ai::parse_submission(&fenced, &request, false).unwrap();
+}
+
+#[test]
+fn submission_never_fills_partial_or_overwrites_conflicting_identity() {
+    let request = original_request();
+    let mut partial = result();
+    partial["requestId"] = json!("request-1");
+    assert!(
+        ai::parse_submission(&partial.to_string(), &request, true)
+            .unwrap_err()
+            .starts_with("REQUEST_MISMATCH")
+    );
+    for key in ["projectId", "requestId", "graphSnapshotId"] {
+        let mut wrong = full_submission();
+        wrong[key] = json!("different");
+        assert!(
+            ai::parse_submission(&wrong.to_string(), &request, true)
+                .unwrap_err()
+                .starts_with("REQUEST_MISMATCH")
+        );
+    }
+}
+
+#[test]
+fn submission_rejects_prose_invalid_fences_unknown_fields_and_oversize() {
+    let request = original_request();
+    for text in [
+        format!("结果如下：{}", result()),
+        format!("{}\n以上是结果", result()),
+        format!("\u{60}\u{60}\u{60}json\n{}", result()),
+        format!("\u{60}\u{60}\u{60}rust\n{}\n\u{60}\u{60}\u{60}", result()),
+        "[]".to_string(),
+        format!("{}\n{}", result(), result()),
+    ] {
+        assert!(ai::parse_submission(&text, &request, true).is_err());
+    }
+    let mut unknown = result();
+    unknown["writePath"] = json!("/elsewhere");
+    assert!(ai::parse_submission(&unknown.to_string(), &request, true).is_err());
+    assert!(
+        ai::parse_submission(&" ".repeat(ai::MAX_HOST_RESULT_BYTES + 1), &request, true)
+            .unwrap_err()
+            .starts_with("AI_LIMIT")
+    );
+}
+
+#[test]
+fn host_handoff_has_explicit_six_field_return_contract_and_single_derived_path() {
+    for mcp_available in [false, true] {
+        let host = MockHost::install().with_capabilities(&["agents"]);
+        ai::hand_off(
+            &AiConfig {
+                provider_id: "codex".into(),
+                ..Default::default()
+            },
+            &context(),
+            ROOT,
+            mcp_available,
+        )
+        .unwrap();
+        let tasks = host.agent_tasks();
+        assert_eq!(tasks.len(), 1);
+        let prompt = &tasks[0].prompt;
+        assert!(prompt.contains("allowedResultFile"));
+        assert!(prompt.contains(&format!("{ROOT}/{}", ai::host_result_path("request-1"))));
+        assert!(prompt.contains("accepted:true"));
+        assert!(prompt.contains("graphSnapshotId"));
+        if mcp_available {
+            assert!(prompt.contains("mcp__OpenIDEA__"));
+            assert!(prompt.contains("treedeep_atlas__atlas_submit"));
+        } else {
+            assert!(prompt.contains("未发现可用的 IDE MCP"));
+        }
+        assert!(!ai::prompt(&context()).contains("atlas_submit"));
+    }
+}
+
+#[test]
+fn result_paths_never_interpolate_untrusted_request_text() {
+    let path = ai::host_result_path("../../other project/结果");
+    assert!(path.starts_with(".atlas/local/agent-results/reply-"));
+    assert!(path.ends_with(".json"));
+    assert!(!path.contains(".."));
+    assert!(!path.contains("other project"));
+    assert_ne!(path, ai::host_result_path("another-request"));
+    assert_ne!(
+        ai::host_result_timer("project-1"),
+        ai::host_result_timer("project-2")
+    );
+}

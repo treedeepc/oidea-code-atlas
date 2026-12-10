@@ -2,7 +2,7 @@ import { test, expect, describe } from "bun:test";
 import {
   normalizeGraph, indexGraph, initialExpanded, visibleGraph, ancestors, descendants, relations,
   shortestPath, findNode, layoutGraph, sameAnchor, sameNoteSource, sameSourceFamily, matchingBinding,
-  relatedNote, noteBody, sourceLines, restoreView, collectAnchors, validateBundle, RequestGate, label, canUpdateRequest,
+  relatedNote, noteBody, sourceLines, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate, label, canUpdateRequest,
   boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent,
   sanitizeNodePositions, positionLayout, graphPoint, draggedNodePosition, canOpenSource, viewForSave, MAX_NODE_POSITIONS, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths
 } from "../web/atlas-core.js";
@@ -349,6 +349,25 @@ describe("来源、版本与安全文本", () => {
     expect(() => validateBundle("[]")).toThrow("导出对象");
     expect(validateBundle('{"schemaVersion":1,"notes":[]}').schemaVersion).toBe(1);
     expect(() => validateBundle(" ".repeat(8 * 1024 * 1024 + 1))).toThrow("8 MiB");
+  });
+  test("Agent结果原文保留，按UTF8限制1MiB并由后端验证JSON", () => {
+    expect(() => validateAiResultText("   ")).toThrow("请粘贴");
+    expect(() => validateAiResultText(null)).toThrow("请粘贴");
+    expect(validateAiResultText("  {invalid-json}  ")).toBe("  {invalid-json}  ");
+    expect(validateAiResultText("x".repeat(1024 * 1024)).length).toBe(1024 * 1024);
+    expect(validateAiResultText("界".repeat(349525) + "a").length).toBe(349526);
+    expect(() => validateAiResultText("界".repeat(349526))).toThrow("1 MiB");
+    expect(() => validateAiResultText("x".repeat(1024 * 1024 + 1))).toThrow("1 MiB");
+  });
+  test("Agent结果操作绑定当前项目但保留原任务身份，不借当前节点重建快照", () => {
+    const state = makeFixture();
+    for (const type of ["ai-import-result", "ai-check-result"]) {
+      const payload = boundPayload(type, state, { projectId: "spoof", requestId: "original-ai-request", resultText: "{}" });
+      expect(SOURCE_BOUND_REQUESTS.has(type)).toBe(false);
+      expect(payload.projectId).toBe(state.workspace.config.projectId);
+      expect(payload.requestId).toBe("original-ai-request");
+      expect(Object.hasOwn(payload, "expectedSnapshotId")).toBe(false);
+    }
   });
   test("运行资源没有文本HTML注入入口、远程脚本或演示夹具", async () => {
     const script = await Bun.file(new URL("../web/atlas.js", import.meta.url)).text();

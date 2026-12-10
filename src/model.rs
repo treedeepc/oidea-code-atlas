@@ -297,6 +297,13 @@ pub struct AnalysisRecord {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HostAgentDelivery {
+    pub task_id: String,
+    pub mcp_available: bool,
+    pub context_received: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiRequest {
     pub id: String,
     pub project_id: String,
@@ -306,6 +313,9 @@ pub struct AiRequest {
     pub anchors: Vec<SourceAnchor>,
     /// pending | handed-off | streaming | completed | cancelled | failed
     pub status: String,
+    /// 只记录公开宿主交接和实际 MCP 握手，不将其冒充为 Agent 执行状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_agent: Option<HostAgentDelivery>,
     pub created_at: String,
     #[serde(default)]
     pub result_id: Option<String>,
