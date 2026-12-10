@@ -9,7 +9,7 @@ import { makeFixture } from "./ui-fixture.js";
 
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = fileURLToPath(new URL("../web/", import.meta.url));
-const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-transport.js", "atlas.css", "icon.svg"]);
+const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-transport.js", "atlas-markdown.js", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
   const name = new URL(request.url).pathname.slice(1) || "index.html";
   if (!allowed.has(name)) return new Response("Not found", { status: 404 });
@@ -105,7 +105,7 @@ async function verifyAgentResultFlow(page) {
       memory.state.workspace.requests.find(item => item.id === id).status === "completed" &&
       memory.state.workspace.analyses.some(item => item.requestId === id && item.graphSnapshotId === memory.state.graph.snapshotId);
   }, { id: first.id, raw: legacyResult }) && await page.evaluate(() => window.__ATLAS_TEST__.dialogs === 0),
-    "接收原JSON并经完整state确认落盘，绑定原任务且模型文本按纯文本显示");
+    "接收原JSON并经完整state确认落盘，绑定原任务且原始HTML不执行");
   await page.locator("#refresh").click();
   await includes(page, "analysis-list", "旧Agent结果已接收");
   check((await card(first.id).textContent()).includes("已回写") &&
@@ -140,6 +140,142 @@ async function verifyAgentResultFlow(page) {
   check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.endpoint === "https://example.invalid/v1/responses") &&
     await page.locator("#ai-send").textContent() === "AI 解读",
     "Responses地址可通过前端校验保存，兼容API按钮保留AI解读文案");
+}
+
+
+/** Markdown 预览的定向回归；复用真实前端与内存宿主，不调用模型或外部网站。 */
+async function verifyMarkdownPreview(page) {
+  const externalRequests = [];
+  page.on("request", request => {
+    if (!request.url().startsWith(origin)) externalRequests.push(request.url());
+  });
+  const tick = String.fromCharCode(96), fence = tick.repeat(3);
+  const code = "impl Verified {\n    fn row(&self) -> &PgRow { &self.row }\n}\n// " + "long_source_identifier_".repeat(35);
+  const markdown = [
+    "### 源码事实", "",
+    tick + "impl Verified" + tick + " 定义了 **两个方法**，通过 " + tick + "&self" + tick + " 借用实例。",
+    "这是 *语法候选*，~~旧结论~~需要重新核对。", "",
+    "实体：&amp; &lt; &gt; &copy; &#x4E2D; &amp;lt; &#38;amp; \\&amp;",
+    "代码实体原样：" + tick + "&amp; <T>" + tick + "。", "",
+    "> 返回值来自当前实例。", "",
+    "- 方法职责", "  - 读取原行", "  - 读取策略", "",
+    "3. 检查入口", "4. 核对返回值", "",
+    "- [x] 已阅读", "- [ ] 待验证", "",
+    fence + "rust", code, fence, "",
+    "| 方法 | 类型 | 调用方 | 来源 | 版本 | 条件 | 证据 |",
+    "| :--- | --- | --- | --- | --- | --- | ---: |",
+    "| " + ["row", "PgRow", "Verified", "workspace", "snapshot", "readonly", "confirmed"].map(value =>
+      tick + value.repeat(14) + tick).join(" | ") + " |", "",
+    "---", "",
+    "[API 文档](https://docs.rs/atlas-fixture/latest/?a=1&amp;b=2)", "",
+    "[参考链接][guide]", "",
+    "[guide]: https://docs.rs/atlas-reference/latest/ \"参考文档\"", "",
+    "<https://example.invalid/atlas-angle?a=1&amp;b=2>", "",
+    "https://example.invalid/atlas-bare?a=1&amp;b=2", "",
+    "[邮件](mailto:reader@example.invalid)",
+    "[相对路径](../src/lib.rs)",
+    "[本地路径](file:///tmp/atlas-preview-fixture.rs)", "",
+    "![流程图](https://images.example.invalid/atlas-preview-fixture.png)", "",
+    "<b>原始标签</b>", ""
+  ].join("\n");
+  const stored = await page.evaluate(markdown => {
+    const memory = window.__ATLAS_TEST__, source = memory.state.graph.nodes.find(node => node.id === "build").source;
+    const analysis = { id: "fixture-markdown-preview", requestId: "fixture-markdown-request", kind: "explain",
+      title: "Verified 的原行引用与策略指纹读取", markdown, anchors: [structuredClone(source)],
+      graphSnapshotId: memory.state.graph.snapshotId, origin: "fixture", status: "saved", createdAt: "2026-12-10T20:07:00Z" };
+    memory.state.workspace.analyses = [analysis];
+    memory.state.workspace.view = { ...memory.state.workspace.view, selectedNode: "build", focusedNode: null,
+      expanded: ["root", "pkg", "lib", "index"], tab: "map", panelWidths: { navigation: 260, inspector: 380 } };
+    memory.pushState();
+    return JSON.stringify(analysis);
+  }, markdown);
+  await page.locator("#restore-view").click();
+  await page.locator('[data-tab="map"]').click();
+  await page.locator('[data-inspector="analysis"]').click();
+  await includes(page, "analysis-list", "Verified 的原行引用");
+  const preview = page.locator("#analysis-list .analysis-markdown");
+  check(await preview.locator("h3").textContent() === "源码事实" &&
+    await preview.locator("strong").textContent() === "两个方法" &&
+    await preview.locator("code").filter({ hasText: "impl Verified" }).count() >= 1 &&
+    !(await preview.textContent()).includes("### 源码事实"),
+    "已有解读默认显示标题、强调和行内代码，不再显示Markdown格式标记");
+  check(await preview.locator("em").textContent() === "语法候选" &&
+    await preview.locator("del").textContent() === "旧结论" &&
+    await preview.locator("blockquote").textContent().then(text => text.includes("返回值来自当前实例")) &&
+    await preview.locator("ul ul li").count() === 2 &&
+    await preview.locator("ol").getAttribute("start") === "3" &&
+    await preview.locator("hr").count() === 1,
+    "引用、嵌套列表、指定起点的编号列表和分隔线保持Markdown结构");
+  check(await preview.locator('input[type="checkbox"]').count() === 2 &&
+    await preview.locator('input[type="checkbox"]').evaluateAll(nodes =>
+      nodes.every(node => node.disabled) && nodes[0].checked && !nodes[1].checked),
+    "任务列表只读显示已完成和未完成状态，不变成可编辑配置");
+  const rendered = await preview.textContent();
+  check(rendered.includes("实体：& < > © 中 &lt; &amp; &amp;") &&
+    await preview.locator("code").filter({ hasText: "&amp; <T>" }).count() === 1,
+    "普通文字字符实体只解码一次，代码中的实体保持原样");
+  check((await preview.locator("pre code").textContent()).includes(code),
+    "代码块保留原始换行、缩进、Rust借用符号与长行");
+  check(await preview.locator("table thead th").count() === 7 &&
+    await preview.locator("table tbody td").count() === 7,
+    "Markdown表格按表头和正文单元格预览");
+  check((await preview.textContent()).includes("<b>原始标签</b>") &&
+    await preview.locator("b, img, iframe, object, script").count() === 0 &&
+    externalRequests.length === 0 &&
+    await page.evaluate(() => window.__ATLAS_TEST__.dialogs === 0),
+    "原始HTML按文字保留，图片不触发自动资源请求");
+  check((await preview.textContent()).includes("流程图") &&
+    await preview.locator('a[href^="mailto:"],a[href^="file:"],a[href^="../"]').count() === 0,
+    "图片有可读说明，不支持的邮件、本地与相对地址不激活导航");
+  check(await preview.getByRole("link", { name: "参考链接", exact: true }).getAttribute("href") ===
+    "https://docs.rs/atlas-reference/latest/" && !(await preview.textContent()).includes("[guide]:"),
+    "参考式链接正确预览，参考定义不作为正文重复显示");
+  const autoLinks = await preview.locator("a").evaluateAll(links =>
+    links.map(link => ({ href: link.getAttribute("href"), label: link.textContent })));
+  check(["https://example.invalid/atlas-angle?a=1&amp;b=2", "https://example.invalid/atlas-bare?a=1&amp;b=2"]
+    .every(url => autoLinks.some(link => link.href === url && link.label === url)),
+    "尖括号与裸URL自动链接保留字面实体，不改写目标参数或显示值");
+  const urlBefore = page.url();
+  await preview.getByRole("link", { name: "API 文档", exact: true }).click();
+  await page.waitForFunction(() => window.__ATLAS_TEST__.messages.some(message => message.type === "open-external-link"));
+  check(await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, message = memory.messages.find(item => item.type === "open-external-link");
+    return message.payload.url === "https://docs.rs/atlas-fixture/latest/?a=1&b=2" &&
+      message.payload.projectId === memory.state.workspace.config.projectId;
+  }) && page.url() === urlBefore && externalRequests.length === 0,
+    "用户点击HTTP链接通过项目绑定宿主消息打开，不导航或加载iframe页面");
+  await page.locator("#refresh").click();
+  await includes(page, "analysis-list", "Verified 的原行引用");
+  check(await preview.locator("h3").textContent() === "源码事实" &&
+    await page.evaluate(stored => JSON.stringify(window.__ATLAS_TEST__.state.workspace.analyses[0]) === stored, stored) &&
+    (await page.locator("#analysis-list .analysis-meta").textContent()).includes("当前快照"),
+    "状态刷新仍显示预览，原始Markdown、来源锚点和快照信息保持不变");
+
+  await page.setViewportSize({ width: 920, height: 900 });
+  await page.waitForFunction(() => document.querySelector("#inspector").getBoundingClientRect().width <= 420);
+  const withinPanel = () => page.evaluate(() => {
+    const preview = document.querySelector("#analysis-list .analysis-markdown");
+    const panel = document.querySelector("#analysis-panel");
+    const root = document.documentElement;
+    const pre = preview.querySelector("pre");
+    const table = preview.querySelector(".markdown-table");
+    return root.scrollWidth <= root.clientWidth + 1 && panel.scrollWidth <= panel.clientWidth + 1 &&
+      pre.scrollWidth > pre.clientWidth && ["auto", "scroll"].includes(getComputedStyle(pre).overflowX) &&
+      table.scrollWidth > table.clientWidth && ["auto", "scroll"].includes(getComputedStyle(table).overflowX);
+  });
+  check(await withinPanel(), "窄侧栏的长代码和宽表格在局部滚动，整页和阅读面板不横向溢出");
+  await preview.locator("h3").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: screenshots + "/markdown-preview-light.png", fullPage: true });
+  await preview.locator(".markdown-table").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: screenshots + "/markdown-table-light.png", fullPage: true });
+  await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  check(await withinPanel() && await preview.locator("h3").evaluate(node => {
+    const style = getComputedStyle(node);
+    return style.color !== "rgba(0, 0, 0, 0)" && style.visibility === "visible";
+  }), "暗主题保持预览内容与局部滚动布局");
+  await preview.locator("h3").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: screenshots + "/markdown-preview-dark.png", fullPage: true });
 }
 
 try {
@@ -321,6 +457,9 @@ try {
   }, makeFixture());
   await page.goto(origin);
   await includes(page, "project-name", "atlas-ui-fixture");
+  if (process.env.ATLAS_UI_ONLY === "markdown") {
+    await verifyMarkdownPreview(page);
+  } else {
   check(await page.locator("#overview-content").isVisible(), "真实state契约渲染总览与部分覆盖");
   check((await page.locator("#coverage-detail").textContent()).includes("4 / 5"), "覆盖范围如实显示");
   await page.screenshot({ path: screenshots + "/overview-light.png", fullPage: true });
@@ -1130,6 +1269,7 @@ try {
       check(await page.locator(".graph-node.edge-endpoint").count() === 2 && await noOverlap(),
         "真实图连线选择同时点亮端点，关系状态无文字遮挡");
     }
+  }
   }
   check(errors.length === 0, "浏览器没有未捕获JavaScript错误");
   console.log(JSON.stringify({ checks, errors, screenshots }, null, 2));

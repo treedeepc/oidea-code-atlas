@@ -8,6 +8,7 @@ import {
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
 import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
+import { renderMarkdownPreview } from "./atlas-markdown.js";
 
 const $ = id => document.getElementById(id);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -32,7 +33,7 @@ const selectedNode = () => graphIndex.nodes.get(view.selectedNode) || null;
 const revision = () => state.workspace.revision;
 const isBusy = type => [...ui.pending].some(id => gate.get(id)?.type === type);
 
-// 所有项目文本、源码和模型输出都走 textContent；禁止将其拼成 HTML 或 SVG 标记。
+// 项目文本与源码只写入 textContent；AI 正文由独立 Markdown 组件创建固定 DOM，禁止拼接原始 HTML / SVG。
 function element(tag, className, value) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -1351,7 +1352,7 @@ function renderAnalysis() {
       element("span", "", current ? "当前快照" : "历史快照 " + shortHash(analysis.graphSnapshotId)),
       element("span", "", prettyTime(analysis.createdAt)));
     item.append(meta, element("h3", "", analysis.title || AI_LABELS[analysis.kind] || "源码解读"),
-      element("div", "analysis-markdown", analysis.markdown));
+      renderMarkdownPreview(analysis.markdown, { openLink: url => send("open-external-link", { url }) }));
     const citations = element("div", "analysis-anchors");
     for (const anchor of array(analysis.anchors)) citations.append(button(anchor.symbol + " · #" + shortHash(anchor.contentHash),
       "text-button", () => { if (!visitAnchor(anchor)) toast("此来源未包含在当前图中，保留原始引用。"); }, anchorSummary(anchor)));

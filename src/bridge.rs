@@ -18,6 +18,7 @@ fn refresh_timer(project_id: &str) -> String {
     stable_id("atlas-refresh", project_id)
 }
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_EXTERNAL_LINK_BYTES: usize = 8192;
 const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 mod agent_results;
 
@@ -752,6 +753,13 @@ impl AtlasBridge {
                 Ok(self.state(session))
             }
             "set-window-mode" => self.set_window_mode(session, payload),
+            "open-external-link" => {
+                let url = external_link_url(payload)?;
+                // Markdown 预览只在用户点击时发送此消息；公开宿主负责在浏览器打开，
+                // 不放宽 iframe 沙箱，也不把相对路径或自定义协议交给系统。
+                host::open_url(url)?;
+                Ok(json!({"status":"requested","projectId":session.workspace.config.project_id}))
+            }
             "select-node" => self.select_node(session, project, required(payload, "nodeId")?),
             "open-source" => {
                 let node = self.node(session, required(payload, "nodeId")?)?;
@@ -2404,6 +2412,28 @@ fn collect_external(
         },
         warnings,
     ))
+}
+
+// 宿主 open_url 仅保证 HTTP(S)；不借其它命令、进程或权限绕开这一边界。
+// 前端已用 URL 解析，桥仍独立约束协议、长度和浏览器会归一化的字符。
+fn external_link_url(payload: &Value) -> Result<&str> {
+    let url = required(payload, "url")?;
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .filter(|authority| !authority.is_empty());
+    if url.len() > MAX_EXTERNAL_LINK_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.contains('\\')
+        || authority.is_none()
+    {
+        return Err(BridgeError::new(
+            "INVALID_REQUEST",
+            "只能打开完整的 HTTP(S) 链接；地址不能包含空白、控制字符或超过 8192 字节",
+        ));
+    }
+    Ok(url)
 }
 
 fn required<'a>(payload: &'a Value, name: &str) -> Result<&'a str> {

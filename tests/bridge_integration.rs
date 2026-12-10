@@ -978,6 +978,100 @@ fn failed_ai_launch_broadcasts_committed_revision_before_next_user_save() {
 }
 
 #[test]
+fn markdown_external_links_use_public_host_without_changing_records() {
+    let (host, mut plugin, state) = setup();
+    let urls = [
+        "https://docs.rs/serde/latest/serde/?search=Serialize#traits",
+        "http://localhost:3000/docs/readme",
+    ];
+    assert!(host.opened_urls().is_empty());
+    for url in urls {
+        // 外链不重新绑定源码，无需图快照；仍需来自当前项目的明确 UI 消息。
+        let reply = send_unbound(
+            &mut plugin,
+            &host,
+            "open-external-link",
+            json!({"projectId":state["projectId"],"url":url}),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["data"]["status"], "requested");
+        assert_eq!(reply["data"]["projectId"], state["projectId"]);
+    }
+    assert_eq!(host.opened_urls(), urls);
+    let latest = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        latest["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    assert_eq!(
+        latest["workspace"]["analyses"],
+        state["workspace"]["analyses"]
+    );
+}
+
+#[test]
+fn markdown_external_links_reject_unsupported_or_invalid_urls_without_host_calls() {
+    let (host, mut plugin, _) = setup();
+    for url in [
+        "",
+        " ",
+        "https://example.com/with space",
+        "https://example.com/\nnext",
+        "https://example.com/\u{0}",
+        "https://example.com/\u{2003}",
+        "https://example.com\\other",
+        "../src/lib.rs",
+        "//example.com/docs",
+        "mailto:shushen@treedeep.cn",
+        "file:///tmp/readme.md",
+        "data:text/plain,hello",
+        "javascript:void(0)",
+        "https:///missing-host",
+        "http://?missing-host",
+        "https://",
+    ] {
+        let reply = send(&mut plugin, &host, "open-external-link", json!({"url":url}));
+        assert_eq!(
+            reply["error"]["code"], "INVALID_REQUEST",
+            "{url:?}: {reply}"
+        );
+    }
+    for payload in [
+        json!({}),
+        json!({"url":42}),
+        json!({"url":format!("https://example.com/{}", "a".repeat(8192))}),
+    ] {
+        let reply = send(&mut plugin, &host, "open-external-link", payload);
+        assert_eq!(reply["error"]["code"], "INVALID_REQUEST", "{reply}");
+    }
+    assert!(host.opened_urls().is_empty());
+}
+
+#[test]
+fn markdown_external_links_keep_project_binding_before_host_calls() {
+    let (host, mut plugin, state) = setup();
+    let url = "https://docs.rs/serde/";
+    let missing = send_unbound(&mut plugin, &host, "open-external-link", json!({"url":url}));
+    assert_eq!(missing["error"]["code"], "PROJECT_CONTEXT_REQUIRED");
+    let wrong = send_unbound(
+        &mut plugin,
+        &host,
+        "open-external-link",
+        json!({"projectId":"another-project","url":url}),
+    );
+    assert_eq!(wrong["error"]["code"], "PROJECT_MISMATCH");
+    host.set_project_root(None);
+    let absent = send_unbound(
+        &mut plugin,
+        &host,
+        "open-external-link",
+        json!({"projectId":state["projectId"],"url":url}),
+    );
+    assert_eq!(absent["error"]["code"], "NO_PROJECT");
+    assert!(host.opened_urls().is_empty());
+}
+
+#[test]
 fn native_window_request_is_fixed_permission_gated_and_project_bound() {
     let (host, mut plugin, state) = setup();
     let calls = Rc::new(RefCell::new(Vec::<String>::new()));

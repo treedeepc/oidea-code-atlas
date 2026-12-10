@@ -399,8 +399,45 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .analysis-item { padding: 16px 0; border-bottom: 1px solid var(--border); }
 .analysis-item:last-child { border: none; }
 .analysis-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font: 9px var(--mono); margin-bottom: 8px; }
-.analysis-markdown { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.85 var(--sans); }
-.analysis-item h3 { margin: 4px 0 8px; }
+.analysis-item > h3 { margin: 4px 0 8px; }
+/* 预览跟随宿主字号与主题；宽代码和表格只在各自区域滚动，不挤宽阅读侧栏。 */
+.analysis-markdown { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; font: var(--font)/1.75 var(--sans); }
+.analysis-markdown > :first-child { margin-top: 0; }
+.analysis-markdown > :last-child { margin-bottom: 0; }
+.analysis-markdown p { margin: .7em 0; }
+.analysis-markdown :is(h1, h2, h3, h4, h5, h6) { color: var(--strong); font-weight: 600; line-height: 1.5; margin: 1.2em 0 .45em; }
+.analysis-markdown h1 { font-size: 1.35em; }
+.analysis-markdown h2 { font-size: 1.2em; }
+.analysis-markdown h3 { font-size: 1.08em; }
+.analysis-markdown :is(h4, h5, h6) { font-size: 1em; }
+.analysis-markdown :is(ul, ol) { margin: .7em 0; padding-left: 1.7em; }
+.analysis-markdown li { margin: .25em 0; padding-left: .1em; }
+.analysis-markdown li > :is(ul, ol) { margin-block: .3em; }
+.analysis-markdown li > p { margin: .4em 0; }
+.analysis-markdown blockquote { margin: .8em 0; padding: 0 0 0 12px; border-left: 2px solid var(--border); color: var(--muted); }
+.analysis-markdown blockquote > :first-child { margin-top: 0; }
+.analysis-markdown blockquote > :last-child { margin-bottom: 0; }
+.analysis-markdown strong { color: var(--strong); font-weight: 600; }
+.analysis-markdown a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; cursor: pointer; }
+.analysis-markdown a:hover { color: var(--strong); }
+.analysis-markdown code { font: .92em/1.6 var(--mono); padding: .12em .35em; background: var(--subtle-fill); border-radius: 3px; white-space: break-spaces; overflow-wrap: anywhere; }
+.markdown-code-block { min-width: 0; max-width: 100%; margin: .9em 0; border: 1px solid var(--border); border-radius: 4px; background: var(--input); overflow: hidden; }
+.markdown-code-language { padding: 5px 10px; border-bottom: 1px solid var(--border); color: var(--muted); background: var(--subtle-fill); font: 11px/1.5 var(--mono); }
+.analysis-markdown pre { max-width: 100%; margin: 0; padding: 10px 12px; overflow: auto; overscroll-behavior-x: contain; white-space: pre; font: 12px/1.7 var(--mono); tab-size: 4; }
+.analysis-markdown pre code { display: block; min-width: max-content; padding: 0; background: transparent; border-radius: 0; white-space: pre; overflow-wrap: normal; font: inherit; }
+.markdown-table { min-width: 0; max-width: 100%; margin: .9em 0; overflow: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: 4px; }
+.markdown-table table { border-collapse: collapse; width: max-content; min-width: 100%; font-size: .93em; line-height: 1.6; }
+.markdown-table :is(th, td) { min-width: 7ch; max-width: 28rem; padding: 6px 10px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); vertical-align: top; text-align: left; }
+.markdown-table th { color: var(--strong); font-weight: 600; background: var(--subtle-fill); }
+.markdown-table :is(th, td):last-child { border-right: 0; }
+.markdown-table tbody tr:last-child td { border-bottom: 0; }
+.analysis-markdown hr { margin: 1.1em 0; border: 0; border-top: 1px solid var(--border); }
+.analysis-markdown .markdown-task-item { list-style: none; }
+.analysis-markdown input.markdown-task-checkbox { display: inline-block; width: 13px; height: 13px; min-width: 0; min-height: 0; margin: 0 .45em 0 -1.45em; padding: 0; vertical-align: -.1em; opacity: 1; accent-color: var(--accent); pointer-events: none; }
+.markdown-image { display: inline; color: var(--muted); }
+.markdown-link-text { overflow-wrap: anywhere; }
+.markdown-raw-html { white-space: pre-wrap; }
+.analysis-markdown .markdown-fallback { padding: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .analysis-anchors { margin-top: 10px; display: flex; flex-direction: column; align-items: flex-start; }
 .analysis-anchors .text-button { height: auto; padding: 4px 0; max-width: 100%; white-space: normal; text-align: left; font-size: 11px; }
 .notes-top { display: flex; align-items: center; justify-content: space-between; }

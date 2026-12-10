@@ -1,10 +1,10 @@
 # Atlas V1 阅读界面实施记录
 
-日期：2026-12-11（本机时区）。本记录描述界面实现和实际执行的前端验证。完整插件构建、链接与 Rust 验证以主控交付记录为准。
+日期：2026-12-11（Asia/Shanghai）。本记录描述界面实现和实际执行的前端验证。完整插件构建、链接与 Rust 验证以主控交付记录为准。
 
 ## 交付与加载
 
-运行入口是 web/index.html，相对引用 atlas.css、atlas.js、atlas-core.js、atlas-transport.js；web/icon.svg 供插件清单引用。页面没有 npm 运行时依赖、CDN、外部字体、网络资源或内置演示项目，无需前端构建即可作为 OpenIDEA 网页视图加载。Bun build 只检查语法与模块链接，检查产物位于临时目录。
+运行入口是 web/index.html，相对引用 atlas.css、atlas.js、atlas-core.js、atlas-transport.js、atlas-markdown.js 和 vendor/marked.esm.js；web/icon.svg 供插件清单引用。Marked 18.1.1 的原版 ESM 固定随包分发，许可证在 web/third-party-notices.txt。页面部署无需 Node/npm 进程、CDN、外部字体或内置演示项目，无需前端构建即可作为 OpenIDEA 网页视图加载。Bun build 只检查语法与模块链接，检查产物位于临时目录。
 
 测试文件为 tests/ui-core.test.js、tests/ui-fixture.js、tests/ui-browser-smoke.mjs。合成数据明确标为测试夹具，未放进 web/。主控生成的第三方许可证清单不属于前端运行依赖。
 
@@ -92,7 +92,7 @@ RequestGate 关联发送时项目、根路径、快照、所选节点与最新�
 
 双向 transport-chunk 保留原 requestId。序列化消息超过 1 MiB 后按 UTF-8 边界切为最多 256 KiB 的片段，总计不超过 80 片/20 MiB；接收端最多四个并发传输、累计 20 MiB、30 秒过期。允许乱序和等同重复片；冲突重复、跨项目/请求混片、超量、嵌套及无效 JSON 拒绝。重组后仍经过业务身份校验，transferId 不构成授权。
 
-源码、笔记、路径、AI Markdown 原文和错误都用 textContent/纯文本节点显示；SVG 使用 DOM API。没有 innerHTML、eval、远程脚本、localStorage、sessionStorage。桥接、版本、草稿、折叠、分片和来源隔离的关键逻辑有中文注释。
+源码、笔记、路径和错误使用 textContent/纯文本节点；AI Markdown 由 Lexer 词法树映射到固定 DOM，原始 HTML 仍是文字，SVG 使用 DOM API。只有脱离页面的 textarea 用于单个已匹配字符实体解码，不解析整段模型文本；没有 eval、远程脚本、localStorage、sessionStorage。桥接、版本、草稿、折叠、分片和来源隔离的关键逻辑有中文注释。
 
 ## 实际验证结果
 
@@ -127,10 +127,22 @@ RequestGate 关联发送时项目、根路径、快照、所选节点与最新�
 
 最终截图位于本机 /tmp/atlas-ui-refined/。视觉精修截图为 refined-workbench-host-blue.png、refined-workbench-dark.png、refined-settings-host-blue.png、refined-settings-dark.png；另保留 navigation-dependencies-light.png、edge-endpoints-light.png、primary-hover-host-blue.png、map-narrow.png、real-atlas-navigation.png、real-atlas-dependencies.png、real-atlas-call-selected.png。已实际查看浅/深工作台、设置表单、窄屏与真实调用选择截图，确认原生按钮装饰已消除、布局无文字遮挡；real-atlas-* 使用主控真实分析图，其余为明确标识的合成夹具。截图和测试夹具均不进入插件包。
 
+## AI 解读 Markdown 预览（12 月 11 日更新）
+
+问题是 renderAnalysis 将 analysis.markdown 直接交给纯文本 element；默认预览现在由独立 atlas-markdown.js 负责，存储字段、源码锚点、请求归属和当前/历史快照判断均不变。旧结果重新加载后直接使用预览，不需要模型重算或数据迁移。
+
+正文支持一至六级标题、强调、删除线、段落、硬换行、引用、有序/无序与嵌套列表、任务框、行内代码、围栏/缩进代码、表格、分隔线及参考式链接。采用本地 Marked 18.1.1 Lexer，使用固定分支创建元素，原始 HTML 按文字显示。字符实体仅解码一次；代码不解码；自动链接保持 URL 字面值，参考式链接定义不泄露到正文。深层或异常格式按单份解读退回完整原文，不中断其它卡片。
+
+排版沿用宿主字体、配色、间距与焦点样式。代码块和表格各自横向滚动，窄侧栏不被撑宽。外部图片只保留说明和链接，不自动加载远程资源。HTTP(S) 链接阻止 iframe 自行导航，用户点击后经带项目绑定的 open-external-link 消息调用公开 host::open_url；宿主不支持的邮件、本地与相对地址保留可读文字。无需增加权限或改变宿主沙箱。
+
+本轮定向验证：ATLAS_UI_ONLY=markdown 隔离 Chrome **17 项全部通过，0 个未捕获 JavaScript 错误，退出码 0**。覆盖 Markdown 结构、实体一次解码、原代码保持、参考链接和自动链接语义、原始 HTML/图片处理、项目绑定外链点击、刷新后正文与来源不变、920 像素窄窗口局部滚动和深色主题。根控制器与测试同事实际查看了预览截图。命令沿用上面的 Playwright 与 Chrome 路径，并增加 ATLAS_UI_ONLY=markdown；截图在 /tmp/atlas-markdown-preview/，不进入插件包。
+
+后端只针对新增外链消息运行 cargo test --locked --test bridge_integration markdown_external_links，**3 项通过，0 失败**，覆盖真实 MockHost opened_urls 记录、无效地址拒绝与缺失/跨项目/无项目拒绝，确认不改变已有成果修订。Bun 浏览器模块构建、严格 Clippy、Rust 格式检查、git diff --check 与 Wasm release 构建通过。本轮没有修改分析引擎和 AI 协议，也没有重复运行这些不受影响的测试。
+
 ## 验证边界和真实限制
 
 - 自动化使用隔离 Chrome 与内存宿主，网络仅允许测试页面的 loopback 地址，不宣称真实模型执行或原生 OpenIDEA 全链路验收。WebKit gesture 去重逻辑经事件测试验证；真实 Mac 硬件捏合仍以本机实际使用结果为准。
 - 画布最多显示 220 个节点，等价列表一次最多 1000 个；仍可通过搜索/聚焦访问全部匹配节点。证据一次显示前 100 条，源码预览最多 600 行，超限有提示。结构图不声明语义完备。
-- AI 输出使用安全纯文本/Markdown 原文，不执行 HTML；静态流程不是运行回放。
+- 已保存 AI 输出默认使用 Markdown 预览，原始 HTML 保持文字，图片不自动加载；实时流片段仍为临时文本。代码围栏保留原文，未新增公式/图表语言执行器。静态流程不是运行回放。
 - 未保存草稿只在当前页面内存中，关闭或重载 frame 后不保证恢复。保存后的数据进入项目 .atlas/；提供未保存提示及尽力而为的关闭提醒，不假称沙箱支持可靠的自动持久化。
 - 外部原生跳转、语义查询、文件读取、Cargo、网络和秘密服务以宿主实际授权及实现为准，界面保留准确错误和自有预览边界。
