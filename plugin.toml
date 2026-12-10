@@ -43,6 +43,23 @@ id = "focus-current"
 title = "Atlas：定位当前源码"
 category = "Atlas"
 
+# 文件菜单携带右键目标；单独命令不出现在缺少目标的全局动作搜索中。
+[[contributes.commands]]
+id = "analyze-file"
+title = "Atlas：分析此文件"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-file"
+when = "resourceExtname == .rs && !resourceIsDir && resourceSelectionCount == 1"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-file"
+when = "resourceExtname == .rs && !resourceIsDir && resourceSelectionCount == 1"
+
 [[contributes.commands]]
 id = "export"
 title = "Atlas：导出当前项目阅读成果"

@@ -295,6 +295,119 @@ export function findNode(graph, query) {
   const exact = array(graph?.nodes).filter(n => n.id === q || n.qualifiedName === q || n.name === q);
   return exact.length === 1 ? exact[0] : null;
 }
+
+/**
+ * 文件阅读只沿当前文件符号的实际关系取一跳邻居。
+ * contains 仅恢复显示层级，不参与上下游遍历，避免经包/项目祖先扩散到整棵树。
+ */
+function visibleFileRelations(graph, view, options, index, centerId) {
+  const center = index.nodes.get(centerId);
+  if (center?.kind !== "file" || !center.source?.path) return null;
+  const physicalPath = value => {
+    const path = normalizedPath(value);
+    return /^(?:\/|[A-Za-z]:\/)/.test(path) ? path :
+      normalizedPath(text(graph?.project?.root) + "/" + path);
+  };
+  const packageKey = node => {
+    const source = node.source || {}, pkg = source.package || {};
+    return JSON.stringify([source.projectId, node.packageId || pkg.id, pkg.id,
+      pkg.source, pkg.version, pkg.checksum || null, Boolean(node.external)]);
+  };
+  const ownPackage = packageKey(center), ownPath = physicalPath(center.source.path);
+  // 一个物理文件可被多个 target / module 上下文编译；真实 ID 保留，不能按文件名合并。
+  const seeds = new Set([...index.nodes.values()].filter(node =>
+    !["project", "package", "target"].includes(node.kind) && node.source?.path &&
+    packageKey(node) === ownPackage && physicalPath(node.source.path) === ownPath).map(node => node.id));
+  seeds.add(centerId);
+  const scopeIds = new Set(seeds), branches = new Map(), relationEdges = [];
+  const boundaryRoots = new Set([...seeds].filter(id => index.nodes.get(id)?.kind === "file"));
+  const direction = options.direction || "both";
+  const accepts = edge => !legacyDependencyContainment(edge, index.nodes) &&
+    (options.candidates !== false || edge.confidence !== "candidate") &&
+    (!options.edgeKind || options.edgeKind === "all" || edge.kind === options.edgeKind);
+  const addNeighbor = (id, direction) => {
+    const endpoint = index.nodes.get(id);
+    if (!endpoint || seeds.has(id) || endpoint.kind === "project") return;
+    const chain = [id, ...ancestors(id, index)];
+    // 外库默认以包折叠；工作区只补到最近所属文件，不补项目/target 祖先。
+    const boundary = endpoint.external ?
+      chain.find(value => index.nodes.get(value)?.kind === "package" && index.nodes.get(value)?.external) ||
+        chain.find(value => index.nodes.get(value)?.kind === "file") || id :
+      chain.find(value => index.nodes.get(value)?.kind === "file") || id;
+    const members = chain.slice(0, chain.indexOf(boundary) + 1);
+    let branch = branches.get(boundary);
+    if (!branch) { branch = { ids: new Set(), upstream: false, downstream: false }; branches.set(boundary, branch); }
+    branch[direction] = true;
+    boundaryRoots.add(boundary);
+    for (const member of members) { scopeIds.add(member); branch.ids.add(member); }
+  };
+  for (const edge of array(graph?.edges)) {
+    if (edge.kind === "contains" || !accepts(edge) ||
+      !index.nodes.has(edge.from) || !index.nodes.has(edge.to)) continue;
+    const fromOwn = seeds.has(edge.from), toOwn = seeds.has(edge.to);
+    if (!fromOwn && !toOwn) continue;
+    const internal = fromOwn && toOwn;
+    const upstream = toOwn && !fromOwn && direction !== "downstream";
+    const downstream = fromOwn && !toOwn && direction !== "upstream";
+    if (!internal && !upstream && !downstream) continue;
+    if (index.nodes.get(edge.from)?.kind === "project" || index.nodes.get(edge.to)?.kind === "project") continue;
+    relationEdges.push(edge);
+    if (upstream) addNeighbor(edge.from, "upstream");
+    if (downstream) addNeighbor(edge.to, "downstream");
+  }
+  const roles = new Map([...seeds].map(id => [id, "center"])), shared = new Set();
+  for (const branch of branches.values()) {
+    const role = branch.upstream ? "upstream" : "downstream";
+    for (const id of branch.ids) {
+      if (seeds.has(id)) continue;
+      roles.set(id, role);
+      if (branch.upstream && branch.downstream) shared.add(id);
+    }
+  }
+  const hidden = new Set(array(view.hidden)), expanded = new Set(array(view.expanded));
+  const pinned = new Set(array(view.pinned)), path = new Set(array(view.path));
+  const query = text(view.query).trim(), kind = options.kind || "all";
+  const matched = new Set(), context = new Set();
+  const localLineage = id => {
+    if (boundaryRoots.has(id)) return [];
+    const chain = ancestors(id, index), boundary = chain.findIndex(parent => boundaryRoots.has(parent));
+    return (boundary < 0 ? chain : chain.slice(0, boundary + 1)).filter(parent => scopeIds.has(parent));
+  };
+  for (const id of scopeIds) {
+    const node = index.nodes.get(id);
+    if (node && matchesQuery(node, query) && kindMatches(node, kind)) {
+      matched.add(id);
+      if (query || kind !== "all") for (const parent of localLineage(id)) context.add(parent);
+    }
+  }
+  const blocked = id => hidden.has(id) || ancestors(id, index).some(parent => hidden.has(parent));
+  const nodes = [...index.nodes.values()].filter(node => {
+    if (!scopeIds.has(node.id) || blocked(node.id)) return false;
+    // 旧视图的路径和固定项只能在本次关联范围内生效，不能重新拉入无关文件。
+    const forced = node.id === centerId || pinned.has(node.id) || path.has(node.id);
+    if (!forced && (query || kind !== "all") && !matched.has(node.id) && !context.has(node.id)) return false;
+    if (!forced && !query && kind === "all" && localLineage(node.id).some(parent => !expanded.has(parent))) return false;
+    return true;
+  });
+  const endpoints = new Set(relationEdges.flatMap(edge => [edge.from, edge.to]));
+  const priority = node => node.id === centerId ? 0 : node.id === view.selectedNode ? 1 :
+    path.has(node.id) ? 2 : pinned.has(node.id) ? 3 : boundaryRoots.has(node.id) ? 4 : endpoints.has(node.id) ? 5 : 6;
+  const displayed = nodes.slice().sort((a, b) => priority(a) - priority(b)).slice(0, options.limit || GRAPH_LIMIT);
+  const structure = array(graph?.edges).filter(edge => edge.kind === "contains" &&
+    scopeIds.has(edge.from) && scopeIds.has(edge.to) && accepts(edge));
+  const edges = visibleEdges(graph, displayed, view, options, index,
+    { edges: [...structure, ...relationEdges], projectRelations: true });
+  const groupIds = role => displayed.filter(node => roles.get(node.id) === role).map(node => node.id);
+  const fileScope = {
+    centerId, centerIds: groupIds("center"), upstreamIds: groupIds("upstream"), downstreamIds: groupIds("downstream"),
+    sharedIds: displayed.filter(node => shared.has(node.id)).map(node => node.id),
+    scopeIds: [...scopeIds],
+    relationCount: relationEdges.filter(edge => !blocked(edge.from) && !blocked(edge.to)).length
+  };
+  return { nodes: displayed, allNodes: nodes, edges, total: nodes.length,
+    truncated: displayed.length < nodes.length, matched, fileScope };
+}
+
 export function visibleGraph(graph, view, options = {}) {
   const index = indexGraph(graph);
   const expanded = new Set(array(view.expanded));
@@ -304,6 +417,10 @@ export function visibleGraph(graph, view, options = {}) {
   const query = text(view.query).trim();
   const kind = options.kind || "all";
   const focused = view.focusedNode && index.nodes.has(view.focusedNode) ? view.focusedNode : null;
+  if (options.scopeMode === "file-relations" && focused) {
+    const fileView = visibleFileRelations(graph, view, options, index, focused);
+    if (fileView) return fileView;
+  }
   const scope = focused ? (options.direction ? relations(graph, focused, options.direction, {
     candidates: options.candidates, edgeKind: options.edgeKind
   }) : descendants(focused, index)) : null;
@@ -335,7 +452,7 @@ export function visibleGraph(graph, view, options = {}) {
   const edges = visibleEdges(graph, displayed, view, options, index);
   return { nodes: displayed, allNodes: nodes, edges, total: nodes.length, truncated: displayed.length < nodes.length, matched };
 }
-function visibleEdges(graph, displayed, view, options, index) {
+function visibleEdges(graph, displayed, view, options, index, scope = null) {
   const ids = new Set(displayed.map(node => node.id)), hidden = new Set(array(view.hidden));
   const blocked = id => hidden.has(id) || ancestors(id, index).some(parent => hidden.has(parent));
   const nearest = id => {
@@ -345,17 +462,18 @@ function visibleEdges(graph, displayed, view, options, index) {
     return ancestors(id, index).find(parent => ids.has(parent) && index.nodes.get(parent)?.kind !== "project") || null;
   };
   const edges = [], grouped = new Map();
-  for (const edge of array(graph?.edges)) {
+  for (const edge of scope?.edges || array(graph?.edges)) {
     if (legacyDependencyContainment(edge, index.nodes) ||
       options.candidates === false && edge.confidence === "candidate" ||
       options.edgeKind && options.edgeKind !== "all" && edge.kind !== options.edgeKind) continue;
     const fromNode = index.nodes.get(edge.from), toNode = index.nodes.get(edge.to);
     if (!fromNode || !toNode) continue;
-    const external = edge.kind !== "contains" && (fromNode.external || toNode.external);
-    const from = external ? nearest(edge.from) : ids.has(edge.from) ? edge.from : null;
-    const to = external ? nearest(edge.to) : ids.has(edge.to) ? edge.to : null;
+    const projectEndpoints = edge.kind !== "contains" &&
+      (scope?.projectRelations || fromNode.external || toNode.external);
+    const from = projectEndpoints ? nearest(edge.from) : ids.has(edge.from) ? edge.from : null;
+    const to = projectEndpoints ? nearest(edge.to) : ids.has(edge.to) ? edge.to : null;
     if (!from || !to || from === to && edge.from !== edge.to) continue;
-    if (!external) { edges.push(edge); continue; }
+    if (!projectEndpoints) { edges.push(edge); continue; }
     const key = JSON.stringify([from, to, edge.kind, edge.confidence]);
     const existing = grouped.get(key), projected = from !== edge.from || to !== edge.to;
     if (existing) {
@@ -387,7 +505,8 @@ export function edgeVisibleByDefault(edge, index, options = {}) {
   return Boolean(edge.kind === "contains" && from && to && from.external === to.external &&
     (!from.external || from.packageId === to.packageId) && (index.children.get(edge.from)?.length || 0) <= 6);
 }
-export function layoutGraph(nodes, graph, nodePositions = {}) {
+export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
+  if (options.fileScope) return layoutFileRelations(nodes, graph, nodePositions, options.fileScope);
   const index = indexGraph(graph), positions = new Map(), groups = [];
   const width = 220, height = 66, stepX = 252, stepY = 102;
   const sorted = list => list.slice().sort((a, b) =>
@@ -459,6 +578,58 @@ export function layoutGraph(nodes, graph, nodePositions = {}) {
   }
   return positionLayout({ positions, groups, width: canvasWidth, height: Math.max(300, cursorY) }, nodePositions);
 }
+
+/** 文件阅读按关系方向排布；分区只是阅读辅助，图中仍使用原始节点和边。 */
+function layoutFileRelations(nodes, graph, nodePositions, scope) {
+  const index = indexGraph(graph), positions = new Map(), groups = [];
+  const width = 220, height = 66, stepX = 252, stepY = 102;
+  const visible = new Map(nodes.map(node => [node.id, node]));
+  const sorted = values => values.slice().sort((a, b) =>
+    text(a.qualifiedName || a.name).localeCompare(text(b.qualifiedName || b.name)) || a.id.localeCompare(b.id));
+  const take = ids => array(ids).map(id => visible.get(id)).filter(Boolean);
+  const partitions = [
+    { kind: "file-upstream", label: "上游 · 调用与引用方" + (array(scope.sharedIds).length ? " · 含双向关联" : ""),
+      nodes: take(scope.upstreamIds) },
+    { kind: "file-center", label: "当前文件 · " + (index.nodes.get(scope.centerId)?.name || "源码"),
+      nodes: take(scope.centerIds) },
+    { kind: "file-downstream", label: "下游 · 调用与依赖", nodes: take(scope.downstreamIds) }
+  ];
+  const columnsFor = count => Math.min(6, Math.max(1, Math.ceil(Math.sqrt(count))));
+  const columns = Math.max(2, ...partitions.map(part => columnsFor(part.nodes.length)));
+  const canvasWidth = Math.max(620, columns * stepX - (stepX - width) + 96);
+  let cursorY = 20;
+  const place = (list, top) => {
+    const count = Math.min(columns, columnsFor(list.length)), rows = Math.ceil(list.length / count);
+    const startX = (canvasWidth - (Math.min(count, list.length) * stepX - (stepX - width))) / 2;
+    list.forEach((node, n) => positions.set(node.id, {
+      x: startX + n % count * stepX, y: top + Math.floor(n / count) * stepY, width, height
+    }));
+    return top + rows * stepY;
+  };
+  for (const part of partitions) {
+    if (!part.nodes.length) continue;
+    const top = cursorY, ids = new Set(part.nodes.map(node => node.id));
+    cursorY += 54;
+    if (part.kind === "file-center") {
+      const center = visible.get(scope.centerId);
+      if (center) cursorY = place([center], cursorY);
+    }
+    const layers = new Map();
+    for (const node of part.nodes) {
+      if (part.kind === "file-center" && node.id === scope.centerId) continue;
+      const depth = Math.min(10, ancestors(node.id, index).filter(id => ids.has(id)).length);
+      if (!layers.has(depth)) layers.set(depth, []);
+      layers.get(depth).push(node);
+    }
+    for (const [, layer] of [...layers.entries()].sort((a, b) => a[0] - b[0])) cursorY = place(sorted(layer), cursorY);
+    cursorY += 4;
+    groups.push({ kind: part.kind, label: part.label + " · " + part.nodes.length + " 个节点",
+      x: 16, y: top, width: canvasWidth - 32, height: cursorY - top, nodeIds: [...ids] });
+    cursorY += 28;
+  }
+  return positionLayout({ positions, groups, width: canvasWidth, height: Math.max(300, cursorY) }, nodePositions);
+}
+
 export function positionLayout(layout, nodePositions) {
   const positions = new Map([...layout.positions].map(([id, position]) => {
     const custom = Object.hasOwn(nodePositions, id) ? nodePositions[id] : null;

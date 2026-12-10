@@ -3,12 +3,13 @@
  * 运行：ATLAS_PLAYWRIGHT_MODULE=<已有 playwright 入口> ATLAS_BROWSER_EXECUTABLE=<已有 Chrome> bun tests/ui-browser-smoke.mjs
  */
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { makeFixture } from "./ui-fixture.js";
 
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
-const root = fileURLToPath(new URL("../web/", import.meta.url));
+const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
+  fileURLToPath(new URL("../web/", import.meta.url));
 const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-transport.js", "atlas-markdown.js", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
   const name = new URL(request.url).pathname.slice(1) || "index.html";
@@ -278,6 +279,545 @@ async function verifyMarkdownPreview(page) {
   await page.screenshot({ path: screenshots + "/markdown-preview-dark.png", fullPage: true });
 }
 
+/** 文件关系定向夹具：调用者 → 当前文件 → 被调用者 / 外部包；无关文件只存在于项目结构。 */
+function makeFileFocusFixture() {
+  const fixture = makeFixture(), graph = fixture.graph, pkg = graph.packages[0], dep = graph.packages[1];
+  const base = graph.nodes.find(node => node.id === "build");
+  const source = (id, path, kind, external = false) => ({
+    ...structuredClone(base.source), package: structuredClone(external ? dep : pkg), path, kind,
+    symbol: (external ? "test_log::" : "file_fixture::") + id.replaceAll("-", "_"),
+    excerpt: "// 合成文件关系夹具\npub fn " + id.replaceAll("-", "_") + "() {}\n"
+  });
+  const node = (id, name, kind, parentId, path, external = false) => ({
+    ...structuredClone(base), id, name, kind, parentId,
+    signature: kind === "function" ? "pub fn " + name + "()" : "",
+    packageId: external ? dep.id : pkg.id, external, entryPoint: false,
+    qualifiedName: (external ? "test_log::" : "file_fixture::") + name,
+    source: ["project", "package", "target"].includes(kind) ? null : source(id, path, kind, external)
+  });
+  graph.nodes = [
+    node("root", "atlas-ui-fixture", "project", null),
+    node("pkg", "file_fixture", "package", "root"),
+    node("lib", "lib", "target", "pkg"),
+    node("center", "center.rs", "file", "lib", "src/center.rs"),
+    node("center-entry", "center_entry", "function", "center", "src/center.rs"),
+    node("center-work", "center_work", "function", "center", "src/center.rs"),
+    node("caller", "caller.rs", "file", "lib", "src/caller.rs"),
+    node("caller-entry", "caller_entry", "function", "caller", "src/caller.rs"),
+    node("callee", "callee.rs", "file", "lib", "src/callee.rs"),
+    node("callee-run", "callee_run", "function", "callee", "src/callee.rs"),
+    node("unrelated", "unrelated.rs", "file", "lib", "src/unrelated.rs"),
+    node("unrelated-fn", "unrelated_fn", "function", "unrelated", "src/unrelated.rs"),
+    node("dep", "test_log", "package", null, "", true),
+    node("dep-fn", "emit", "function", "dep", "/test/cache/test_log/src/lib.rs", true)
+  ];
+  graph.edges = graph.nodes.filter(node => node.parentId).map(node => ({
+    id: "contains-" + node.id, from: node.parentId, to: node.id, kind: "contains",
+    confidence: "confirmed", evidence: "合成语法结构", conditions: []
+  }));
+  const call = (id, from, to, confidence = "candidate") => ({
+    id, from, to, kind: "calls", confidence, evidence: "文件关系测试：" + id, conditions: []
+  });
+  graph.edges.push(call("file-upstream", "caller-entry", "center-entry"),
+    call("file-internal", "center-entry", "center-work"),
+    call("file-downstream", "center-work", "callee-run"),
+    call("file-external", "center-work", "dep-fn"),
+    { id: "package-dependency", from: "pkg", to: "dep", kind: "resolves-dependency",
+      confidence: "confirmed", evidence: "包声明不是文件调用关系", conditions: [] });
+  graph.coverage.filesDiscovered = 4; graph.coverage.filesAnalyzed = 4;
+  fixture.workspace.view = { ...fixture.workspace.view, selectedNode: "unrelated-fn", tab: "map",
+    expanded: ["root", "pkg", "lib", "unrelated"], filters: ["kind:all", "edge:all", "layout:compact-v2"],
+    nodePositions: { center: { x: 2750, y: 1850 }, caller: { x: -600, y: 120 } } };
+  return fixture;
+}
+
+/** A/B 笔记使用不同源码锚点；B 还保留历史绑定，避免只验证编辑框文案。 */
+function makeFocusNotesFixture() {
+  const fixture = makeFileFocusFixture(), createdAt = "2026-12-10T20:07:00Z";
+  const first = fixture.graph.nodes.find(node => node.id === "unrelated-fn");
+  const neighbor = fixture.graph.nodes.find(node => node.id === "caller");
+  neighbor.source.contentHash = "b".repeat(64);
+  const note = (id, node, title, body) => ({ id, title, author: "fixture", scope: "project-usage", status: "verified", tags: [],
+    createdAt, updatedAt: createdAt,
+    revisions: [{ id: id + "-revision", body, createdAt, origin: "manual" }],
+    bindings: [{ id: id + "-binding", anchor: structuredClone(node.source), revisionId: id + "-revision",
+      migratedFrom: null, confirmedAt: createdAt }] });
+  const a = note("focus-note-a", first, "A 的已有笔记", "A 的已保存理解，绑定 unrelated.rs。");
+  const b = note("focus-note-b", neighbor, "B 的已有笔记", "B 的已保存理解，绑定 caller.rs。");
+  b.revisions.unshift({ id: "focus-note-b-old-revision", body: "B 的历史正文", createdAt, origin: "manual" });
+  b.bindings.unshift({ id: "focus-note-b-old-binding", anchor: { ...structuredClone(neighbor.source),
+    contentHash: "f".repeat(64), snapshotId: "older-notes-snapshot" }, revisionId: "focus-note-b-old-revision",
+    migratedFrom: null, confirmedAt: createdAt });
+  b.bindings[1].migratedFrom = "focus-note-b-old-binding";
+  fixture.workspace.notes = [a, b];
+  fixture.workspace.view.path = [first.id, neighbor.id];
+  return fixture;
+}
+
+/** 只回归一次跨焦点笔记恢复；不写入笔记、不改版本绑定，也不执行其他浏览器套件。 */
+async function verifyFocusNotes(page) {
+  await includes(page, "inspector-title", "unrelated_fn");
+  const savedNotes = await page.evaluate(() => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes));
+  await page.locator('[data-inspector="notes"]').click();
+  await page.locator("#related-notes .related-note").filter({ hasText: "A 的已有笔记" }).click();
+  check(await page.locator("#note-body").inputValue() === "A 的已保存理解，绑定 unrelated.rs。" &&
+    await page.locator("#migrate-note").isHidden(), "进入文件聚焦前，A 显示自己的已有笔记和当前版本绑定");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, node = memory.state.graph.nodes.find(node => node.id === "center");
+    memory.emit({ type: "select-node", requestId: null, ok: true, data: {
+      commandId: "focus-notes-command", focusMode: "file-relations", node: structuredClone(node),
+      projectId: memory.state.projectId, snapshotId: memory.state.graph.snapshotId,
+      source: { text: node.source.excerpt, path: node.source.path, range: node.source.range, available: true, historical: false },
+      notes: [], analyses: []
+    } });
+  });
+  await page.waitForFunction(() => document.querySelector("#breadcrumbs").textContent.includes("center.rs") &&
+    document.querySelector('.graph-node[data-node-id="caller"]'));
+  await page.locator('.graph-node[data-node-id="caller"] .node-box').click();
+  await includes(page, "inspector-title", "caller.rs");
+  await page.locator('[data-inspector="notes"]').click();
+  await page.locator("#related-notes .related-note").filter({ hasText: "B 的已有笔记" }).click();
+  await page.locator("#note-title").fill("B 的未保存标题");
+  await page.locator("#note-body").fill("B 的未保存草稿，仍应绑定 caller.rs，不能出现在 A。");
+  check((await page.locator("#note-dirty").textContent()) === "未保存的修改" &&
+    (await page.locator("#flow-position").textContent()).startsWith("2 / 2"), "邻居 B 的笔记进入未保存状态，阅读步骤定位到 B");
+  await page.locator("#focus-back").click();
+  await includes(page, "inspector-title", "unrelated_fn");
+  const restored = { title: await page.locator("#note-title").inputValue(), body: await page.locator("#note-body").inputValue(),
+    selectedNote: (await page.locator("#related-notes .related-note.active").allTextContents()).join(" "),
+    flow: await page.locator("#flow-position").textContent() };
+  await page.screenshot({ path: screenshots + "/focus-back-note-a.png", fullPage: true });
+  const restoredA = restored.title === "A 的已有笔记" && restored.body === "A 的已保存理解，绑定 unrelated.rs。" &&
+    restored.selectedNote.includes("A 的已有笔记") && restored.flow.startsWith("1 / 2");
+  if (!restoredA) console.error("返回时笔记上下文", restored);
+  check(restoredA && await page.locator("#migrate-note").isHidden(),
+    "返回 A 同时恢复 A 的笔记选择和阅读步骤，不把 B 的正文或绑定放入 A 编辑区");
+  await page.locator('#node-list [data-node-id="caller"] .node-select').click();
+  await includes(page, "inspector-title", "caller.rs");
+  check(await page.locator("#note-title").inputValue() === "B 的未保存标题" &&
+    await page.locator("#note-body").inputValue() === "B 的未保存草稿，仍应绑定 caller.rs，不能出现在 A。" &&
+    (await page.locator("#note-dirty").textContent()) === "未保存的修改" &&
+    (await page.locator("#related-notes .related-note.active").textContent()).includes("B 的已有笔记") &&
+    await page.locator("#migrate-note").isHidden(), "重新选择 B 自动恢复原笔记及未保存草稿，仍匹配 B 的源码版本");
+  check(await page.evaluate(saved => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes) === saved &&
+    !window.__ATLAS_TEST__.messages.some(message => ["save-note", "migrate-note"].includes(message.type)), savedNotes),
+    "焦点往返未提交笔记，A/B 原始修订、完整锚点与历史绑定保持不变");
+  await page.screenshot({ path: screenshots + "/focus-back-note-b-draft.png", fullPage: true });
+}
+
+/** 紧凑布局使用同一文件关系夹具，并保留真实阅读中会出现的完整来源信息。 */
+function makeCompactLayoutFixture() {
+  const fixture = makeFileFocusFixture(), node = fixture.graph.nodes.find(node => node.id === "center");
+  node.qualifiedName = "atlas_ui_fixture::backend/src/modules/agent/approval/execution/access/center.rs";
+  Object.assign(node.source, { path: "backend/src/modules/agent/approval/execution/access/center.rs",
+    symbol: node.qualifiedName, gitCommit: "b".repeat(40), unsaved: true });
+  Object.assign(node.source.package, { source: "path+file:///test/atlas-ui-fixture/backend", features: ["serde", "offline"] });
+  // 文件归属按来源身份解析，长路径夹具必须同步本文件全部函数，不能制造跨版本/跨文件假关系。
+  for (const child of fixture.graph.nodes.filter(item => item.parentId === node.id)) {
+    child.qualifiedName = node.qualifiedName + "::" + child.name;
+    Object.assign(child.source, { path: node.source.path, symbol: child.qualifiedName,
+      package: structuredClone(node.source.package), gitCommit: node.source.gitCommit, unsaved: true });
+  }
+  const tick = String.fromCharCode(96), fence = tick.repeat(3);
+  fixture.workspace.analyses = [{ id: "compact-markdown", requestId: "compact-request", kind: "explain",
+    title: "文件入口与调用关系", markdown: ["### 源码事实", "",
+      "从 **中心文件** 沿调用关系阅读，保留 " + tick + "Result<T, Error>" + tick + " 与版本证据。", "",
+      "- 上游是调用当前文件的入口", "- 下游是当前文件调用的能力", "",
+      fence + "rust", "pub fn read() -> Result<(), Error> {", "    read_source()?;", "    Ok(())", "}",
+      "// " + "source_identifier_".repeat(35), fence, "",
+      "| 来源 | 版本 | 证据 |", "| --- | --- | --- |",
+      "| " + ["workspace", "snapshot", "source"].map(value => tick + value.repeat(18) + tick).join(" | ") + " |"
+    ].join("\n"), anchors: [structuredClone(node.source)], graphSnapshotId: fixture.graph.snapshotId,
+    origin: "fixture", status: "saved", createdAt: "2026-12-10T20:07:00Z" }];
+  fixture.pendingFileFocus = { commandId: "compact-layout-file", nodeId: "center", focusMode: "file-relations",
+    projectId: fixture.projectId, snapshotId: fixture.graph.snapshotId };
+  return fixture;
+}
+
+/** 等字体及连续三帧的盒尺寸稳定后测量，避免把响应式重排中的瞬时值当成结果。 */
+async function settleLayout(page) {
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    let previous = "", stable = 0;
+    for (let frame = 0; frame < 40 && stable < 3; frame++) {
+      await new Promise(requestAnimationFrame);
+      const current = [".app-header", ".navigation-row", "#graph-viewport", ".graph-footer", "#inspector"]
+        .map(selector => {
+          const rect = document.querySelector(selector)?.getBoundingClientRect();
+          return rect && [rect.x, rect.y, rect.width, rect.height].map(value => Math.round(value * 10));
+        });
+      const signature = JSON.stringify(current);
+      stable = signature === previous ? stable + 1 : 0; previous = signature;
+    }
+    if (stable < 3) throw new Error("布局在连续帧内未稳定");
+  });
+}
+
+async function compactLayoutMetrics(page) {
+  return page.evaluate(() => {
+    const rect = selector => {
+      const element = document.querySelector(selector), value = element?.getBoundingClientRect();
+      return value && { x: value.x, y: value.y, width: value.width, height: value.height, right: value.right, bottom: value.bottom };
+    };
+    const controls = ["#refresh", "#settings-open", "#save-view", ".workspace-tab", ".search-field", "#kind-filter", "#edge-filter",
+      ".compact-check", "#focus-node", "#upstream", "#downstream", "#add-path", "#zoom-in", "#zoom-out", "#zoom-fit", "[data-inspector]", "#source-wrap"]
+      .flatMap(selector => [...document.querySelectorAll(selector)].filter(element => element.getClientRects().length)
+        .map(element => ({ selector: element.id || selector, height: element.getBoundingClientRect().height })));
+    const viewport = rect("#graph-viewport"), footer = rect(".graph-footer");
+    return { width: innerWidth, height: innerHeight, horizontalOverflow: document.documentElement.scrollWidth - innerWidth,
+      shell: rect(".app-shell"), header: rect(".app-header"), navigation: rect(".navigation-row"),
+      filters: rect(".map-commandbar"), mapToolbar: rect(".map-subbar"), graphStatus: rect(".graph-statusbar"),
+      viewport, graphHeightRatio: viewport.height / innerHeight, footer,
+      legacyGraphNavigation: rect(".graph-navigation"), selection: rect("#selection-actions"), path: rect("#path-panel"),
+      inspectorHeader: rect(".inspector-header"), sourceAnchor: rect("#source-anchor"), inspectorContent: rect(".inspector-content"),
+      sourceFontSize: parseFloat(getComputedStyle(document.querySelector("#source-code code")).fontSize), controls };
+  });
+}
+
+async function graphFitsViewport(page) {
+  return page.evaluate(() => {
+    const frame = document.querySelector("#graph-viewport").getBoundingClientRect();
+    return [...document.querySelectorAll(".graph-node > .node-box, .graph-group > rect")].every(element => {
+      const box = element.getBoundingClientRect();
+      return box.left >= frame.left + 14 && box.top >= frame.top + 14 &&
+        box.right <= frame.right - 14 && box.bottom <= frame.bottom - 14;
+    });
+  });
+}
+
+async function verifyCompactLayout(page, baselineOnly = false) {
+  try {
+    await page.waitForFunction(() => document.querySelector("#breadcrumbs").textContent.includes("center.rs") &&
+      document.querySelector('.graph-node[data-node-id="center-entry"]'), null, { timeout: 10000 });
+  } catch (error) {
+    console.error("紧凑夹具初始化失败", await page.evaluate(() => ({
+      breadcrumbs: document.querySelector("#breadcrumbs").textContent,
+      nodes: [...document.querySelectorAll(".graph-node")].map(node => node.dataset.nodeId),
+      pending: window.__ATLAS_TEST__.state.pendingFileFocus, messages: window.__ATLAS_TEST__.messages.map(message => message.type)
+    })), errors);
+    throw error;
+  }
+  let baseline = [];
+  if (!baselineOnly) {
+    try { baseline = JSON.parse(await readFile("/tmp/atlas-layout-before.json", "utf8")); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+  const metrics = [];
+  const sizes = [{ width: 1920, height: 1080 }, { width: 1360, height: 900 }, { width: 920, height: 900 }];
+  for (const size of sizes) {
+    await page.setViewportSize(size);
+    await page.locator('[data-inspector="source"]').click();
+    await settleLayout(page);
+    // 改变窗口尺寸会有意保留用户视角；截图和 fit 检查明确点击适应，不假定 resize 自动重置。
+    await page.locator("#zoom-fit").click();
+    await settleLayout(page);
+    const measured = await compactLayoutMetrics(page);
+    metrics.push(measured);
+    if (baselineOnly) continue;
+    const prefix = size.width + "px：";
+    const before = baseline.find(item => item.width === size.width && item.height === size.height);
+    check(measured.viewport.width >= 319 && measured.viewport.height >= 500 &&
+      (!before || measured.viewport.height >= before.viewport.height + 32),
+      prefix + "图视口保留阅读空间" + (before ? "，比改前增加至少32px（" + Math.round(before.viewport.height) + "→" + Math.round(measured.viewport.height) + "）" : ""));
+    check(measured.horizontalOverflow <= 1 && measured.shell.height <= size.height + 1 &&
+      measured.viewport.right <= size.width + 1, prefix + "页面无水平溢出，主工作区留在窗口内");
+    check(await graphFitsViewport(page), prefix + "适应地图后真实节点与分区边界都在画布内并保留边距");
+    check(!before || measured.inspectorContent.height >= before.inspectorContent.height + 60,
+      prefix + "源码和解读的共享正文区至少增加60px，不靠缩小字号换空间");
+    check(measured.controls.every(control => Math.abs(control.height - 32) < .6),
+      prefix + "按钮、下拉、搜索框、复选行与阅读标签统一32px：" +
+      measured.controls.filter(control => Math.abs(control.height - 32) >= .6).map(control => control.selector + "=" + control.height).join(","));
+    check(measured.footer && measured.viewport.bottom <= measured.footer.y + 1 &&
+      measured.footer.bottom <= measured.path.y + 1 && measured.footer.height <= 104,
+      prefix + "选择动作与缩放共用正常布局底栏，窄图换行不覆盖画布或阅读路径");
+    check(await page.locator(".graph-footer").evaluate(footer => {
+      const frame = footer.getBoundingClientRect(), controls = [...footer.querySelectorAll("button")]
+        .filter(button => button.getClientRects().length);
+      return controls.every((button, index) => {
+        const box = button.getBoundingClientRect(), hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return box.left >= frame.left - 1 && box.right <= frame.right + 1 && box.top >= frame.top - 1 && box.bottom <= frame.bottom + 1 &&
+          (button === hit || button.contains(hit)) && controls.slice(index + 1).every(other => {
+            const next = other.getBoundingClientRect();
+            return Math.min(box.right, next.right) - Math.max(box.left, next.left) <= .5 ||
+              Math.min(box.bottom, next.bottom) - Math.max(box.top, next.top) <= .5;
+          });
+      });
+    }), prefix + "底栏每个按钮均可命中且互不遮挡");
+    check(await page.evaluate(() => {
+      const title = document.querySelector("#inspector-title"), details = document.querySelector("#source-anchor").closest("details");
+      return title.textContent === "center.rs" && details && !details.open &&
+        document.querySelector(".inspector-header").getBoundingClientRect().height <= 68;
+    }), prefix + "阅读栏显示短文件名，来源版本默认收起");
+    const sourceDetails = page.locator("#source-anchor").locator("xpath=ancestor::details[1]");
+    await sourceDetails.locator(":scope > summary").click();
+    check(await sourceDetails.evaluate(details => {
+      const full = details.textContent + "\n" + [...details.querySelectorAll("[title]")].map(item => item.title).join("\n");
+      return details.open && ["0.1.0", "a".repeat(64), "b".repeat(40), "serde", "offline", "未保存", "snapshot-test-1",
+        "backend/src/modules/agent/approval/execution/access/center.rs"].every(value => full.includes(value));
+    }), prefix + "展开来源保留完整路径、包版本、哈希、提交、features、快照及未保存状态");
+    await sourceDetails.locator(":scope > summary").click();
+    await page.screenshot({ path: screenshots + "/compact-" + size.width + "-source.png", fullPage: true });
+
+    await page.locator('[data-inspector="analysis"]').click();
+    await includes(page, "analysis-list", "文件入口与调用关系");
+    await settleLayout(page);
+    const markdown = await page.locator("#analysis-list .analysis-markdown").evaluate(preview => {
+      const pre = preview.querySelector("pre"), table = preview.querySelector(".markdown-table"), panel = document.querySelector("#analysis-panel");
+      return { heading: preview.querySelector("h3")?.textContent, emphasis: preview.querySelector("strong")?.textContent,
+        font: parseFloat(getComputedStyle(preview).fontSize), source: pre.textContent,
+        isolatedLongLines: pre.scrollWidth > pre.clientWidth && table.scrollWidth > table.clientWidth,
+        bounded: preview.getBoundingClientRect().right <= panel.getBoundingClientRect().right + 1 &&
+          document.documentElement.scrollWidth <= innerWidth + 1 };
+    });
+    measured.markdownFontSize = markdown.font;
+    check(markdown.heading === "源码事实" && markdown.emphasis === "中心文件" && markdown.source.includes("    read_source()?;") &&
+      markdown.font >= 12 && measured.sourceFontSize >= 12 && markdown.isolatedLongLines && markdown.bounded,
+      prefix + "Markdown正文和源码不缩小，标题/强调正常，长代码和表格仅在自身滚动");
+    const formHeights = await page.locator("#ai-kind, #ai-send, #ai-use-path").evaluateAll(controls => controls.map(control => ({
+      height: (control.type === "checkbox" ? control.closest("label") : control).getBoundingClientRect().height })));
+    check(formHeights.every(control => Math.abs(control.height - 32) < .6), prefix + "解读面板的下拉、主按钮与复选行使用同一控件尺寸");
+  }
+  await writeFile(baselineOnly ? "/tmp/atlas-layout-before.json" : screenshots + "/layout-measurements.json", JSON.stringify(metrics, null, 2) + "\n");
+  if (baselineOnly) { console.log("BASELINE " + JSON.stringify(metrics.map(item => ({ width: item.width, graphHeight: item.viewport.height, inspectorContentHeight: item.inspectorContent.height })))); return; }
+
+  await page.setViewportSize({ width: 1360, height: 900 });
+  await page.locator('[data-inspector="source"]').click();
+  await settleLayout(page);
+  const groups = await page.locator("#graph-groups").textContent();
+  check(["上游", "当前文件", "下游"].every(label => groups.includes(label)) &&
+    await page.locator('[data-edge-id="file-upstream"]').count() === 1 &&
+    await page.locator('[data-edge-id="file-downstream"]').count() === 1 &&
+    await page.locator('.graph-node[data-node-id="unrelated"]').count() === 0,
+    "紧凑工作区仍展示当前文件的三分区和实际关系，不带入无关文件");
+  const zoom = Number.parseInt(await page.locator("#zoom-label").textContent());
+  await page.locator("#zoom-in").click();
+  check(Number.parseInt(await page.locator("#zoom-label").textContent()) > zoom, "合并底栏中的缩放按钮仍有效");
+  await page.locator("#zoom-fit").click();
+  const center = page.locator('.graph-node[data-node-id="center"] .node-box');
+  const box = await center.boundingBox();
+  const geometry = await page.locator('.graph-node[data-node-id="center"]').evaluate(node => {
+    const local = node.transform.baseVal.consolidate().matrix, scale = node.getCTM().a;
+    return { x: local.e, y: local.f, scale };
+  });
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 - (geometry.x + 60) * geometry.scale,
+    box.y + box.height / 2 - (geometry.y + 30) * geometry.scale, { steps: 5 });
+  await page.mouse.up();
+  const negative = await page.locator('.graph-node[data-node-id="center"]').evaluate(node => {
+    const transform = node.transform.baseVal.consolidate().matrix;
+    return transform.e < 0 && transform.f < 0;
+  });
+  await page.locator("#zoom-fit").click();
+  await settleLayout(page);
+  check(negative && await graphFitsViewport(page), "负坐标拖动后适应地图覆盖实际节点和分区边界");
+  await page.locator("#format-map").click();
+  await page.locator("#upstream").click();
+  check(await page.locator('.graph-node[data-node-id="caller"]').count() === 1 &&
+    await page.locator('.graph-node[data-node-id="callee"]').count() === 0, "合并底栏的上游动作仍围绕当前文件筛选");
+  await page.locator("#upstream").click();
+  await page.locator("#add-path").click();
+  check((await page.locator("#path-count").textContent()) === "1" && await page.locator("#reading-path").textContent().then(text => text.includes("center.rs")),
+    "合并底栏可把当前文件加入阅读路径");
+  await page.locator("#clear-path").click();
+  await page.locator("#path-panel > summary").click();
+  await page.evaluate(() => { window.__ATLAS_TEST__.failNext = "select-node"; });
+  await page.locator('.graph-node[data-node-id="center-entry"] .node-box').click();
+  await includes(page, "source-notice", "测试失败");
+  check(await page.locator("#source-notice").isVisible() && await page.locator("#banner").isVisible() &&
+    await page.evaluate(() => !document.querySelector("#source-anchor").closest("details").open &&
+      !document.querySelector("#source-description").open && !document.querySelector("#source-description").contains(document.querySelector("#source-notice"))),
+    "来源与签名折叠不隐藏源码读取错误或全局错误提示");
+  await page.locator("#source-description > summary").click();
+  await page.locator('[data-inspector="analysis"]').click();
+  await page.locator('[data-inspector="source"]').click();
+  check(await page.locator("#source-description").evaluate(details => details.open) &&
+    (await page.locator("#source-signature").textContent()).includes("center_entry"),
+    "签名按需展开，同节点切换标签后仍保留展开状态");
+  await page.screenshot({ path: screenshots + "/compact-source-error.png", fullPage: true });
+  await page.locator("#banner-dismiss").click();
+  await page.locator('.graph-node[data-node-id="center"] .node-box').click();
+  check(await page.locator("#source-description").isHidden() &&
+    await page.evaluate(() => !document.querySelector("#source-anchor-details").open),
+    "换到无签名文档的文件节点后隐藏空折叠块，来源详情恢复收起");
+  await page.locator('[data-inspector="analysis"]').click();
+  await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
+  await page.locator("#analysis-list .analysis-markdown").scrollIntoViewIfNeeded();
+  await settleLayout(page);
+  await page.screenshot({ path: screenshots + "/compact-1360-markdown-dark.png", fullPage: true });
+}
+
+async function verifyFileFocus(page) {
+  const ids = () => page.locator(".graph-node").evaluateAll(nodes => nodes.map(node => node.dataset.nodeId));
+  const position = id => page.locator('.graph-node[data-node-id="' + id + '"]').evaluate(node => {
+    const matrix = node.transform.baseVal.consolidate().matrix;
+    return { x: matrix.e, y: matrix.f };
+  });
+  const select = async id => {
+    await page.locator('.graph-node[data-node-id="' + id + '"] .node-box').click();
+  };
+  const emitFileFocus = async commandId => page.evaluate(commandId => {
+    const memory = window.__ATLAS_TEST__, graph = memory.state.graph;
+    const node = graph.nodes.find(node => node.id === "center");
+    const focus = { commandId, nodeId: node.id, projectId: memory.state.projectId,
+      snapshotId: graph.snapshotId, focusMode: "file-relations" };
+    memory.state.pendingFileFocus = focus;
+    memory.emit({ type: "select-node", requestId: null, ok: true, data: {
+      ...focus, node: structuredClone(node),
+      source: { text: node.source.excerpt, path: node.source.path, range: node.source.range, available: true, historical: false },
+      notes: [], analyses: []
+    } });
+  }, commandId);
+  const waitFocused = () => page.waitForFunction(() =>
+    document.getElementById("breadcrumbs").textContent.includes("center.rs") &&
+    document.querySelector('.graph-node[data-node-id="center-entry"]') &&
+    !document.querySelector('.graph-node[data-node-id="unrelated"]'));
+
+  await page.locator('[data-tab="map"]').click();
+  await includes(page, "inspector-title", "unrelated_fn");
+  const originalCenter = await position("center");
+  await emitFileFocus("fixture-file-command-1");
+  await waitFocused();
+  check(await page.locator("#map-panel").isVisible() &&
+    (await page.locator("#inspector-title").textContent()).includes("center.rs") &&
+    (await page.locator("#breadcrumbs").textContent()).includes("center.rs"),
+    "宿主右键命令切入所选文件的关系地图，不沿用原来的活动编辑器节点");
+  const visible = await ids();
+  check(["center", "center-entry", "center-work", "caller", "callee", "dep"].every(id => visible.includes(id)) &&
+    !["root", "pkg", "lib", "unrelated", "unrelated-fn", "dep-fn"].some(id => visible.includes(id)),
+    "文件关系只包含当前文件、实际上下游和折叠外部包，不经目录包含蔓延至无关文件");
+  const groups = await page.locator("#graph-groups").textContent();
+  const callerPosition = await position("caller"), centerPosition = await position("center"), calleePosition = await position("callee");
+  check(groups.includes("上游") && groups.includes("当前文件") && groups.includes("下游") &&
+    callerPosition.y < centerPosition.y && centerPosition.y < calleePosition.y &&
+    centerPosition.x !== originalCenter.x,
+    "上游、中心文件、下游按方向分区排布，进入文件模式不沿用全局手工坐标");
+  check(await page.locator('[data-edge-id="file-upstream"]').getAttribute("class").then(value => value.includes("projected")) &&
+    await page.locator('[data-edge-id="file-downstream"]').getAttribute("class").then(value => value.includes("projected")) &&
+    (await page.locator('[data-edge-id="file-upstream"] title').textContent()).includes("caller_entry") &&
+    (await page.locator('[data-edge-id="file-downstream"] title').textContent()).includes("callee_run"),
+    "折叠邻居文件时保留真实函数来源的投影连线");
+
+  await page.locator('[data-expand-node="center"]').click();
+  await page.waitForFunction(() => !document.querySelector('.graph-node[data-node-id="center-entry"]'));
+  check(await page.locator('[data-edge-id="file-upstream"]').count() === 1 &&
+    await page.locator('[data-edge-id="file-downstream"]').count() === 1 &&
+    await page.locator('[data-edge-id="file-external"]').count() === 1,
+    "折叠中心文件仍显示其内部函数形成的上下游和外部依赖关系");
+  await page.locator('[data-expand-node="center"]').click();
+  await page.locator('[data-expand-node="caller"]').click();
+  await page.locator('.graph-node[data-node-id="caller-entry"]').waitFor();
+  check(!(await page.locator('[data-edge-id="file-upstream"]').getAttribute("class")).includes("projected"),
+    "展开调用者与中心文件后恢复函数到函数的真实端点");
+  await select("caller-entry");
+  await includes(page, "inspector-title", "caller_entry");
+  check((await page.locator("#breadcrumbs").textContent()).includes("center.rs") &&
+    (await ids()).includes("center") && !(await ids()).includes("unrelated"),
+    "点击上游函数阅读源码时保留原文件中心与关系范围");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.pendingFileFocus = { commandId: "fixture-file-command-1", nodeId: "center",
+      projectId: memory.state.projectId, snapshotId: memory.state.graph.snapshotId, focusMode: "file-relations" };
+    memory.pushState();
+  });
+  check((await page.locator("#inspector-title").textContent()).includes("caller_entry"),
+    "重复state中的同一文件命令不会覆盖用户后续选中的邻居");
+  await page.locator("#focus-back").click();
+  check(!(await page.locator("#breadcrumbs").textContent()).includes("center.rs") &&
+    (await ids()).includes("unrelated") && JSON.stringify(await position("center")) === JSON.stringify(originalCenter),
+    "返回恢复进入文件模式之前的项目范围与手工坐标");
+
+  await emitFileFocus("fixture-file-command-2");
+  await waitFocused();
+  await select("caller");
+  await page.locator("#upstream").click();
+  check((await ids()).includes("caller") && !(await ids()).includes("callee") &&
+    (await page.locator("#breadcrumbs").textContent()).includes("center.rs"),
+    "已选上游邻居时方向筛选仍围绕原文件中心，只显示实际引用调用方");
+  await page.locator("#focus-back").click();
+  await select("callee");
+  await page.locator("#downstream").click();
+  check((await ids()).includes("callee") && (await ids()).includes("dep") && !(await ids()).includes("caller"),
+    "文件下游筛选显示被调用者和依赖，不带入上游文件");
+  await page.locator("#focus-back").click();
+  await page.locator("#format-map").click();
+  const beforeDrag = await position("center"), box = await page.locator('.graph-node[data-node-id="center"] .node-box').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down(); await page.mouse.move(box.x + box.width / 2 + 24, box.y + box.height / 2 + 18, { steps: 5 }); await page.mouse.up();
+  const moved = await position("center");
+  await page.locator("#save-view").click();
+  await includes(page, "toast-region", "视图与阅读路径已保存");
+  const saved = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.view));
+  check(saved.focusedNode === "center" && saved.filters.includes("scope:file-relations") &&
+    saved.nodePositions.center && Math.abs(moved.x - beforeDrag.x) > 1,
+    "文件中心模式和局部手工位置通过已有视图格式保存");
+  await page.locator("#format-map").click();
+  const formatted = await position("center");
+  check(Math.abs(formatted.x - beforeDrag.x) < .05 && Math.abs(formatted.y - beforeDrag.y) < .05 &&
+    (await page.locator("#breadcrumbs").textContent()).includes("center.rs"),
+    "格式化恢复文件上下游自动布局，保留中心与阅读模式");
+  await page.locator("#breadcrumbs button").click();
+  await page.locator("#restore-view").click();
+  await waitFocused();
+  check(JSON.stringify(await position("center")) === JSON.stringify(moved) &&
+    (await page.locator("#graph-groups").textContent()).includes("上游") &&
+    !(await ids()).includes("unrelated"),
+    "恢复保存视图时重建文件关系模式及其局部坐标");
+  await page.locator("#format-map").click();
+  await page.screenshot({ path: screenshots + "/file-relations-light.png", fullPage: true });
+  await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await page.screenshot({ path: screenshots + "/file-relations-dark.png", fullPage: true });
+  await verifyInitialFileFocus();
+}
+
+/** 新 iframe 只收到 ready state 时，也须消费 pendingFileFocus 并确认，不能依赖此前丢失的通知。 */
+async function verifyInitialFileFocus() {
+  const fixture = makeFileFocusFixture();
+  fixture.pendingFileFocus = { commandId: "fixture-first-ready", nodeId: "center", focusMode: "file-relations",
+    projectId: fixture.projectId, snapshotId: fixture.graph.snapshotId };
+  const page = await createPage();
+  await page.addInitScript(fixture => {
+    const memory = { state: fixture, messages: [], callbacks: [] }, copy = value => structuredClone(value);
+    const emit = message => memory.callbacks.forEach(callback => callback(JSON.stringify(message)));
+    window.__ATLAS_FILE_FIRST__ = memory;
+    memory.pushState = () => emit({ type: "state", requestId: null, ok: true, data: copy(memory.state) });
+    window.openidea = {
+      theme: { dark: false, vars: {} }, onThemeChange() {}, onMessage(callback) { memory.callbacks.push(callback); },
+      postMessage(raw) {
+        const message = JSON.parse(raw), payload = message.payload; memory.messages.push(message);
+        let data = {};
+        if (message.type === "ready" || message.type === "refresh") data = copy(memory.state);
+        else if (message.type === "file-focus-applied") {
+          if (memory.state.pendingFileFocus?.commandId === payload.commandId) memory.state.pendingFileFocus = null;
+          data = { projectId: fixture.projectId, status: "acknowledged" };
+        } else if (message.type === "select-node") {
+          const node = memory.state.graph.nodes.find(node => node.id === payload.nodeId);
+          data = { projectId: fixture.projectId, node,
+            source: { text: node.source?.excerpt || "", path: node.source?.path || "",
+              range: node.source?.range, available: Boolean(node.source), historical: false }, notes: [], analyses: [] };
+        }
+        queueMicrotask(() => emit({ requestId: message.requestId, type: message.type, ok: true, data }));
+      }
+    };
+  }, fixture);
+  await page.goto(origin);
+  await page.waitForFunction(() => document.getElementById("breadcrumbs").textContent.includes("center.rs") &&
+    document.querySelector('.graph-node[data-node-id="caller"]'));
+  check(await page.locator("#map-panel").isVisible() &&
+    await page.evaluate(() => window.__ATLAS_FILE_FIRST__.messages.some(message => message.type === "file-focus-applied" &&
+      message.payload.commandId === "fixture-first-ready" && message.payload.projectId === "ui-test-project")),
+    "首次打开只收到ready中的待应用文件命令也能进入地图，并发送项目绑定确认");
+  await page.locator('.graph-node[data-node-id="callee"] .node-box').click();
+  await includes(page, "inspector-title", "callee.rs");
+  await page.evaluate(() => window.__ATLAS_FILE_FIRST__.pushState());
+  check((await page.locator("#inspector-title").textContent()).includes("callee.rs") &&
+    (await page.locator("#breadcrumbs").textContent()).includes("center.rs") &&
+    await page.evaluate(() => window.__ATLAS_FILE_FIRST__.state.pendingFileFocus === null),
+    "已确认的首次命令不会在后续状态刷新中反复覆盖用户选择");
+  await page.close();
+}
+
 try {
   const empty = await createPage();
   await empty.goto(origin);
@@ -371,6 +911,9 @@ try {
         }
         switch (message.type) {
           case "ready": stateResponse(message); break;
+          case "file-focus-applied":
+            if (memory.state.pendingFileFocus?.commandId === payload.commandId) memory.state.pendingFileFocus = null;
+            respond(message, { projectId: payload.projectId, status: "acknowledged" }); break;
           case "refresh":
             if (memory.state.status === "stale") memory.state.status = "partial";
             stateResponse(message); break;
@@ -454,11 +997,19 @@ try {
       saveFile: async data => { memory.exports.push(data); return "/test/export.json"; },
       openFile: async () => ({ name: "fixture-export.json", data: new TextEncoder().encode(memory.importFileContent || JSON.stringify(memory.state.workspace)) })
     };
-  }, makeFixture());
+  }, process.env.ATLAS_UI_ONLY?.startsWith("compact-") ? makeCompactLayoutFixture() :
+    process.env.ATLAS_UI_ONLY === "focus-notes" ? makeFocusNotesFixture() :
+    process.env.ATLAS_UI_ONLY === "file-focus" ? makeFileFocusFixture() : makeFixture());
   await page.goto(origin);
   await includes(page, "project-name", "atlas-ui-fixture");
   if (process.env.ATLAS_UI_ONLY === "markdown") {
     await verifyMarkdownPreview(page);
+  } else if (process.env.ATLAS_UI_ONLY === "focus-notes") {
+    await verifyFocusNotes(page);
+  } else if (process.env.ATLAS_UI_ONLY === "file-focus") {
+    await verifyFileFocus(page);
+  } else if (process.env.ATLAS_UI_ONLY === "compact-layout" || process.env.ATLAS_UI_ONLY === "compact-baseline") {
+    await verifyCompactLayout(page, process.env.ATLAS_UI_ONLY === "compact-baseline");
   } else {
   check(await page.locator("#overview-content").isVisible(), "真实state契约渲染总览与部分覆盖");
   check((await page.locator("#coverage-detail").textContent()).includes("4 / 5"), "覆盖范围如实显示");

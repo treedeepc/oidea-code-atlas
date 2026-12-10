@@ -82,7 +82,7 @@
         </div>
         <div class="map-workspace">
           <aside class="node-sidebar" id="node-sidebar" aria-label="源码导航">
-            <div class="sidebar-heading"><div><strong>源码导航</strong><span>跟随当前地图范围</span></div><span id="node-count" class="count">0</span></div>
+            <div class="sidebar-heading" title="跟随当前地图范围"><div><strong>源码导航</strong></div><span id="node-count" class="count">0</span></div>
             <div class="node-list" id="node-list" role="group" aria-label="按源码层级与依赖分组的节点导航"></div>
             <div class="sidebar-footer">单击查看源码 · 箭头展开下一层</div>
           </aside>
@@ -97,18 +97,17 @@
               <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
               <div class="graph-empty" id="graph-empty"><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>
             </div>
-            <div class="graph-navigation">
-              <div class="graph-hint">拖动节点 · 双指平移 · 捏合缩放</div>
-              <div class="graph-zoom"><button aria-label="缩小地图" id="zoom-out">−</button><span id="zoom-label">100%</span><button aria-label="放大地图" id="zoom-in">＋</button><button id="zoom-fit" aria-label="适应地图大小" title="适应地图 · 0"></button></div>
-            </div>
-            <div class="selection-actions" id="selection-actions">
-              <span id="selected-label" class="selected-label">选择节点以查看源码</span>
-              <button class="text-button needs-node" id="focus-node" disabled>聚焦</button>
-              <button class="text-button needs-node" id="upstream" disabled>上游</button>
-              <button class="text-button needs-node" id="downstream" disabled>下游</button>
-              <button class="text-button needs-node" id="pin-node" disabled>固定</button>
-              <button class="text-button needs-node" id="hide-node" disabled>隐藏</button>
-              <button class="text-button needs-node" id="add-path" disabled>＋阅读路径</button>
+            <div class="graph-footer" aria-label="地图操作">
+              <div class="selection-actions" id="selection-actions">
+                <span id="selected-label" class="selected-label">选择节点以查看源码</span>
+                <button class="text-button needs-node" id="focus-node" disabled>聚焦</button>
+                <button class="text-button needs-node" id="upstream" disabled>上游</button>
+                <button class="text-button needs-node" id="downstream" disabled>下游</button>
+                <button class="text-button needs-node" id="pin-node" disabled>固定</button>
+                <button class="text-button needs-node" id="hide-node" disabled>隐藏</button>
+                <button class="text-button needs-node" id="add-path" disabled>＋阅读路径</button>
+              </div>
+              <div class="graph-zoom" aria-label="地图缩放"><button aria-label="缩小地图" id="zoom-out">−</button><span id="zoom-label">100%</span><button aria-label="放大地图" id="zoom-in">＋</button><button id="zoom-fit" aria-label="适应地图大小" title="适应地图 · 0"></button></div>
             </div>
             <details class="path-panel" id="path-panel"><summary><span>阅读路径与静态流程</span><span id="path-count" class="count">0</span></summary>
               <div class="path-tools"><input id="path-target" type="text" placeholder="输入终点的完整符号名" aria-label="路径终点完整符号名" list="path-targets"><datalist id="path-targets"></datalist><button class="button small" id="find-path">查找有向路径</button><button class="text-button" id="clear-path">清空</button></div>
@@ -120,12 +119,17 @@
           <div class="panel-splitter" id="inspector-splitter" role="separator" aria-label="调整阅读面板宽度" aria-orientation="vertical" tabindex="0" title="拖动调整阅读面板宽度；双击恢复默认"></div>
           <aside class="inspector" id="inspector" aria-label="节点阅读面板">
             <div class="inspector-header"><div><span id="inspector-kind" class="eyebrow">源码阅读</span><h2 id="inspector-title">选一个节点，开始阅读。</h2></div><button id="open-source" class="icon-button" title="在宿主编辑器中打开源码" aria-label="在宿主编辑器中打开源码" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6-9 9M10 5H5v14h14v-5"/></svg></button></div>
-            <div id="source-anchor" class="source-anchor" hidden></div>
+            <div id="inspector-location" class="inspector-location" hidden></div>
+            <div id="source-anchor-summary" class="source-anchor-summary" hidden></div>
+            <details id="source-anchor-details" class="source-anchor-details" hidden>
+              <summary>来源与版本</summary>
+              <div id="source-anchor" class="source-anchor" hidden></div>
+            </details>
             <nav class="inspector-tabs" aria-label="节点内容"><button data-inspector="source" class="active" aria-selected="true">源码</button><button data-inspector="analysis" aria-selected="false">解读<span id="analysis-count" class="count">0</span></button><button data-inspector="notes" aria-selected="false">笔记<span id="note-count" class="count">0</span></button></nav>
             <div class="inspector-content">
               <section id="source-panel" class="inspector-panel">
                 <div id="source-empty" class="panel-empty"><span class="empty-line"></span><p>选择地图或列表中的节点，查看绑定的来源、源码与关系证据。</p></div>
-                <div id="source-content" hidden><div id="source-notice" class="inline-notice" hidden></div><pre class="signature" id="source-signature"></pre><div id="source-docs" class="source-docs"></div><div class="source-toolbar"><span id="source-file"></span><button class="text-button" id="source-wrap" aria-pressed="false">换行</button></div><div id="source-code" class="source-code" tabindex="0" aria-label="源码预览"></div><div id="source-conditions" class="tag-row"></div><details class="evidence-details"><summary>关系与证据<span id="evidence-count" class="count">0</span></summary><div id="evidence-list"></div></details><div class="semantic-actions"><span class="subtle">宿主语义补充</span><button class="text-button" data-semantic="definitions">定义</button><button class="text-button" data-semantic="references">引用</button><button class="text-button" data-semantic="implementations">实现</button></div></div>
+                <div id="source-content" hidden><div id="source-notice" class="inline-notice" hidden></div><details id="source-description" class="source-description" hidden><summary>签名与文档</summary><pre class="signature" id="source-signature"></pre><div id="source-docs" class="source-docs"></div></details><div class="source-toolbar"><span id="source-file"></span><button class="text-button" id="source-wrap" aria-pressed="false">换行</button></div><div id="source-code" class="source-code" tabindex="0" aria-label="源码预览"></div><div id="source-conditions" class="tag-row"></div><details class="evidence-details"><summary>关系与证据<span id="evidence-count" class="count">0</span></summary><div id="evidence-list"></div></details><div class="semantic-actions"><span class="subtle">宿主语义补充</span><button class="text-button" data-semantic="definitions">定义</button><button class="text-button" data-semantic="references">引用</button><button class="text-button" data-semantic="implementations">实现</button></div></div>
               </section>
               <section id="analysis-panel" class="inspector-panel" hidden>
                 <div class="ai-compose"><div class="ai-heading"><strong>带着问题读源码</strong><button class="text-button" id="ai-settings">设置</button></div><p class="help-text" id="ai-backend-description">将所选代码和问题带入新任务，请在 IDE 中确认后发送。</p><label class="field"><span>解读方向</span><select id="ai-kind"><option value="explain">源码解读</option><option value="architecture">架构梳理</option><option value="pattern">模式分析</option><option value="learn">随读学习</option><option value="summary">阅读摘要</option><option value="flow">静态流程讲解</option></select></label><textarea id="ai-question" rows="3" placeholder="例如：这个模块如何处理错误？哪些结论仍需要验证？" aria-label="向 AI 提出的问题"></textarea><label class="check"><input type="checkbox" id="ai-use-path"><span>将当前阅读路径作为上下文</span></label><button class="button primary full-width" id="ai-send">在 IDE Agent 中解读</button><p class="help-text">仅发送所选节点与局部证据。AI 解读单独标识，结果回写后才会成为项目记录。</p></div>

@@ -977,6 +977,271 @@ fn failed_ai_launch_broadcasts_committed_revision_before_next_user_save() {
     success(&mut plugin, &host, "save-note", note_payload(&current));
 }
 
+fn latest_file_focus(host: &MockHost) -> Value {
+    host.view_messages()
+        .iter()
+        .rev()
+        .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .find(|message| {
+            message["type"] == "select-node"
+                && message["requestId"].is_null()
+                && message["data"]["focusMode"] == "file-relations"
+        })
+        .expect("文件分析必须发出完整选择通知")["data"]
+        .clone()
+}
+
+#[test]
+fn file_analysis_command_works_before_ready_without_editor_and_waits_for_matching_ack() {
+    let host = MockHost::install().with_capabilities(CAPS);
+    host.add_file(
+        "Cargo.toml",
+        "[package]\nname=\"file-start\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    host.add_file("src/lib.rs", SOURCE);
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    assert!(host.invocation().editor().is_none());
+    host.select_paths(&["/project/src/lib.rs"]);
+    plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap();
+    let selected = latest_file_focus(&host);
+    assert_eq!(selected["node"]["kind"], "file");
+    assert_eq!(selected["node"]["source"]["path"], "src/lib.rs");
+    assert_eq!(selected["source"]["available"], true);
+    assert_eq!(selected["source"]["text"], SOURCE);
+    assert_eq!(host.revealed_views().last().unwrap(), "atlas");
+    assert!(
+        host.opened_locations().is_empty(),
+        "从文件菜单分析不偷换编辑器"
+    );
+    assert!(host.process_runs().is_empty());
+    assert!(host.requests().is_empty());
+
+    // 即时事件可在 iframe 首次加载时丢失；ready 的待办保留同一命令直到页面确认。
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    let pending = &state["pendingFileFocus"];
+    assert_eq!(pending["nodeId"], selected["node"]["id"]);
+    assert_eq!(pending["commandId"], selected["commandId"]);
+    assert_eq!(pending["focusMode"], "file-relations");
+    assert_eq!(pending["projectId"], state["projectId"]);
+    assert_eq!(pending["snapshotId"], state["graph"]["snapshotId"]);
+    let repeated = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(repeated["pendingFileFocus"], *pending);
+    let ack = send_unbound(
+        &mut plugin,
+        &host,
+        "file-focus-applied",
+        json!({"projectId":state["projectId"],"commandId":pending["commandId"]}),
+    );
+    assert_eq!(ack["ok"], true);
+    assert_eq!(ack["data"]["acknowledged"], true);
+    let later = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        later["pendingFileFocus"].is_null(),
+        "确认后重新加载不能再次强制聚焦"
+    );
+    assert_eq!(
+        later["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    assert_eq!(later["workspace"]["view"], state["workspace"]["view"]);
+}
+
+#[test]
+fn file_analysis_command_uses_menu_file_in_existing_graph_and_ignores_old_ack() {
+    let (host, mut plugin, _) = setup();
+    host.add_file("src/selected.rs", "pub fn selected_file() {}\n");
+    host.open_editor("/project/src/lib.rs", "rust", SOURCE, &[(0, 8, 0, 8)]);
+    let warm = success(&mut plugin, &host, "refresh", json!({}));
+    let mut original_view = warm["workspace"]["view"].clone();
+    original_view["selectedNode"] = node(&warm, "greet")["id"].clone();
+    let warm = success(
+        &mut plugin,
+        &host,
+        "save-view",
+        json!({"view":original_view,"expectedRevision":warm["workspace"]["revision"]}),
+    );
+    host.select_paths(&["/project/src/selected.rs"]);
+    plugin
+        .run_command(
+            "analyze-file",
+            &host.invocation(),
+            Some("/project/src/lib.rs"),
+        )
+        .unwrap();
+    let first = latest_file_focus(&host);
+    assert_eq!(first["node"]["kind"], "file");
+    assert_eq!(first["node"]["source"]["path"], "src/selected.rs");
+    assert_eq!(
+        first["snapshotId"], warm["graph"]["snapshotId"],
+        "当前图应直接复用"
+    );
+    let after_first = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(after_first["workspace"]["view"], warm["workspace"]["view"]);
+    assert_eq!(
+        after_first["workspace"]["revision"],
+        warm["workspace"]["revision"]
+    );
+
+    // 模拟未到达文件事件的源码修改，不能把旧图和旧正文当作此次文件分析。
+    let current_source = "pub fn selected_file() { changed(); }\nfn changed() {}\n";
+    host.add_file("src/selected.rs", current_source);
+    plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap();
+    let second = latest_file_focus(&host);
+    assert_ne!(second["commandId"], first["commandId"]);
+    assert_ne!(second["snapshotId"], first["snapshotId"]);
+    assert_eq!(second["source"]["text"], current_source);
+    assert_eq!(second["source"]["historical"], false);
+    let old_ack = success(
+        &mut plugin,
+        &host,
+        "file-focus-applied",
+        json!({"commandId":first["commandId"]}),
+    );
+    assert_eq!(old_ack["acknowledged"], false);
+    let pending = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        pending["pendingFileFocus"]["commandId"],
+        second["commandId"]
+    );
+    assert_eq!(pending["workspace"]["view"], warm["workspace"]["view"]);
+    assert_eq!(
+        pending["workspace"]["revision"],
+        warm["workspace"]["revision"]
+    );
+    let wrong_project = send(
+        &mut plugin,
+        &host,
+        "file-focus-applied",
+        json!({"projectId":"another-project","commandId":second["commandId"]}),
+    );
+    assert_eq!(wrong_project["error"]["code"], "PROJECT_MISMATCH");
+    let ack = success(
+        &mut plugin,
+        &host,
+        "file-focus-applied",
+        json!({"commandId":second["commandId"]}),
+    );
+    assert_eq!(ack["acknowledged"], true);
+    let after_ack = success(&mut plugin, &host, "ready", json!({}));
+    assert!(after_ack["pendingFileFocus"].is_null());
+    assert_eq!(after_ack["workspace"]["view"], warm["workspace"]["view"]);
+    assert_eq!(
+        after_ack["workspace"]["revision"],
+        warm["workspace"]["revision"]
+    );
+
+    plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap();
+    plugin
+        .run_command("focus-current", &host.invocation(), None)
+        .unwrap();
+    let after_editor_focus = success(&mut plugin, &host, "ready", json!({}));
+    assert!(after_editor_focus["pendingFileFocus"].is_null());
+    assert_ne!(
+        after_editor_focus["workspace"]["view"]["selectedNode"], second["node"]["id"],
+        "后续明确选择当前编辑器不能被旧文件待办覆盖"
+    );
+}
+
+#[test]
+fn file_analysis_command_rejects_invalid_selection_without_editor_fallback() {
+    let (host, mut plugin, _) = setup();
+    host.open_editor("/project/src/lib.rs", "rust", SOURCE, &[(0, 8, 0, 8)]);
+    host.add_dir("directory.rs");
+    for (paths, code) in [
+        (vec![], "FILE_SELECTION_REQUIRED"),
+        (
+            vec!["/project/src/lib.rs", "/project/another.rs"],
+            "FILE_SELECTION_REQUIRED",
+        ),
+        (vec!["/project/directory.rs"], "INVALID_FILE_SELECTION"),
+        (vec!["/project/Cargo.toml"], "INVALID_FILE_SELECTION"),
+        (vec!["/other/src/lib.rs"], "PROJECT_MISMATCH"),
+        (vec!["/project/src/../src/lib.rs"], "PROJECT_MISMATCH"),
+        (vec!["src/lib.rs"], "INVALID_FILE_SELECTION"),
+        (vec!["/project/missing.rs"], "NOT_FOUND"),
+    ] {
+        host.select_paths(&paths);
+        let error = plugin
+            .run_command(
+                "analyze-file",
+                &host.invocation(),
+                Some("/project/src/lib.rs"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(code), "{paths:?}: {error}");
+    }
+    assert!(
+        host.view_messages().iter().all(|(_, raw)| {
+            let message: Value = serde_json::from_str(raw).unwrap();
+            message["data"]["focusMode"] != "file-relations"
+        }),
+        "拒绝的目标不能改成当前编辑器继续分析"
+    );
+    host.select_paths(&["/project/src/lib.rs"]);
+    host.set_project_root(None);
+    let error = plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("NO_PROJECT"));
+}
+
+#[test]
+fn file_analysis_command_keeps_multi_target_file_identity_and_selects_stable_primary() {
+    let host = MockHost::install().with_capabilities(CAPS);
+    host.add_file(
+        "Cargo.toml",
+        "[package]\nname=\"dual-target\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[lib]\npath=\"src/shared.rs\"\n[[bin]]\nname=\"cli\"\npath=\"src/shared.rs\"\n",
+    );
+    host.add_file(
+        "src/shared.rs",
+        "pub fn shared() {}\nfn main() { shared(); }\n",
+    );
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    let mut candidates: Vec<_> = state["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["kind"] == "file" && node["source"]["path"] == "src/shared.rs")
+        .collect();
+    assert!(
+        candidates.len() >= 2,
+        "夹具须保留库与二进制目标的真实文件身份"
+    );
+    candidates.sort_by_key(|node| {
+        (
+            node["qualifiedName"].as_str().unwrap_or_default(),
+            node["parentId"].as_str(),
+            node["id"].as_str().unwrap_or_default(),
+        )
+    });
+    host.select_paths(&["/project/src/shared.rs"]);
+    plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(latest_file_focus(&host)["node"]["id"], candidates[0]["id"]);
+    let repeated = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(repeated["graph"]["nodes"], state["graph"]["nodes"]);
+    assert_eq!(repeated["workspace"]["view"], state["workspace"]["view"]);
+    assert_eq!(
+        repeated["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    assert_eq!(repeated["pendingFileFocus"]["nodeId"], candidates[0]["id"]);
+    plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(latest_file_focus(&host)["node"]["id"], candidates[0]["id"]);
+}
+
 #[test]
 fn markdown_external_links_use_public_host_without_changing_records() {
     let (host, mut plugin, state) = setup();

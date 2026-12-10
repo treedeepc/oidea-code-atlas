@@ -569,3 +569,211 @@ describe("清晰导航与可恢复的面板宽度", () => {
     expect(fittedPanelWidths(preferred, 900, false).inspector).toBe(574);
   });
 });
+
+
+describe("文件中心直接关系", () => {
+  const fixture = () => {
+    const { graph } = makeFixture(), original = indexGraph(graph), local = clone(original.nodes.get("build").source);
+    const external = clone(original.nodes.get("dep-fn").source);
+    const source = (path, symbol, kind, extra = {}) => ({ ...clone(local), path, symbol, kind, ...extra });
+    const node = (id, kind, parentId, path, extra = {}) => ({
+      id, name: id, qualifiedName: "fixture::" + id, kind, parentId, packageId: local.package.id,
+      external: false, source: path ? source(path, kind === "file" ? path : id, kind) : null, ...extra
+    });
+    graph.nodes = [
+      clone(original.nodes.get("root")), clone(original.nodes.get("pkg")), clone(original.nodes.get("lib")),
+      node("a", "file", "lib", "src/a.rs"),
+      node("a-fn", "function", "a", "src/a.rs"),
+      node("a-impl", "impl", "a", "src/a.rs"),
+      node("a-method", "method", "a-impl", "src/a.rs"),
+      node("a-local", "function", "a", "src/a.rs"),
+      node("a-module", "module", "a", "src/a.rs"),
+      node("nested-file", "file", "a-module", "src/a/nested.rs"),
+      node("nested-fn", "function", "nested-file", "src/a/nested.rs"),
+      node("b", "file", "lib", "src/b.rs"),
+      node("b-fn", "function", "b", "src/b.rs"),
+      node("b-extra", "function", "b", "src/b.rs"),
+      node("c", "file", "lib", "src/c.rs"),
+      node("c-fn", "function", "c", "src/c.rs"),
+      node("d", "file", "lib", "src/d.rs"),
+      node("d-fn", "function", "d", "src/d.rs"),
+      clone(original.nodes.get("dep")),
+      node("dep-file", "file", "dep", "/test/cache/test_log/src/lib.rs", { packageId: external.package.id,
+        external: true, source: { ...clone(external), path: "/test/cache/test_log/src/lib.rs", symbol: "lib.rs", kind: "file" } }),
+      { ...clone(original.nodes.get("dep-fn")), parentId: "dep-file" }
+    ];
+    graph.edges = graph.nodes.filter(value => value.parentId).map(value => ({
+      id: "structure-" + value.id, from: value.parentId, to: value.id, kind: "contains", confidence: "confirmed", evidence: "真实包含"
+    }));
+    graph.edges.push(
+      { id: "upstream-call", from: "c-fn", to: "a-fn", kind: "calls", confidence: "confirmed", evidence: "C调用A" },
+      { id: "downstream-call", from: "a-fn", to: "b-fn", kind: "calls", confidence: "confirmed", evidence: "A调用B" },
+      { id: "dependency-use", from: "a-fn", to: "dep-fn", kind: "references", confidence: "candidate", evidence: "A引用外库候选" },
+      { id: "internal-call", from: "a-fn", to: "a-method", kind: "calls", confidence: "confirmed", evidence: "同文件调用" },
+      { id: "nested-unrelated", from: "nested-fn", to: "d-fn", kind: "calls", confidence: "confirmed", evidence: "其它文件调用D" }
+    );
+    const view = { ...baseView(graph), focusedNode: "a", selectedNode: "a", expanded: [...initialExpanded(graph), "a"] };
+    return { graph, view, node, source };
+  };
+  const render = (graph, view, options = {}) => visibleGraph(graph, view, { scopeMode: "file-relations", ...options });
+
+  test("文件内符号的一跳上下游可见，不沿contains扩散项目或其它文件子树", () => {
+    const { graph, view } = fixture(), result = render(graph, view);
+    expect(ids(result.nodes)).toEqual(expect.arrayContaining(["a", "a-fn", "a-impl", "a-local", "a-module", "b", "c", "dep"]));
+    for (const id of ["root", "pkg", "lib", "d", "d-fn", "nested-file", "nested-fn", "b-extra", "dep-file", "dep-fn"])
+      expect(ids(result.nodes)).not.toContain(id);
+    expect(result.fileScope.scopeIds).toEqual(expect.arrayContaining(["a-method", "c-fn", "b-fn", "dep-file", "dep-fn"]));
+    expect(result.fileScope.scopeIds).not.toContain("b-extra");
+    expect(result.fileScope.scopeIds).not.toContain("nested-file");
+    expect(result.fileScope).toMatchObject({ centerId: "a", upstreamIds: ["c"], downstreamIds: ["b", "dep"], relationCount: 4 });
+    expect(result.edges.find(edge => edge.sourceEdges?.some(source => source.id === "upstream-call"))).toMatchObject({
+      from: "c", to: "a-fn", projected: true, originalFrom: "c-fn", originalTo: "a-fn"
+    });
+  });
+
+  test("折叠工作区文件仍投影函数关系，展开仅显示本次真实端点和所需容器", () => {
+    const { graph, view } = fixture();
+    view.expanded = initialExpanded(graph);
+    let result = render(graph, view);
+    expect(new Set(ids(result.nodes))).toEqual(new Set(["a", "b", "c", "dep"]));
+    expect(result.edges.find(edge => edge.sourceEdges?.some(source => source.id === "upstream-call"))).toMatchObject({
+      from: "c", to: "a", projected: true
+    });
+    expect(result.edges.find(edge => edge.sourceEdges?.some(source => source.id === "downstream-call"))).toMatchObject({
+      from: "a", to: "b", projected: true
+    });
+    expect(result.edges.find(edge => edge.sourceEdges?.some(source => source.id === "dependency-use"))).toMatchObject({
+      from: "a", to: "dep", projected: true, originalTo: "dep-fn"
+    });
+    expect(result.edges.every(edge => edge.from !== "root" && edge.to !== "root")).toBe(true);
+    view.expanded.push("a", "a-impl", "b", "c", "dep", "dep-file");
+    result = render(graph, view);
+    expect(ids(result.nodes)).toEqual(expect.arrayContaining(["a-method", "b-fn", "c-fn", "dep-file", "dep-fn"]));
+    expect(ids(result.nodes)).not.toContain("b-extra");
+    expect(result.edges.find(edge => edge.sourceEdges?.some(source => source.id === "downstream-call"))).toMatchObject({
+      from: "a-fn", to: "b-fn", projected: false
+    });
+  });
+
+  test("同包同物理路径的编译上下文都作种子，不混入同名不同路径、包或项目", () => {
+    const { graph, view, node, source } = fixture();
+    graph.nodes.push(node("second-target", "target", "pkg", "src/a.rs"),
+      node("a-bin", "file", "second-target", graph.project.root + "/src/a.rs"),
+      node("a-bin-fn", "function", "a-bin", graph.project.root + "/src/a.rs"),
+      node("other-path", "file", "lib", "src/other/a.rs"),
+      node("other-path-fn", "function", "other-path", "src/other/a.rs"));
+    const foreign = clone(source("src/a.rs", "foreign", "function"));
+    foreign.package.id = "different-package";
+    graph.nodes.push(node("foreign-package", "function", "lib", "src/a.rs", {
+      packageId: foreign.package.id, source: foreign
+    }), node("foreign-project", "function", "lib", "src/a.rs", {
+      source: source("src/a.rs", "foreign-project", "function", { projectId: "another-project" })
+    }));
+    for (const value of graph.nodes.filter(value => ["second-target", "a-bin", "a-bin-fn", "other-path", "other-path-fn"].includes(value.id)))
+      graph.edges.push({ id: "structure-" + value.id, from: value.parentId, to: value.id, kind: "contains", confidence: "confirmed" });
+    graph.edges.push({ id: "bin-call", from: "a-bin-fn", to: "b-fn", kind: "calls", confidence: "confirmed" });
+    for (const from of ["second-target", "other-path-fn", "foreign-package", "foreign-project"])
+      graph.edges.push({ id: "unrelated-" + from, from, to: "d-fn", kind: "calls", confidence: "confirmed" });
+    const result = render(graph, view);
+    expect(result.fileScope.scopeIds).toEqual(expect.arrayContaining(["a-bin", "a-bin-fn"]));
+    expect(result.fileScope.centerIds).toContain("a-bin");
+    for (const id of ["second-target", "other-path", "other-path-fn", "foreign-package", "foreign-project", "d", "d-fn"])
+      expect(result.fileScope.scopeIds).not.toContain(id);
+    expect(result.edges.find(edge => edge.sourceEdges?.some(source => source.id === "bin-call"))).toMatchObject({
+      from: "a-bin", to: "b", originalFrom: "a-bin-fn"
+    });
+  });
+
+  test("上游下游都以整个中心文件为种子，循环双向邻居只显示一次", () => {
+    const { graph, view } = fixture();
+    expect(render(graph, view, { direction: "upstream" }).fileScope.upstreamIds).toEqual(["c"]);
+    expect(render(graph, view, { direction: "upstream" }).fileScope.downstreamIds).toEqual([]);
+    expect(render(graph, view, { direction: "downstream" }).fileScope.upstreamIds).toEqual([]);
+    expect(render(graph, view, { direction: "downstream" }).fileScope.downstreamIds).toEqual(["b", "dep"]);
+    graph.edges.push({ id: "back-reference", from: "b-fn", to: "a-method", kind: "references", confidence: "confirmed" });
+    view.expanded.push("b");
+    const result = render(graph, view);
+    expect(result.fileScope.sharedIds).toEqual(expect.arrayContaining(["b", "b-fn"]));
+    expect(result.fileScope.upstreamIds).toEqual(expect.arrayContaining(["b", "b-fn", "c"]));
+    expect(result.fileScope.downstreamIds).not.toContain("b");
+    expect(new Set(ids(result.nodes)).size).toBe(result.nodes.length);
+    expect(result.fileScope.scopeIds).not.toContain("d");
+  });
+
+  test("候选、关系类型与隐藏过滤生效，contains过滤仍保留中心文件结构", () => {
+    const { graph, view } = fixture();
+    expect(render(graph, view, { candidates: false }).fileScope.scopeIds).not.toContain("dep");
+    const calls = render(graph, view, { edgeKind: "calls" });
+    expect(calls.fileScope.scopeIds).not.toContain("dep");
+    expect(calls.edges.every(edge => edge.kind === "calls")).toBe(true);
+    const structure = render(graph, view, { edgeKind: "contains" });
+    expect(structure.fileScope.upstreamIds).toEqual([]);
+    expect(structure.fileScope.downstreamIds).toEqual([]);
+    expect(structure.edges.length).toBeGreaterThan(0);
+    expect(structure.edges.every(edge => edge.kind === "contains")).toBe(true);
+    expect(structure.fileScope.centerIds).toContain("a-fn");
+    view.hidden = ["c", "dep", "a-fn"];
+    const hidden = render(graph, view);
+    for (const id of ["c", "c-fn", "dep", "dep-fn", "a-fn"]) expect(ids(hidden.nodes)).not.toContain(id);
+    expect(hidden.edges.some(edge => edge.sourceEdges?.some(source =>
+      ["upstream-call", "downstream-call", "dependency-use", "internal-call"].includes(source.id)))).toBe(false);
+    const functions = render(graph, { ...view, hidden: [] }, { kind: "function" });
+    expect(ids(functions.nodes)).toContain("a");
+    expect(ids(functions.nodes)).toEqual(expect.arrayContaining(["b-fn", "c-fn"]));
+  });
+
+  test("旧固定与阅读路径不能拉入无关文件，预算保留中心和当前重要端点", () => {
+    const { graph, view } = fixture();
+    view.pinned = ["d-fn", "c-fn"];
+    view.path = ["d", "a-method"];
+    view.selectedNode = "b-fn";
+    view.expanded.push("b");
+    const result = render(graph, view, { limit: 3 });
+    expect(ids(result.nodes)).toEqual(["a", "b-fn", "a-method"]);
+    expect(result.truncated).toBe(true);
+    expect(result.fileScope.scopeIds).not.toContain("d");
+    expect(result.fileScope.scopeIds).not.toContain("d-fn");
+    expect(result.fileScope.scopeIds).toContain("c-fn");
+    const groups = [...result.fileScope.centerIds, ...result.fileScope.upstreamIds, ...result.fileScope.downstreamIds];
+    expect(new Set(groups)).toEqual(new Set(ids(result.nodes)));
+    expect(groups.length).toBe(result.nodes.length);
+    expect(result.edges.every(edge => groups.includes(edge.from) && groups.includes(edge.to))).toBe(true);
+  });
+
+  test("上游、中心、下游多列分区顺序正确，节点不重叠且仍可手工拖动", () => {
+    const { graph, view, node } = fixture();
+    for (let n = 0; n < 12; n++) {
+      const value = node("local-" + n, "function", "a", "src/a.rs");
+      graph.nodes.push(value);
+      graph.edges.push({ id: "structure-" + value.id, from: "a", to: value.id, kind: "contains", confidence: "confirmed" });
+    }
+    const result = render(graph, view), layout = layoutGraph(result.nodes, graph, {}, { fileScope: result.fileScope });
+    expect(layout.groups.map(group => group.kind)).toEqual(["file-upstream", "file-center", "file-downstream"]);
+    const boxes = ids => ids.map(id => layout.positions.get(id));
+    const up = boxes(result.fileScope.upstreamIds), center = boxes(result.fileScope.centerIds), down = boxes(result.fileScope.downstreamIds);
+    expect(Math.max(...up.map(box => box.y + box.height))).toBeLessThan(Math.min(...center.map(box => box.y)));
+    expect(Math.max(...center.map(box => box.y + box.height))).toBeLessThan(Math.min(...down.map(box => box.y)));
+    expect(new Set(center.map(box => box.x)).size).toBeGreaterThan(2);
+    const all = [...layout.positions.values()];
+    for (let a = 0; a < all.length; a++) for (let b = a + 1; b < all.length; b++) {
+      const x = all[a], y = all[b];
+      expect(x.x + x.width <= y.x || y.x + y.width <= x.x || x.y + x.height <= y.y || y.y + y.height <= x.y).toBe(true);
+    }
+    const moved = layoutGraph(result.nodes, graph, { a: { x: -140, y: 20 } }, { fileScope: result.fileScope });
+    expect(moved.positions.get("a")).toMatchObject({ x: -140, y: 20 });
+    expect(moved.bounds.x).toBeLessThanOrEqual(-140);
+    expect(layoutGraph(result.nodes, graph, {}, { fileScope: result.fileScope }).positions).toEqual(layout.positions);
+  });
+
+  test("文件关联模式不改变原项目地图与普通后代聚焦", () => {
+    const { graph, view } = fixture();
+    const normal = visibleGraph(graph, view);
+    expect(normal.fileScope).toBeUndefined();
+    expect(ids(normal.nodes)).not.toContain("b");
+    expect(ids(normal.nodes)).not.toContain("c");
+    const project = visibleGraph(graph, { ...view, focusedNode: null });
+    expect(ids(project.nodes)).toEqual(expect.arrayContaining(["root", "pkg", "lib", "b", "c", "d"]));
+    expect(layoutGraph(project.nodes, graph).groups.map(group => group.kind)).toEqual(["workspace", "external"]);
+    expect(render(graph, { ...view, focusedNode: "a-fn" }).fileScope).toBeUndefined();
+  });
+});
