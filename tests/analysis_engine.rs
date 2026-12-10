@@ -725,3 +725,471 @@ fn inherited_string_dependency_retains_child_features_and_requirement() {
     assert!(edge.conditions.contains(&"optional=true".into()));
     assert!(edge.conditions.contains(&"default-features=false".into()));
 }
+
+#[test]
+fn external_dependencies_start_at_users_and_keep_the_lock_chain() {
+    let graph = analyze(&input(vec![
+        file(
+            "Cargo.toml",
+            r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[dependencies]
+codec = { package = "real-codec", version = "1" }
+"#,
+        ),
+        file(
+            "Cargo.lock",
+            r#"
+version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = ["real-codec"]
+[[package]]
+name = "real-codec"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["middle"]
+[[package]]
+name = "middle"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["cfg-if"]
+[[package]]
+name = "cfg-if"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        ),
+        file(
+            "src/lib.rs",
+            r#"
+use codec as wire;
+use codec::decode as decode;
+use codec::Value;
+fn caller(_value: Value) { decode(); wire::encode(); }
+fn direct() { codec::decode(); }
+fn local_value(codec: fn()) { codec(); }
+fn local_closure() { let codec = || {}; codec(); }
+fn transitive_not_declared() { cfg_if::unknown(); }
+mod local { pub fn decode() {} }
+mod shadow_module {
+    mod codec { pub fn decode() {} }
+    fn local_module() { codec::decode(); }
+}
+mod shadow_import {
+    use crate::local as codec;
+    fn local_alias() { codec::decode(); }
+}
+"#,
+        ),
+    ]))
+    .unwrap();
+    let package = node(&graph, "real-codec", "package");
+    let package_identity = graph
+        .packages
+        .iter()
+        .find(|p| p.id == package.package_id)
+        .unwrap();
+    assert_eq!(package_identity.version, "1.2.3");
+    assert_eq!(
+        graph.packages.iter().filter(|p| p.name == "demo").count(),
+        1,
+        "workspace lock record must reuse the local package"
+    );
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .filter(|n| n.external && n.kind == "package")
+            .all(|n| n.parent_id.is_none())
+    );
+    assert!(!graph.edges.iter().any(|e| e.kind == "contains"
+        && graph.nodes.iter().any(|n| n.id == e.to && n.external)));
+    let locked = edge_names(&graph, "locks-dependency");
+    for (from, to) in [
+        ("demo", "real-codec"),
+        ("real-codec", "middle"),
+        ("middle", "cfg-if"),
+    ] {
+        assert!(
+            locked.contains(&(from.into(), to.into())),
+            "missing lock chain {from} -> {to}"
+        );
+    }
+    assert!(
+        graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == "locks-dependency")
+            .all(|e| e.confidence == "candidate"
+                && e.conditions.contains(&"activation=unknown".into()))
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| e.kind == "declares-dependency" && e.to == package.id)
+    );
+    for name in ["caller", "direct"] {
+        let from = node(&graph, name, "function");
+        assert!(graph.edges.iter().any(|e| {
+            e.from == from.id
+                && e.to == package.id
+                && e.kind == "calls"
+                && e.confidence == "candidate"
+                && e.conditions
+                    .contains(&"target-scope=external-package".into())
+        }));
+    }
+    let caller = node(&graph, "caller", "function");
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| e.from == caller.id && e.to == package.id && e.kind == "uses-type")
+    );
+    for name in [
+        "local_value",
+        "local_closure",
+        "local_module",
+        "local_alias",
+        "transitive_not_declared",
+    ] {
+        let from = node(&graph, name, "function");
+        assert!(
+            !graph
+                .edges
+                .iter()
+                .any(|e| e.from == from.id && e.to == package.id && e.kind == "calls"),
+            "local binding or undeclared transitive dependency misidentified: {name}"
+        );
+    }
+    let cfg = node(&graph, "cfg-if", "package");
+    assert!(
+        !graph
+            .edges
+            .iter()
+            .any(|e| e.kind == "calls" && e.to == cfg.id)
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .filter(|e| e.kind != "contains")
+            .all(|e| graph.nodes.iter().find(|n| n.id == e.from).unwrap().kind != "project")
+    );
+}
+
+#[test]
+fn lock_dependency_selectors_preserve_ambiguity_and_full_sources() {
+    let graph = analyze(&input(vec![
+        file(
+            "Cargo.toml",
+            r#"
+[package]
+name="demo"
+version="0.1.0"
+[dependencies]
+same="1"
+ambiguous="1"
+"#,
+        ),
+        file(
+            "src/lib.rs",
+            "fn caller() { same::decode(); ambiguous::decode(); }",
+        ),
+        file(
+            "Cargo.lock",
+            r#"
+version = 4
+[[package]]
+name="demo"
+version="0.1.0"
+dependencies=["same 1.0.0 (registry+https://one.invalid/index)", "ambiguous"]
+[[package]]
+name="same"
+version="1.0.0"
+source="registry+https://one.invalid/index"
+[[package]]
+name="same"
+version="1.0.0"
+source="git+https://two.invalid/same#commit"
+[[package]]
+name="ambiguous"
+version="1.0.0"
+source="registry+https://one.invalid/index"
+[[package]]
+name="ambiguous"
+version="1.0.0"
+source="git+https://two.invalid/ambiguous#commit"
+"#,
+        ),
+    ]))
+    .unwrap();
+    let same: Vec<_> = graph.packages.iter().filter(|p| p.name == "same").collect();
+    assert_eq!(same.len(), 2);
+    let owner = node(&graph, "demo", "package");
+    let locked: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == "locks-dependency" && e.from == owner.id)
+        .collect();
+    assert_eq!(locked.len(), 1);
+    let actual = graph.nodes.iter().find(|n| n.id == locked[0].to).unwrap();
+    let identity = graph
+        .packages
+        .iter()
+        .find(|p| p.id == actual.package_id)
+        .unwrap();
+    assert_eq!(identity.source, "registry+https://one.invalid/index");
+    assert!(
+        graph
+            .coverage
+            .limitations
+            .iter()
+            .any(|s| s.contains("lock-dependency-unresolved") && s.contains("ambiguous"))
+    );
+    let ambiguous_declaration = graph
+        .packages
+        .iter()
+        .find(|p| p.name == "ambiguous" && p.source.starts_with("declared-registry:"))
+        .unwrap();
+    assert!(graph.edges.iter().filter(|e| e.kind == "calls").any(|e| {
+        graph
+            .nodes
+            .iter()
+            .find(|n| n.id == e.to)
+            .unwrap()
+            .package_id
+            == ambiguous_declaration.id
+    }));
+    assert!(!graph.edges.iter().any(|e| e.kind == "resolves-dependency"));
+}
+
+#[test]
+fn local_and_imported_function_calls_keep_actual_function_origins() {
+    let graph = analyze(&input(vec![
+        manifest(),
+        file(
+            "src/lib.rs",
+            r#"
+mod other;
+use other::work as renamed;
+fn helper() {}
+fn run() { helper(); renamed(); other::work(); }
+"#,
+        ),
+        file("src/other.rs", "pub fn work() {}"),
+    ]))
+    .unwrap();
+    let run = node(&graph, "run", "function");
+    for name in ["helper", "work"] {
+        let to = node(&graph, name, "function");
+        assert!(graph.edges.iter().any(|edge| edge.kind == "calls"
+            && edge.from == run.id
+            && edge.to == to.id
+            && edge.confidence == "candidate"));
+    }
+    assert_eq!(
+        graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == "calls" && e.from == run.id)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn relation_budgets_reserve_late_files_and_callers_without_growing_the_graph() {
+    let mut root = String::from("mod first;\n");
+    let mut files = vec![manifest()];
+    let argument = "学习".repeat(75);
+    let mut noisy = String::from("fn sink(_value: &str) {}\nfn noisy() {\n");
+    for _ in 0..2400 {
+        noisy.push_str(&format!("sink(\"{argument}\");\n"));
+    }
+    noisy.push_str("}\nfn last_in_file() { sink(\"late\"); }\n");
+    noisy.push_str("trait Bound {}\nstruct Value;\nimpl Bound for Value {}\nuse self::sink as imported_sink;\nfn typed(_value: Value) {}\n");
+    files.push(file("src/first.rs", &noisy));
+    for index in 0..8 {
+        root.push_str(&format!("mod later_{index};\n"));
+        files.push(file(
+            &format!("src/later_{index}.rs"),
+            &format!("fn target_{index}() {{}}\nfn caller_{index}() {{ target_{index}(); }}"),
+        ));
+    }
+    files.push(file("src/lib.rs", &root));
+    let mut input = input(files);
+    input.config.max_file_bytes = 2 * 1024 * 1024;
+    let graph = analyze(&input).unwrap();
+    for name in
+        std::iter::once("last_in_file".to_owned()).chain((0..8).map(|i| format!("caller_{i}")))
+    {
+        let source = node(&graph, &name, "function");
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from == source.id && e.kind == "calls"),
+            "later file/caller lost its only call: {name}"
+        );
+    }
+    for kind in ["implements", "uses-type", "references"] {
+        assert!(
+            graph.edges.iter().any(|edge| edge.kind == kind
+                && edge
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.path == "src/first.rs")),
+            "late relation category lost its reserved pending share: {kind}"
+        );
+    }
+    assert!(graph.coverage.truncated);
+    assert!(
+        graph
+            .coverage
+            .limitations
+            .iter()
+            .any(|s| s.contains("pending-relation-byte-limit"))
+    );
+    assert!(serde_json::to_vec(&graph).unwrap().len() <= 4 * 1024 * 1024);
+    assert!(serde_json::to_string_pretty(&graph).unwrap().len() <= 8 * 1024 * 1024);
+    let noisy_hash = content_hash(&noisy);
+    for source in graph.edges.iter().filter_map(|e| e.source.as_ref()) {
+        assert!(source.excerpt.len() <= 256);
+        if source.path == "src/first.rs" {
+            assert_eq!(source.content_hash, noisy_hash);
+        }
+    }
+}
+
+#[test]
+fn relation_categories_keep_space_after_dense_calls() {
+    let mut source = String::from("fn sink() {}\nfn noisy() {\n");
+    for _ in 0..1800 {
+        source.push_str("sink();\n");
+    }
+    source.push_str(
+        r#"}
+trait Bound {}
+struct Value;
+impl Bound for Value {}
+use self::sink as imported_sink;
+fn typed(_value: Value) { imported_sink(); }
+"#,
+    );
+    let graph = analyze(&input(vec![manifest(), file("src/lib.rs", &source)])).unwrap();
+    for kind in ["calls", "implements", "uses-type", "references"] {
+        assert!(
+            graph.edges.iter().any(|edge| edge.kind == kind),
+            "dense calls consumed the entire budget before {kind}"
+        );
+    }
+    assert!(
+        graph.coverage.truncated,
+        "fixture must exercise the graph relationship budget"
+    );
+    assert!(
+        graph
+            .coverage
+            .limitations
+            .iter()
+            .any(|s| s.contains("graph-byte-limit"))
+    );
+    assert!(serde_json::to_vec(&graph).unwrap().len() <= 4 * 1024 * 1024);
+}
+
+#[test]
+fn changed_git_selectors_and_unknown_registry_mappings_keep_declared_identities() {
+    let graph = analyze(&input(vec![
+        file("Cargo.toml", r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[dependencies]
+by_branch = { git = "https://example.invalid/pkg", version = "1", branch = "new" }
+by_tag = { git = "https://example.invalid/pkg", version = "1", tag = "new" }
+by_rev = { git = "https://example.invalid/pkg", version = "1", rev = "new" }
+matching = { git = "https://example.invalid/pkg", version = "1", branch = "same" }
+private = { version = "1", registry = "private-index" }
+"#),
+        file("Cargo.lock", r#"
+version = 4
+[[package]]
+name = "demo"
+version = "0.1.0"
+dependencies = ["by_branch", "by_tag", "by_rev", "matching", "private"]
+[[package]]
+name = "by_branch"
+version = "1.0.0"
+source = "git+https://example.invalid/pkg?branch=old#abcdef"
+[[package]]
+name = "by_tag"
+version = "1.0.0"
+source = "git+https://example.invalid/pkg?tag=old#abcdef"
+[[package]]
+name = "by_rev"
+version = "1.0.0"
+source = "git+https://example.invalid/pkg?rev=old#abcdef"
+[[package]]
+name = "matching"
+version = "1.0.0"
+source = "git+https://example.invalid/pkg?branch=same#abcdef"
+[[package]]
+name = "private"
+version = "1.0.0"
+source = "registry+https://unknown.invalid/index"
+"#),
+        file("src/lib.rs", "fn run(){ by_branch::read(); by_tag::read(); by_rev::read(); matching::read(); private::read(); }"),
+    ])).unwrap();
+    for name in ["by_branch", "by_tag", "by_rev", "private"] {
+        let declaration = graph
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.kind == "declares-dependency"
+                    && graph
+                        .nodes
+                        .iter()
+                        .any(|node| node.id == edge.to && node.name == name)
+            })
+            .unwrap();
+        let target = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == declaration.to)
+            .unwrap();
+        let identity = graph
+            .packages
+            .iter()
+            .find(|package| package.id == target.package_id)
+            .unwrap();
+        assert!(
+            identity.source.starts_with("declared-"),
+            "unverified source selector must not inherit locked source: {name}"
+        );
+    }
+    let matching: Vec<_> = graph
+        .packages
+        .iter()
+        .filter(|p| p.name == "matching")
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(
+        matching[0].source,
+        "git+https://example.invalid/pkg?branch=same#abcdef"
+    );
+    assert_eq!(
+        graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "locks-dependency")
+            .count(),
+        5,
+        "keeping unresolved declarations must not remove the recorded lock chain"
+    );
+}

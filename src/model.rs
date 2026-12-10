@@ -1,8 +1,16 @@
 //! 插件与地图界面共用的多语言数据契约；源码锚点保留版本证据。
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 1;
+/// 手动布局与分析图的节点规模一致，坐标保留负值以允许向任意方向移动。
+pub const MAX_NODE_POSITIONS: usize = 20_000;
+pub const MAX_NODE_COORDINATE: f64 = 10_000_000.0;
+pub const NAVIGATION_MIN_WIDTH: f64 = 220.0;
+pub const NAVIGATION_MAX_WIDTH: f64 = 440.0;
+pub const INSPECTOR_MIN_WIDTH: f64 = 300.0;
+pub const INSPECTOR_MAX_WIDTH: f64 = 720.0;
 
 pub fn stable_id(prefix: &str, value: &str) -> String {
     format!("{prefix}-{:x}", Sha256::digest(value.as_bytes()))
@@ -100,7 +108,7 @@ pub struct GraphEdge {
     pub id: String,
     pub from: String,
     pub to: String,
-    /// contains | declares-dependency | resolves-dependency | calls | references | implements | uses-type
+    /// contains | declares-dependency | resolves-dependency | locks-dependency | calls | references | implements | uses-type
     pub kind: String,
     /// confirmed 表示证据已确认；candidate 仅为候选，语法扫描不能假报已解析的动态调用。
     pub confidence: String,
@@ -304,6 +312,29 @@ pub struct AiRequest {
     #[serde(default)]
     pub error: Option<String>,
 }
+/// 保存节点左上角的图坐标，不受当前视口平移或缩放影响。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePosition {
+    pub x: f64,
+    pub y: f64,
+}
+/// 保存桌面布局的偏好宽度；响应式临时收窄不应覆盖用户的偏好。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PanelWidths {
+    pub navigation: f64,
+    pub inspector: f64,
+}
+impl Default for PanelWidths {
+    fn default() -> Self {
+        Self {
+            navigation: 260.0,
+            inspector: 380.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ViewState {
@@ -318,6 +349,10 @@ pub struct ViewState {
     pub zoom: f64,
     pub pan_x: f64,
     pub pan_y: f64,
+    /// 仅记录手动移动的节点；旧视图缺省为空，格式化清除此表即可恢复自动布局。
+    pub node_positions: BTreeMap<String, NodePosition>,
+    /// 与阅读视图一起保存到项目 .atlas；缺省采用兼容旧视图的初始宽度。
+    pub panel_widths: PanelWidths,
     pub tab: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

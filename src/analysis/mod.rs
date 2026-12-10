@@ -17,6 +17,7 @@ const MAX_NODE_BYTES: usize = 5 * 1024 * 1024 / 2;
 const MAX_EDGE_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXCERPT_BYTES: usize = 2048;
+const MAX_RELATION_EXCERPT_BYTES: usize = 256;
 
 /// 只分析调用方已经授权并提供的项目相对文件。
 pub fn analyze(input: &ProjectInput) -> Result<Graph, String> {
@@ -198,7 +199,12 @@ fn analyze_inner(
             name: record.identity.name.clone(),
             qualified_name: format!("{}@{}", record.identity.name, record.identity.version),
             kind: "package".into(),
-            parent_id: root.clone(),
+            // 外部包是独立的依赖边界，不能伪装成项目源码目录的结构子节点。
+            parent_id: if record.external || external.is_some() {
+                None
+            } else {
+                root.clone()
+            },
             package_id: record.identity.id.clone(),
             source,
             external: external.is_some() || record.external,
@@ -234,7 +240,7 @@ fn analyze_inner(
                         .iter()
                         .find(|p| p.identity.id == dependency.from)
                         .map(|package| {
-                            engine.anchor(
+                            engine.relation_anchor(
                                 file,
                                 &package.identity,
                                 &dependency.alias,
@@ -268,7 +274,7 @@ fn analyze_inner(
         );
     }
     if engine.excerpt_limited.get() {
-        engine.limitation("preview-text-limit: source excerpts are UTF-8-safe previews of at most 2048 bytes; complete ranges and whole-file hashes are retained; signatures/docs also have bounded previews");
+        engine.limitation("preview-text-limit: UTF-8-safe source previews are at most 2048 bytes on nodes and 256 bytes on relationships; complete ranges and whole-file hashes are retained; signatures/docs also have bounded previews");
     }
     if engine.limited_bytes {
         engine.graph.coverage.truncated = true;
@@ -340,6 +346,23 @@ impl Engine<'_> {
             unsaved: file.unsaved,
             analysis_config: self.config_id.clone(),
         }
+    }
+
+    // 关系边只携带短预览，完整源码已在节点/文件中；定位范围、版本和全文哈希不能被截断。
+    fn relation_anchor(
+        &self,
+        file: &SourceFile,
+        package: &PackageIdentity,
+        symbol: &str,
+        kind: &str,
+        bytes: std::ops::Range<usize>,
+    ) -> SourceAnchor {
+        let mut source = self.anchor(file, package, symbol, kind, bytes);
+        if source.excerpt.len() > MAX_RELATION_EXCERPT_BYTES {
+            source.excerpt = clip_text(&source.excerpt, MAX_RELATION_EXCERPT_BYTES);
+            self.excerpt_limited.set(true);
+        }
+        source
     }
 
     fn add_node(&mut self, mut node: GraphNode) -> Option<String> {

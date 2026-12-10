@@ -74,7 +74,7 @@ pub(super) fn build_catalog(engine: &mut Engine<'_>) -> Result<Catalog, String> 
                 "metadata-size-limit: Cargo metadata exceeds 8 MiB; using declared manifests"
                     .into(),
             );
-            return Ok(manifest_catalog(engine, &manifests, lock_packages));
+            return Ok(manifest_catalog(engine, &manifests, lock_packages, &locks));
         }
         match serde_json::from_str::<Json>(metadata) {
             Ok(value) if value.get("packages").is_some_and(Json::is_array) => {
@@ -99,7 +99,7 @@ pub(super) fn build_catalog(engine: &mut Engine<'_>) -> Result<Catalog, String> 
         }
     }
     engine.limitation("declared-dependencies: Cargo metadata unavailable; manifests and lockfile do not prove active dependency resolution, enabled features or target selection");
-    Ok(manifest_catalog(engine, &manifests, lock_packages))
+    Ok(manifest_catalog(engine, &manifests, lock_packages, &locks))
 }
 
 fn lock_identities(engine: &Engine<'_>, locks: &[(String, Toml)]) -> Vec<PackageIdentity> {
@@ -394,6 +394,7 @@ fn manifest_catalog(
     engine: &mut Engine<'_>,
     manifests: &BTreeMap<String, Toml>,
     locks: Vec<PackageIdentity>,
+    lockfiles: &[(String, Toml)],
 ) -> Catalog {
     let root = manifests.get("Cargo.toml");
     let workspace = root.and_then(|m| m.get("workspace"));
@@ -484,9 +485,36 @@ fn manifest_catalog(
             targets,
         });
     }
+    let mut local_lock_ids = BTreeMap::new();
     if engine.external.is_none() {
         for identity in locks {
-            // lockfile 不含本地包的 manifest 位置，不能仅凭同名同版本把它绑定到某份源码。
+            // 仅在同一工作区锁文件范围内，用唯一成员记录关联本地包；不能全局按包名合并来源。
+            let local = lockfiles.iter().find_map(|(path, _)| {
+                let dir = directory(path);
+                if identity.source != format!("lock-path-unresolved:{dir}:{}", identity.name) {
+                    return None;
+                }
+                let root_manifest = if dir.is_empty() {
+                    "Cargo.toml".into()
+                } else {
+                    format!("{dir}/Cargo.toml")
+                };
+                let matches: Vec<_> = catalog
+                    .packages
+                    .iter()
+                    .filter(|p| {
+                        p.identity.name == identity.name
+                            && p.identity.version == identity.version
+                            && (p.manifest.as_deref() == Some(&root_manifest)
+                                || (dir.is_empty() && p.identity.workspace && p.manifest.is_some()))
+                    })
+                    .collect();
+                (matches.len() == 1).then(|| matches[0].identity.id.clone())
+            });
+            if let Some(local) = local {
+                local_lock_ids.insert(identity.id, local);
+                continue;
+            }
             if !catalog
                 .packages
                 .iter()
@@ -665,6 +693,10 @@ fn manifest_catalog(
             }
         }
     }
+    if engine.external.is_none() {
+        append_lock_dependencies(engine, lockfiles, &local_lock_ids, &mut catalog);
+        associate_declared_lock_targets(&mut catalog);
+    }
     if let Some(package) = catalog
         .packages
         .iter()
@@ -673,6 +705,186 @@ fn manifest_catalog(
         engine.graph.project.name = package.identity.name.clone();
     }
     catalog
+}
+
+/// 锁文件的依赖列表提供包到包的记录，不能据此声称当前 feature/target 已被求值。
+fn append_lock_dependencies(
+    engine: &mut Engine<'_>,
+    locks: &[(String, Toml)],
+    local_ids: &BTreeMap<String, String>,
+    catalog: &mut Catalog,
+) {
+    for (path, lock) in locks {
+        let records = lock
+            .get("package")
+            .and_then(Toml::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let identities = lock_identities(engine, &[(path.clone(), lock.clone())]);
+        for record in &records {
+            let name = tstr(record, "name");
+            let version = tstr(record, "version");
+            let source = record
+                .get("source")
+                .and_then(Toml::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("lock-path-unresolved:{}:{name}", directory(path)));
+            let old_id = stable_id("lock-package", &format!("{name}\0{version}\0{source}"));
+            let from = local_ids.get(&old_id).unwrap_or(&old_id);
+            if !catalog.packages.iter().any(|p| &p.identity.id == from) {
+                continue;
+            }
+            for raw in tstrings(record.get("dependencies")) {
+                let (head, source) = match raw.split_once(" (") {
+                    Some((head, source)) => (head, source.strip_suffix(')')),
+                    None => (raw.as_str(), None),
+                };
+                let fields: Vec<_> = head.split_whitespace().collect();
+                if fields.is_empty() || fields.len() > 2 {
+                    continue;
+                }
+                let candidates: Vec<_> = identities
+                    .iter()
+                    .filter(|identity| {
+                        identity.name == fields[0]
+                            && fields
+                                .get(1)
+                                .is_none_or(|version| identity.version == *version)
+                            && source.is_none_or(|source| identity.source == source)
+                    })
+                    .collect();
+                if candidates.len() != 1 {
+                    engine.limitation(format!(
+                        "lock-dependency-unresolved: {path}: {name}@{version} -> {raw}: {} matching identities; no source was guessed",
+                        candidates.len()));
+                    continue;
+                }
+                let identity = candidates[0];
+                let to = local_ids.get(&identity.id).unwrap_or(&identity.id);
+                if from == to || !catalog.packages.iter().any(|p| &p.identity.id == to) {
+                    continue;
+                }
+                catalog.dependencies.push(Dependency {
+                    from: from.clone(), to: to.clone(), alias: identity.name.clone(),
+                    kind: "locks-dependency".into(), confidence: "candidate".into(),
+                    conditions: vec!["resolution=lockfile".into(), "activation=unknown".into()],
+                    manifest: Some(path.clone()),
+                    evidence: format!("Cargo.lock recorded dependency: {path}: {name}@{version} -> {raw}; package source={}; current target/features are not resolved", identity.source),
+                });
+            }
+        }
+    }
+}
+
+/// 声明只关联其自身锁记录中的唯一兼容条目；同名多来源/多版本不能被全局猜中。
+fn associate_declared_lock_targets(catalog: &mut Catalog) {
+    let replacements: Vec<_> = catalog
+        .dependencies
+        .iter()
+        .enumerate()
+        .filter(|(_, dependency)| dependency.kind == "declares-dependency")
+        .filter_map(|(index, declaration)| {
+            let spec = &catalog
+                .packages
+                .iter()
+                .find(|p| p.identity.id == declaration.to)?
+                .identity;
+            if !spec.id.starts_with("dependency-spec-") {
+                return None;
+            }
+            let mut candidates: Vec<_> = catalog
+                .dependencies
+                .iter()
+                .filter(|locked| {
+                    locked.kind == "locks-dependency" && locked.from == declaration.from
+                })
+                .filter_map(|locked| catalog.packages.iter().find(|p| p.identity.id == locked.to))
+                .filter(|package| {
+                    let identity = &package.identity;
+                    identity.name == spec.name
+                        && conservative_version_match(&spec.version, &identity.version)
+                        && compatible_declared_source(&spec.source, &identity.source)
+                })
+                .map(|package| package.identity.id.clone())
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+            (candidates.len() == 1).then(|| (index, candidates.remove(0)))
+        })
+        .collect();
+    for (index, to) in replacements {
+        let declaration = &mut catalog.dependencies[index];
+        declaration.to = to;
+        declaration
+            .conditions
+            .push("declaration-match=unique-owner-lock-entry".into());
+        declaration.conditions.push("activation=unknown".into());
+        declaration.evidence.push_str("; target matches a unique compatible entry in this package's Cargo.lock dependencies, not active metadata resolution");
+    }
+    let used: BTreeSet<_> = catalog
+        .dependencies
+        .iter()
+        .flat_map(|edge| [&edge.from, &edge.to])
+        .cloned()
+        .collect();
+    catalog.packages.retain(|package| {
+        !package.identity.id.starts_with("dependency-spec-") || used.contains(&package.identity.id)
+    });
+}
+
+/// 来源约束不明就保留声明节点；不能把变更了 branch/tag/rev 的新声明绑定到旧锁包。
+fn compatible_declared_source(declared: &str, locked: &str) -> bool {
+    if declared == "declared-registry:default" {
+        return locked.starts_with("registry+") || locked.starts_with("sparse+");
+    }
+    // 自定义 registry 名称到索引 URL 的映射在当前输入中不可见。
+    if declared.starts_with("declared-registry:") {
+        return false;
+    }
+    let Some(declared) = declared.strip_prefix("declared-git:") else {
+        return false;
+    };
+    let Some(locked) = locked.strip_prefix("git+") else {
+        return false;
+    };
+    let mut fields = declared.split(';');
+    let url = fields.next().unwrap_or("");
+    let declared_selectors: BTreeMap<_, _> = fields
+        .filter_map(|field| field.split_once('='))
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+    let locked = locked.split('#').next().unwrap_or("");
+    let (locked_url, query) = locked.split_once('?').unwrap_or((locked, ""));
+    let locked_selectors: BTreeMap<_, _> = query
+        .split('&')
+        .filter_map(|field| field.split_once('='))
+        .collect();
+    // 不自行解码或归一化 Git ref；编码/格式不能精确匹配时宁可保留未解析声明。
+    url == locked_url && declared_selectors == locked_selectors
+}
+
+// 仅接受明确数值前缀的保守子集；复杂比较、预发布范围或其它写法保留声明节点，不实现第二套 semver 求解器。
+fn conservative_version_match(requirement: &str, version: &str) -> bool {
+    let requirement = requirement.trim();
+    if requirement == "*" {
+        return !version.contains('-');
+    }
+    let exact = requirement.starts_with('=');
+    let requirement = requirement.trim_start_matches(['^', '~', '=']).trim();
+    if requirement == version {
+        return true;
+    }
+    if exact || requirement.is_empty() || version.contains('-') {
+        return false;
+    }
+    let wanted: Vec<_> = requirement.split('.').collect();
+    let actual: Vec<_> = version.split('.').collect();
+    wanted.len() <= 3
+        && wanted
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && actual.len() == 3
+        && actual.iter().zip(&wanted).all(|(a, b)| a == b)
 }
 
 fn declared_identity(

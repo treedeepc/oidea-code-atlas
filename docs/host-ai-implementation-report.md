@@ -29,6 +29,7 @@ Cargo.lock 固定 openidea v0.1.59，提交 d63a0b9f5c0ceb86777fb662656c30487160
 | --- | --- |
 | project.read / project.write | 当前项目源码读取，成果仅写 .atlas/ |
 | editor.read / events | 未保存内容、当前选择、源码事件失效与定时推进 |
+| ide.commands（可选） | 仅以固定动作与固定目标请求 Atlas 独立/停靠窗口；未注册动作明确报错 |
 | code.semantics（可选） | 宿主现有 definitions/references/implementations |
 | process:cargo（可选） | 用户明确启用后的 offline、locked metadata |
 | agents（可选） | 用户选择 provider ID 后预填未发送任务 |
@@ -89,7 +90,7 @@ proc-macro2 1.0.107 的公开 extra::invalidate_current_thread_spans() 用于释
 
 ## 验证与已知限制
 
-实际执行 cargo check --locked 与 cargo clippy --locked --lib --test bridge_integration -- -D warnings，均通过。最终 cargo test --locked --lib --test bridge_integration 通过 25 项库测试和 21 项桥接集成测试，零失败；其中库测试包含 notes/store 及五项桥边界测试。测试通过公开 Views 管道和 SDK MockHost，而不是仅验证序列化辅助函数。关键覆盖：
+实际执行 cargo check --locked 与 cargo clippy --locked --lib --test bridge_integration -- -D warnings，均通过。最终 cargo test --locked --lib --test bridge_integration 通过 28 项库测试和 24 项桥接集成测试，零失败；其中库测试包含 notes/store 及五项桥边界测试。测试通过公开 Views 管道和 SDK MockHost，而不是仅验证序列化辅助函数。关键覆盖：
 
 - 项目绑定、无项目错误、真实源码/未保存内容、当前编辑器定位；
 - 追加笔记、重载恢复、保存拒绝不修改内存、修订冲突与刷新恢复；
@@ -104,3 +105,46 @@ proc-macro2 1.0.107 的公开 extra::invalidate_current_thread_spans() 用于释
 - 外部库授权拒绝、真实 mock fs 读取、解析、预览和项目内成果保存。
 
 MockHost 的 start_stream 只模拟进程句柄，不执行 on_process 注册的 Cargo 输出。因此 metadata 成功输出没有被伪报成 MockHost 验收：命令参数有独立测试，拒绝/降级走真实桥；外部库测试使用已解析图作为前置证据，再完整执行权限、文件读取、分析和消息路径。真实宿主 UI、真实语言服务器、真实模型端点的可用性仍需在用户相应环境与授权下确认；本报告不将 Mock 结果等同于这些集成已经运行。
+
+## 后续实现：独立窗口请求与单击源码定位
+
+本次跟进在 Atlas 的 `feat/atlas-v1` 既有提交 `bbc663c` 上实现；没有修改、安装或重启宿主，没有调用真实模型。
+
+### 独立窗口公开接口
+
+网页发送 `{requestId,type:"set-window-mode",payload:{projectId,mode}}`，mode 只允许 `window` 或 `dockPinned`。桥通过锁定 SDK 的 `host::execute_command` 调用以下固定动作：
+
+| 模式 | 固定宿主动作 | 固定原始字符串参数 |
+| --- | --- | --- |
+| window | toolwindow.viewMode.window | plugin.treedeep.atlas.atlas |
+| dockPinned | toolwindow.viewMode.dockPinned | plugin.treedeep.atlas.atlas |
+
+`command`、`commandId`、`windowId`、`viewId`、`target` 等覆盖字段被拒绝。入口沿用项目绑定；无项目、跨项目、不支持的模式均不得触发宿主动作。命令面板同时提供 `open-window` 和 `dock-window` 两条 Atlas 命令。新增权限 `ide.commands` 为可选，拒绝时说明如何在宿主插件权限中授权，不绕过宿主授权流程。
+
+成功响应是 `{projectId,mode,status:"requested",message}`，只表示宿主命令请求返回。它不包含 `opened:true`，也不把模式写成已经生效的工作区状态。公开 API 没有工具窗口创建成功事件、当前模式查询或动作列表接口；`capabilities.windowModeRequests` 仅表示 Atlas 已接通这一请求协议，`windowModeStatus:"host-command-required"` 明确实际宿主能力须以命令结果为准；不提供已确认宿主支持独立窗口的布尔字段。窗口创建由宿主完成，宿主还可能因系统窗口创建失败而恢复停靠。
+
+### 源码证据与当前安装包限制
+
+本机宿主源码根为 `/Volumes/T-DATA/RustProjects/openide_plugins/openidea`。只读检查时工作树干净，HEAD 为 `8d41da84d`。真正独立工具窗口来自 `8899d27d4`（#9165），缩放修复为 `4e48f9038`（#9305）；Cargo、package.json 和 Tauri 配置仍标作 0.1.59，因此应用版本字符串本身不能证明该功能已包含。
+
+证据链如下：
+
+- `src/features/plugins/views/viewStore.ts` 的 `pluginToolWindowId` 与 `viewWindows.tsx` 的未分组视图注册确定了 Atlas 的固定目标。
+- `src/workbench/toolwindows/actions.ts` 注册 `toolwindow.viewMode.window` 和 `dockPinned`，以字符串参数选择工具窗口。
+- `src/features/plugins/runtimeUi.tsx` 的 `answerCommand` 原样传递参数；未知动作返回 `notFound`。
+- `src/workbench/toolwindows/DetachedToolWindow.tsx` 将现有面板移入宿主创建的 `tool-window.html`。
+- `src-tauri/src/windows.rs` 的 `project_popup` 限定同源演示页面并创建原生 `WebviewWindow`；`window` 模式不是内部 tab、放大或编辑区浮层。
+
+锁定 SDK 对应的发布提交 `d63a0b9` 已有公开 `execute_command`，不需要升级 SDK。但该提交的工具窗口动作只有 dockPinned、dockUnpinned、undock，没有 window。旧版 `runtimeUi.tsx:answerCommand` 确实检查 `getAction` 并返回 `notFound`；旧版 `crates/ide-host/src/plugins/api.rs` 等待回执，将 `CommandAnswer::NotFound` 转为 `HostError::NotFound`。因此桥可以准确映射为 `WINDOW_MODE_UNAVAILABLE`，不会把未知动作当成功，也不会自动替换成 undock 或 maximize。
+
+实际运行进程来自 `/Applications/OpenIDEA.app/Contents/MacOS/openidea`，Info.plist 的版本与构建号均为 0.1.59。限定的二进制常量检查找到了旧的 `cannot create window`，没有新独立窗口路径的 `tool-window.html` 或 `cannot detach tool window`；包内也没有散装前端 JS/HTML 可直接检查。结合发布提交行为，当前安装包不能被视为已经具备独立窗口。此次没有在原生宿主里实测创建窗口，MockHost 成功也不代表已安装包支持。
+
+宿主已有的本机构建入口是 `pnpm tauri build --bundles app`，经 `scripts/tauri.ts` 转官方 CLI；beforeBuildCommand 为 `pnpm build`。这只是核实后的候选构建方案，本次没有执行。仓库中未发现 target/dist，环境 CARGO_TARGET_DIR 指向 `/Volumes/T-DATA/RustProjects/Leeway-build/cargo-target`，检查其 release/debug 与 aarch64-apple-darwin 对应标准路径也未发现可直接使用的 openidea 或 OpenIDEA.app。未来构建或安装由主控按用户授权另行决定。
+
+### 精确源码定位
+
+`open-source` 继续要求当前 projectId 和 expectedSnapshotId，并重新读取文本校验整个文件内容 hash。项目外或标记为 external 的节点在任何原生跳转前返回 PREVIEW_ONLY；即使 external 标记损坏，路径边界也独立生效。
+
+函数、方法、模块、结构体、枚举、trait、union、类型、常量和命名宏使用对应 AST 声明的标识符位置，跳过文档/属性/可见性路径中的同名词。位置按 0-based、UTF-16 坐标交给正式 `host::open_location`，与宿主 `openLocation` 对接编辑器的方式一致。没有命名声明的文件、目标或控制流节点保留已校验源码范围起点。未保存内容优先参与定位，语法 AST 释放后仍清理 Span 映射。
+
+新增三项桥接回归覆盖权限拒绝、固定命令/目标、不支持模式、跨项目、无项目、未知宿主动作、无替代动作以及普通函数/方法/raw 标识符、中文与 emoji 的 UTF-16 坐标、同名属性、无事件时的实时 hash 拒收和未保存位置。外部库边界测试还增加了 external 标记损坏时的路径防线验证。本轮 `cargo test --locked --lib --test bridge_integration` 通过 28 项库测试和 24 项桥接集成测试。

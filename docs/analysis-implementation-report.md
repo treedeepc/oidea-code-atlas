@@ -76,3 +76,35 @@ SourceAnchor.symbol 使用完整限定名，并区分 trait/inherent impl、不�
 3. 清单缺失保护新增在 load 后，save 的 previous=None、revision=0 路径仍需同样保护或显式恢复协议；复读时已反馈主控继续处理。
 
 固定 bucket + 内容哈希记录路径、冲突导入副本与幂等处理、失败清单提交保留既有记录这些路径，未发现新的覆盖或来源串线问题。最终存储回归结果以主控记录为准。
+
+
+## 2026-12-11 依赖来源与函数调用修复
+
+本轮针对“外部依赖都从项目根出发”与“展开文件后看不到函数调用”的实际图反馈作如下修正：
+
+- 外部 package 不再设置项目根为 parent，因而不会再生成错误的 project → external confirmed contains。外包仍是图节点，并保留真实声明、锁文件及源码使用关系；外包内部结构归属不受这项规则影响。
+- 无 Cargo metadata 时读取每个 Cargo.lock 条目自身的 dependencies，建立包 → 包的 locks-dependency。边保持 candidate，条件包含 resolution=lockfile、activation=unknown；这只表示锁文件记录，不代表当前平台和 features 的激活结果。
+- 同一个工作区锁文件中，无 source 的自身/成员包条目只有在名称、版本与工作区归属能唯一对应时才复用本地 package，避免再生成一个“外部自身包”。依赖 selector 按名称、可选精确版本及可选完整 source 筛选；候选不唯一就记录 lock-dependency-unresolved，不猜测来源。
+- 声明依赖仅能关联到其 owner 自身锁记录中的唯一兼容包条目。关联依然为 candidate，带 declaration-match=unique-owner-lock-entry；复杂版本范围或多来源歧义保留未解析声明节点。没有自行补一套 Cargo semver/feature 求解器。
+- 外包未展开时，明确依赖别名对应的 calls、uses-type、references 可以落到外部包边界，from 仍为真正的函数、类型、模块或文件。条件标注 target-scope=external-package、symbol-resolution=unverified，证据说明具体符号和运行时派发尚未验证；不将包边界称为已解析外部函数。
+- 支持清单重命名、模块级 use 别名和 extern crate 引用。局部变量/参数遮蔽、同名本地模块以及指向本地模块的显式导入不会被改画为外包调用。仅出现在锁文件中的传递依赖不会自动进入源码可引用的依赖命名空间。
+
+### 关系预算修正
+
+实测旧缓存中 tests/analysis_engine.rs 已有结构节点，却没有任何非 contains 关系；pending-relation-byte-limit 和图预算均已触发，导致后处理的文件被前面的长源码片段挤出。
+
+本轮将关系 SourceAnchor 的预览压至 256 字节，节点预览仍最多 2048 字节。原始 range、完整文件 content_hash、snapshot、package 和版本字段保留。待解析关系沿用总约 4 MiB 上限，但按输入 Rust 文件分配配额。文件内 calls / implements / uses-type / references 各保留 60% / 10% / 15% / 15% 的字节份额，暂未使用的份额可借用，后续类别出现时可以收回；同类别中让尚缺证据的来源节点替换占有较多配额的节点。输出阶段按 calls 每轮 3 条、其它类别每轮各 1 条加权轮转，每类内部再按文件、来源节点轮转，不再依次耗尽第一个类别/文件/函数的全部关系。
+
+节点 2.5 MiB、关系 1 MiB、最终紧凑/格式化 JSON 4/8 MiB 的上限未提高。配额导致的丢弃和替换继续统计 pending-relation-byte-limit，并明确 coverage.truncated；关系缺失仍表示 unknown。该策略保护后续文件的基本可读性，不承诺在有界图中保留每一次调用。
+
+### 本轮验证
+
+- cargo test --locked --test analysis_engine：最后一轮 22 passed、0 failed，测试耗时 4.97 秒；其中原 16 项回归全部保持通过。
+- 新增回归分别覆盖真实 caller → 外包和 direct → middle → cfg-if 锁链、本地自身包不重复、锁文件多来源精确 selector 与歧义、同文件/跨模块函数与导入重命名调用。
+- 预算回归在首文件放入 2400 个带较长中文参数的调用，同文件末尾另放调用者，并再放 8 个后续模块文件；逐一断言末尾/后续调用者仍有 calls，截断标记为真，图保持 4/8 MiB 上限，边预览 UTF-8 安全且全文哈希不变。
+- 另以同一文件 1800 个调用实际触发最终关系预算，再放置 trait 实现、类型使用和 use 引用，验证加权轮转后四类关系均保留。此回归防止 calls 优先策略退化为独占全部图预算。
+- Git URL 与 branch/tag/rev 的非空选择器集合必须与锁文件完全匹配，不能把变更来源的新声明绑定到旧锁包。自定义 registry 名称缺少 URL 映射时保留声明身份；对应正反例已回归。
+- 第一轮 20 项之后的 analysis clippy 已通过；后续类别/来源小修的最终 all-targets clippy 与全量构建统一交主控执行。
+- 本项目真实图 smoke、全量测试、WASM 和界面联调由主控统一执行，避免在并行工作区重复改动构建与缓存。
+
+函数体内 use 的完整词法作用域、glob/re-export 链、复杂方法接收者与动态派发仍保守标 unknown。与本轮新增源码调用边相比，锁文件边是独立证据层；前端折叠展示可投影到可见祖先，但应保留原始 from/to 和证据，不补造项目根调用。

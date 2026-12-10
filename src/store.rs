@@ -584,6 +584,28 @@ fn validate_workspace(data: &WorkspaceData) -> Result<(), String> {
     if !data.view.zoom.is_finite() || !data.view.pan_x.is_finite() || !data.view.pan_y.is_finite() {
         return Err("地图视图坐标无效".into());
     }
+    // 手动位置属于视图状态，不改节点来源；拒绝异常值，避免载入后产生无界画布。
+    if data.view.node_positions.len() > MAX_NODE_POSITIONS
+        || data.view.node_positions.iter().any(|(id, position)| {
+            id.is_empty()
+                || id.len() > 256
+                || !position.x.is_finite()
+                || !position.y.is_finite()
+                || position.x.abs() > MAX_NODE_COORDINATE
+                || position.y.abs() > MAX_NODE_COORDINATE
+        })
+    {
+        return Err("地图手动节点位置无效：标识、数量或坐标超出范围".into());
+    }
+    // 界面可以暂时响应式收窄，但持久化的偏好必须可用，不能使布局越界或消失。
+    let panels = &data.view.panel_widths;
+    if !panels.navigation.is_finite()
+        || !panels.inspector.is_finite()
+        || !(NAVIGATION_MIN_WIDTH..=NAVIGATION_MAX_WIDTH).contains(&panels.navigation)
+        || !(INSPECTOR_MIN_WIDTH..=INSPECTOR_MAX_WIDTH).contains(&panels.inspector)
+    {
+        return Err("侧栏宽度无效：导航需为 220–440，详情需为 300–720 像素".into());
+    }
     // 总量也有界，避免大量合法小记录组合后耗尽 WASM 内存或消息体。
     json(data)?;
     Ok(())
@@ -659,6 +681,174 @@ mod tests {
         assert!(fs.entries.borrow()[".atlas/.gitignore"].contains("*"));
         assert!(fs.entries.borrow().keys().all(|p| p.starts_with(".atlas/")));
     }
+    #[test]
+    fn manual_layout_round_trip_and_reset_preserves_reading_data() {
+        let fs = Memory::default();
+        let store = AtlasStore::new(&fs, "/project");
+        let mut data = with_note(&store);
+        data.view.panel_widths = PanelWidths {
+            navigation: 420.5,
+            inspector: 680.25,
+        };
+        data.view.selected_node = Some("node-parse".into());
+        data.view.filters = vec!["layout:compact-v2".into(), "kind:function".into()];
+        data.view.path = vec!["node-parse".into()];
+        data.view.node_positions.insert(
+            "node-parse".into(),
+            NodePosition {
+                x: -120.5,
+                y: 840.25,
+            },
+        );
+        store.save(&mut data, 0).unwrap();
+        let mut restored = store.load().unwrap();
+        assert_eq!(restored.view.node_positions, data.view.node_positions);
+        assert_eq!(restored.view.panel_widths, data.view.panel_widths);
+        let original_notes = serde_json::to_value(&restored.notes).unwrap();
+        // 格式化仅移除人工坐标，已经保存的笔记、选择和阅读路径不发生改变。
+        restored.view.node_positions.clear();
+        store.save(&mut restored, 1).unwrap();
+        let formatted = store.load().unwrap();
+        assert!(formatted.view.node_positions.is_empty());
+        assert_eq!(formatted.view.panel_widths, data.view.panel_widths);
+        assert_eq!(formatted.view.selected_node, data.view.selected_node);
+        assert_eq!(formatted.view.filters, data.view.filters);
+        assert_eq!(formatted.view.path, data.view.path);
+        assert_eq!(
+            serde_json::to_value(&formatted.notes).unwrap(),
+            original_notes
+        );
+    }
+
+    #[test]
+    fn legacy_manifest_without_layout_preferences_loads_without_migration() {
+        let fs = Memory::default();
+        let store = AtlasStore::new(&fs, "/project");
+        let mut data = with_note(&store);
+        data.view.query = "parse".into();
+        store.save(&mut data, 0).unwrap();
+        let mut manifest: Manifest = serde_json::from_str(&fs.entries.borrow()[MANIFEST]).unwrap();
+        let mut old_view: serde_json::Value =
+            serde_json::from_str(&fs.entries.borrow()[&manifest.view.path]).unwrap();
+        old_view.as_object_mut().unwrap().remove("nodePositions");
+        old_view.as_object_mut().unwrap().remove("panelWidths");
+        let old_text = json(&old_view).unwrap();
+        let sha256 = content_hash(&old_text);
+        let path = format!(".atlas/local/{sha256}.json");
+        manifest.view = RecordRef {
+            path: path.clone(),
+            sha256,
+        };
+        fs.entries.borrow_mut().insert(path, old_text);
+        fs.entries
+            .borrow_mut()
+            .insert(MANIFEST.into(), json(&manifest).unwrap());
+        let restored = store.load().unwrap();
+        assert!(restored.view.node_positions.is_empty());
+        assert_eq!(restored.view.panel_widths, PanelWidths::default());
+        assert_eq!(restored.view.query, "parse");
+        assert_eq!(restored.notes[0].revisions[0].body, "保留证据");
+        assert_eq!(restored.revision, 1);
+    }
+
+    #[test]
+    fn invalid_manual_coordinates_cannot_change_committed_workspace() {
+        let fs = Memory::default();
+        let store = AtlasStore::new(&fs, "/project");
+        let mut data = with_note(&store);
+        store.save(&mut data, 0).unwrap();
+        let committed = fs.entries.borrow()[MANIFEST].clone();
+        for x in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            MAX_NODE_COORDINATE + 1.0,
+        ] {
+            let mut candidate = data.clone();
+            candidate
+                .view
+                .node_positions
+                .insert("node-parse".into(), NodePosition { x, y: 0.0 });
+            assert!(
+                store
+                    .save(&mut candidate, 1)
+                    .unwrap_err()
+                    .contains("节点位置")
+            );
+            assert_eq!(fs.entries.borrow()[MANIFEST], committed);
+        }
+        for id in [String::new(), "n".repeat(257)] {
+            let mut candidate = data.clone();
+            candidate
+                .view
+                .node_positions
+                .insert(id, NodePosition { x: 1.0, y: 2.0 });
+            assert!(
+                store
+                    .save(&mut candidate, 1)
+                    .unwrap_err()
+                    .contains("节点位置")
+            );
+        }
+        let mut candidate = data.clone();
+        for index in 0..=MAX_NODE_POSITIONS {
+            candidate
+                .view
+                .node_positions
+                .insert(format!("node-{index}"), NodePosition::default());
+        }
+        assert!(
+            store
+                .save(&mut candidate, 1)
+                .unwrap_err()
+                .contains("节点位置")
+        );
+        assert_eq!(fs.entries.borrow()[MANIFEST], committed);
+        assert_eq!(store.load().unwrap().notes[0].revisions[0].body, "保留证据");
+    }
+
+    #[test]
+    fn panel_width_bounds_reject_invalid_preferences_before_manifest_commit() {
+        let fs = Memory::default();
+        let store = AtlasStore::new(&fs, "/project");
+        let mut data = with_note(&store);
+        // 有效边界可以往返；异常偏好不能改变此前提交的记录或版本。
+        data.view.panel_widths = PanelWidths {
+            navigation: NAVIGATION_MIN_WIDTH,
+            inspector: INSPECTOR_MAX_WIDTH,
+        };
+        store.save(&mut data, 0).unwrap();
+        assert_eq!(
+            store.load().unwrap().view.panel_widths,
+            data.view.panel_widths
+        );
+        let committed = fs.entries.borrow()[MANIFEST].clone();
+        for (navigation, inspector) in [
+            (f64::NAN, 380.0),
+            (f64::INFINITY, 380.0),
+            (NAVIGATION_MIN_WIDTH - 0.1, 380.0),
+            (NAVIGATION_MAX_WIDTH + 0.1, 380.0),
+            (260.0, f64::NAN),
+            (260.0, f64::NEG_INFINITY),
+            (260.0, INSPECTOR_MIN_WIDTH - 0.1),
+            (260.0, INSPECTOR_MAX_WIDTH + 0.1),
+        ] {
+            let mut candidate = data.clone();
+            candidate.view.panel_widths = PanelWidths {
+                navigation,
+                inspector,
+            };
+            assert!(
+                store
+                    .save(&mut candidate, 1)
+                    .unwrap_err()
+                    .contains("侧栏宽度")
+            );
+            assert_eq!(fs.entries.borrow()[MANIFEST], committed);
+        }
+        assert_eq!(store.load().unwrap().notes[0].revisions[0].body, "保留证据");
+    }
+
     #[test]
     fn stale_save_cannot_overwrite_new_revision() {
         let fs = Memory::default();

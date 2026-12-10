@@ -27,13 +27,16 @@
 
     <div class="navigation-row">
       <nav class="workspace-tabs" aria-label="阅读工作区">
-        <button class="workspace-tab active" data-tab="overview" aria-current="page"><span class="nav-index">01</span>总览</button>
-        <button class="workspace-tab" data-tab="map"><span class="nav-index">02</span>地图探索</button>
-        <button class="workspace-tab" data-tab="records"><span class="nav-index">03</span>阅读记录<span class="count" id="records-count">0</span></button>
+        <button class="workspace-tab active" data-tab="overview" aria-current="page">总览</button>
+        <button class="workspace-tab" data-tab="map">地图探索</button>
+        <button class="workspace-tab" data-tab="records">阅读记录<span class="count" id="records-count">0</span></button>
       </nav>
       <div class="navigation-actions">
-        <button class="text-button" id="save-view" title="将当前选择、图视角与阅读路径保存到项目">保存视图</button>
+        <button class="text-button" id="save-view" title="将当前选择、手工节点位置、图视角与阅读路径保存到项目">保存视图</button>
         <button class="text-button" id="restore-view" title="恢复上次保存的视图">恢复</button>
+        <span class="separator"></span>
+        <button class="text-button" id="open-window" disabled>独立窗口</button>
+        <button class="text-button" id="dock-window" disabled>停靠窗口</button>
         <span class="separator"></span>
         <button class="text-button" id="import-open">导入</button>
         <button class="text-button" id="export">导出</button>
@@ -44,7 +47,7 @@
 
     <main class="workspace">
       <section id="overview-panel" class="page-panel overview-panel" aria-label="项目总览">
-        <div class="section-heading"><div><span class="eyebrow">PROJECT ATLAS</span><h1>理解结构，再深入源码。</h1><p id="overview-intro">从当前 Rust 项目建立可追溯的阅读地图。</p></div><span class="snapshot-chip" id="overview-snapshot">尚未分析</span></div>
+        <div class="section-heading"><div><h1>项目总览</h1><p id="overview-intro">从当前 Rust 项目建立可追溯的阅读地图。</p></div><span class="snapshot-chip" id="overview-snapshot">尚未分析</span></div>
         <div id="empty-overview" class="empty-overview">
           <div class="empty-map-glyph" aria-hidden="true"><svg viewBox="0 0 160 120"><path d="m22 85 38-64 39 64Zm38-64 41 7 37 65-39-8M22 85l40 20 37-20m-39-64 2 84m0 0 39-77" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="60" cy="21" r="4"/><circle cx="62" cy="105" r="4"/><circle cx="138" cy="93" r="4"/></svg></div>
           <h2>从第一张源码地图开始</h2>
@@ -61,7 +64,7 @@
               <section class="surface coverage-surface"><div class="surface-heading"><h2>分析边界</h2><span id="coverage-badge" class="badge"></span></div><div id="coverage-detail"></div></section>
             </div>
           </div>
-          <section class="surface continuation"><div><span class="eyebrow">CONTINUE READING</span><h2>让理解留在项目里</h2><p id="continuation-copy">沿地图挑选节点，记录问题、证据与待验证的想法。</p></div><button class="button" data-go="records">打开阅读记录 →</button></section>
+          <section class="surface continuation"><div><h2>继续阅读</h2><p id="continuation-copy">沿地图挑选节点，记录问题、证据与待验证的想法。</p></div><button class="button" data-go="records">打开阅读记录 →</button></section>
         </div>
       </section>
 
@@ -69,27 +72,34 @@
         <div class="map-commandbar">
           <div class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="node-search" type="search" placeholder="搜索符号、包或路径…" aria-label="搜索符号、包或路径" autocomplete="off"><kbd>/</kbd></div>
           <label class="compact-field"><span class="sr-only">节点类型</span><select id="kind-filter"><option value="all">全部节点</option><option value="entry">入口</option><option value="package">包</option><option value="module">模块 / 文件</option><option value="function">函数 / 方法</option><option value="type">类型 / 实现</option><option value="macro">宏</option></select></label>
-          <label class="compact-field"><span class="sr-only">关系类型</span><select id="edge-filter"><option value="all">全部关系</option><option value="contains">结构包含</option><option value="calls">调用</option><option value="references">引用</option><option value="implements">实现</option><option value="declares-dependency">声明依赖</option><option value="resolves-dependency">解析依赖</option><option value="uses-type">使用类型</option></select></label>
+          <label class="compact-field"><span class="sr-only">关系类型</span><select id="edge-filter"><option value="all">全部关系</option><option value="contains">结构包含</option><option value="calls">调用</option><option value="references">引用</option><option value="implements">实现</option><option value="declares-dependency">声明依赖</option><option value="resolves-dependency">解析依赖</option><option value="locks-dependency">锁文件依赖</option><option value="uses-type">使用类型</option></select></label>
           <label class="check compact-check"><input id="show-candidates" type="checkbox" checked><span>候选关系</span></label>
           <label class="check compact-check" title="大型图默认收起部分跨包连线，选中节点可查看对应关系"><input id="show-all-edges" type="checkbox"><span>全部连线</span></label>
         </div>
         <div class="map-subbar">
           <div class="breadcrumbs" id="breadcrumbs"><span>项目地图</span></div>
-          <div class="map-subbar-actions"><button class="text-button" id="focus-back" disabled>← 返回</button><button class="text-button" id="reset-map">重置视角</button><button class="text-button" id="show-hidden" hidden>恢复隐藏</button><button class="text-button" id="toggle-node-list" aria-expanded="true">节点列表</button></div>
+          <div class="map-subbar-actions"><button class="text-button" id="focus-back" disabled>返回</button><button class="text-button" id="reset-map">重置视角</button><button class="text-button" id="format-map" title="清除手工位置、恢复自动布局并适应画布；保留选择、筛选与阅读路径">格式化</button><button class="text-button" id="show-hidden" hidden>恢复隐藏</button><button class="text-button" id="toggle-node-list" aria-expanded="true">源码导航</button></div>
         </div>
         <div class="map-workspace">
-          <aside class="node-sidebar" id="node-sidebar" aria-label="节点列表">
-            <div class="sidebar-heading"><span>可见节点</span><span id="node-count" class="subtle">0</span></div>
-            <div class="node-list" id="node-list" role="list" aria-label="与地图等价的节点列表"></div>
-            <div class="sidebar-footer"><span class="legend-dot workspace-dot"></span>工作区<span class="legend-dot external-dot"></span>外部依赖</div>
+          <aside class="node-sidebar" id="node-sidebar" aria-label="源码导航">
+            <div class="sidebar-heading"><div><strong>源码导航</strong><span>跟随当前地图范围</span></div><span id="node-count" class="count">0</span></div>
+            <div class="node-list" id="node-list" role="group" aria-label="按源码层级与依赖分组的节点导航"></div>
+            <div class="sidebar-footer">单击查看源码 · 箭头展开下一层</div>
           </aside>
+          <div class="panel-splitter" id="navigation-splitter" role="separator" aria-label="调整源码导航宽度" aria-orientation="vertical" tabindex="0" title="拖动调整源码导航宽度；双击恢复默认"></div>
           <div class="graph-column">
-            <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
-              <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="currentColor"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
-              <div class="graph-empty" id="graph-empty"><span class="eyebrow">SOURCE MAP</span><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>
-              <div class="graph-info" id="graph-info"></div>
-              <div class="graph-hint">双指平移 · 捏合缩放 · <kbd>0</kbd> 适应</div>
-              <div class="graph-zoom"><button aria-label="缩小地图" id="zoom-out">−</button><span id="zoom-label">100%</span><button aria-label="放大地图" id="zoom-in">＋</button><button id="zoom-fit" aria-label="适应地图大小" title="适应地图 · 0">⊡</button></div>
+            <div class="graph-statusbar">
+              <div class="graph-info" id="graph-info" role="status"></div>
+              <div class="graph-legend" aria-label="关系图例"><span><i class="structure" aria-hidden="true"></i>结构</span><span><i class="call" aria-hidden="true"></i>调用 → 被调</span><span><i class="dependency" aria-hidden="true"></i>依赖</span><span><i class="candidate" aria-hidden="true"></i>候选关系</span></div>
+              <div class="edge-selection" id="edge-selection" hidden><span id="edge-selection-text"></span><button class="text-button" id="clear-edge-selection" aria-label="取消连线选择">取消选择</button></div>
+            </div>
+            <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击工作区源码节点可在编辑器定位。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
+              <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
+              <div class="graph-empty" id="graph-empty"><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>
+            </div>
+            <div class="graph-navigation">
+              <div class="graph-hint">拖动节点 · 双指平移 · 捏合缩放</div>
+              <div class="graph-zoom"><button aria-label="缩小地图" id="zoom-out">−</button><span id="zoom-label">100%</span><button aria-label="放大地图" id="zoom-in">＋</button><button id="zoom-fit" aria-label="适应地图大小" title="适应地图 · 0"></button></div>
             </div>
             <div class="selection-actions" id="selection-actions">
               <span id="selected-label" class="selected-label">选择节点以查看源码</span>
@@ -107,8 +117,9 @@
               <p class="help-text">逐步高亮的是源码节点与静态关系；候选调用不代表真实运行轨迹。</p>
             </details>
           </div>
+          <div class="panel-splitter" id="inspector-splitter" role="separator" aria-label="调整阅读面板宽度" aria-orientation="vertical" tabindex="0" title="拖动调整阅读面板宽度；双击恢复默认"></div>
           <aside class="inspector" id="inspector" aria-label="节点阅读面板">
-            <div class="inspector-header"><div><span id="inspector-kind" class="eyebrow">SOURCE READER</span><h2 id="inspector-title">选一个节点，开始阅读。</h2></div><button id="open-source" class="icon-button" title="在宿主编辑器中打开源码" aria-label="在宿主编辑器中打开源码" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6-9 9M10 5H5v14h14v-5"/></svg></button></div>
+            <div class="inspector-header"><div><span id="inspector-kind" class="eyebrow">源码阅读</span><h2 id="inspector-title">选一个节点，开始阅读。</h2></div><button id="open-source" class="icon-button" title="在宿主编辑器中打开源码" aria-label="在宿主编辑器中打开源码" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6-9 9M10 5H5v14h14v-5"/></svg></button></div>
             <div id="source-anchor" class="source-anchor" hidden></div>
             <nav class="inspector-tabs" aria-label="节点内容"><button data-inspector="source" class="active" aria-selected="true">源码</button><button data-inspector="analysis" aria-selected="false">解读<span id="analysis-count" class="count">0</span></button><button data-inspector="notes" aria-selected="false">笔记<span id="note-count" class="count">0</span></button></nav>
             <div class="inspector-content">
@@ -117,7 +128,7 @@
                 <div id="source-content" hidden><div id="source-notice" class="inline-notice" hidden></div><pre class="signature" id="source-signature"></pre><div id="source-docs" class="source-docs"></div><div class="source-toolbar"><span id="source-file"></span><button class="text-button" id="source-wrap" aria-pressed="false">换行</button></div><div id="source-code" class="source-code" tabindex="0" aria-label="源码预览"></div><div id="source-conditions" class="tag-row"></div><details class="evidence-details"><summary>关系与证据<span id="evidence-count" class="count">0</span></summary><div id="evidence-list"></div></details><div class="semantic-actions"><span class="subtle">宿主语义补充</span><button class="text-button" data-semantic="definitions">定义</button><button class="text-button" data-semantic="references">引用</button><button class="text-button" data-semantic="implementations">实现</button></div></div>
               </section>
               <section id="analysis-panel" class="inspector-panel" hidden>
-                <div class="ai-compose"><div class="ai-heading"><strong>带着问题读源码</strong><button class="text-button" id="ai-settings">设置</button></div><p class="help-text" id="ai-backend-description">默认协作方式：宿主 Agent。请显式指定提供方。</p><label class="field"><span>解读方向</span><select id="ai-kind"><option value="explain">源码解读</option><option value="architecture">架构梳理</option><option value="pattern">模式分析</option><option value="learn">随读学习</option><option value="summary">阅读摘要</option><option value="flow">静态流程讲解</option></select></label><textarea id="ai-question" rows="3" placeholder="例如：这个模块如何处理错误？哪些结论仍需要验证？" aria-label="向 AI 提出的问题"></textarea><label class="check"><input type="checkbox" id="ai-use-path"><span>将当前阅读路径作为上下文</span></label><button class="button primary full-width" id="ai-send">预填宿主 Agent</button><p class="help-text">仅发送所选节点与局部证据。AI 解读单独标识，结果回写后才会成为项目记录。</p></div>
+                <div class="ai-compose"><div class="ai-heading"><strong>带着问题读源码</strong><button class="text-button" id="ai-settings">设置</button></div><p class="help-text" id="ai-backend-description">将所选代码和问题带入新任务，请在 IDE 中确认后发送。</p><label class="field"><span>解读方向</span><select id="ai-kind"><option value="explain">源码解读</option><option value="architecture">架构梳理</option><option value="pattern">模式分析</option><option value="learn">随读学习</option><option value="summary">阅读摘要</option><option value="flow">静态流程讲解</option></select></label><textarea id="ai-question" rows="3" placeholder="例如：这个模块如何处理错误？哪些结论仍需要验证？" aria-label="向 AI 提出的问题"></textarea><label class="check"><input type="checkbox" id="ai-use-path"><span>将当前阅读路径作为上下文</span></label><button class="button primary full-width" id="ai-send">AI 解读</button><p class="help-text">仅发送所选节点与局部证据。AI 解读单独标识，结果回写后才会成为项目记录。</p></div>
                 <div id="ai-request-list" class="request-list" aria-live="polite"></div>
                 <div id="analysis-list" class="analysis-list"></div>
               </section>
@@ -141,12 +152,12 @@
       </section>
 
       <section id="records-panel" class="page-panel records-panel" aria-label="阅读记录" hidden>
-        <div class="section-heading"><div><span class="eyebrow">READING JOURNAL</span><h1>把读过的线索连起来。</h1><p>记录问题、证据、候选修改与验证计划，回到源码时继续上次的思考。</p></div><button class="button primary" id="new-reading">＋新阅读记录</button></div>
+        <div class="section-heading"><div><h1>阅读记录</h1><p>记录问题、证据、候选修改与验证计划，回到源码时继续上次的思考。</p></div><button class="button primary" id="new-reading">＋新阅读记录</button></div>
         <div class="journal-workspace">
           <aside class="journal-list surface"><div class="surface-heading"><h2>阅读摘要</h2><span id="reading-count" class="count">0</span></div><div id="reading-list"></div><div class="surface-heading notes-heading"><h2>全部笔记</h2><span id="all-note-count" class="count">0</span></div><div id="all-note-list"></div></aside>
           <div class="journal-editor surface">
             <form id="reading-form" autocomplete="off">
-              <div class="editor-heading"><span class="eyebrow">READING SUMMARY</span><span id="reading-dirty" class="draft-state">新记录</span></div>
+              <div class="editor-heading"><span class="eyebrow">阅读摘要</span><span id="reading-dirty" class="draft-state">新记录</span></div>
               <input id="reading-title" class="title-input" aria-label="阅读记录标题" placeholder="这次阅读，想弄清什么？" maxlength="240">
               <label class="field"><span>核心问题</span><textarea id="reading-question" rows="2" placeholder="描述这次阅读的出发点。"></textarea></label>
               <label class="field"><span>阅读摘要</span><textarea id="reading-summary" rows="6" placeholder="已经理解了哪些事实？用自己的话整理，保留需要回看的证据。"></textarea></label>
@@ -164,10 +175,15 @@
 
   <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
-      <div class="dialog-heading"><div><span class="eyebrow">WORKSPACE SETTINGS</span><h2 id="settings-title">分析与 AI</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭设置">×</button></div>
-      <p class="help-text">配置属于当前项目。模型密钥由宿主秘密服务保存。</p>
-      <label class="field"><span>AI 后端</span><select id="config-mode"><option value="host-agent">宿主 Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
-      <div id="host-config"><label class="field"><span>宿主提供方 ID</span><input id="config-provider" placeholder="填写在宿主中配置的 provider ID" autocomplete="off"></label><p class="inline-notice">Atlas 只预填宿主会话。需要 Agent 使用 Atlas 工具回写，界面才会显示完成；不会自动选择提供方或执行会话。</p></div>
+      <div class="dialog-heading"><div><h2 id="settings-title">分析与 AI</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭设置">×</button></div>
+      <p class="help-text">配置属于当前项目。IDE Agent 使用 IDE 中的配置；独立 API 的密钥由宿主秘密服务保存。</p>
+      <label class="field"><span>AI 后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
+      <div id="host-config">
+        <label class="field"><span>宿主提供方 ID</span><input id="config-provider" list="builtin-agent-providers" placeholder="选择内置 Agent 或填写自定义 provider ID" aria-describedby="provider-help" autocomplete="off"></label>
+        <datalist id="builtin-agent-providers"><option value="claude" label="Claude Code"></option><option value="codex" label="Codex"></option><option value="deepseek-harness" label="DeepSeek Harness"></option><option value="opencode" label="OpenCode"></option><option value="hermes" label="Hermes Agent"></option></datalist>
+        <p id="provider-help" class="help-text">内置选项；自定义 Agent 可填写 ID。此列表不表示 Agent 已安装或已登录。</p>
+        <p class="inline-notice">使用 IDE 已配置的 Agent，无需另填 API key。将所选代码和问题带入新任务，请在 IDE 中确认后发送；分析结果回写后会显示在 Atlas。</p>
+      </div>
       <div id="api-config" hidden><label class="field"><span>Chat Completions 地址</span><input id="config-endpoint" type="url" placeholder="https://your-provider.example/v1/chat/completions"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><label class="field"><span>密钥名称</span><input id="config-secret-name" placeholder="atlas-model-key" autocomplete="off"></label><div class="secret-row"><label class="field"><span>设置 / 更新密钥</span><input type="password" id="config-secret-value" placeholder="密钥不会写入项目文件" autocomplete="new-password"></label><button type="button" id="set-secret" class="button small">存入宿主</button></div><p class="help-text">先保存地址、模型与密钥名称，再单独存入密钥。网络与秘密服务能力仍以实际授权为准。</p></div>
       <div id="disabled-config" class="inline-notice" hidden>本项目关闭 AI。源码地图、笔记与阅读记录仍可使用。</div>
       <details class="analysis-config"><summary>分析范围</summary><label class="check"><input type="checkbox" id="config-metadata"><span>显式启用 Cargo metadata</span></label><p class="help-text">启用后，宿主可在项目内运行离线、锁定依赖的 Cargo metadata。缺少工具链或权限时保留清单模式。</p><div class="two-fields"><label class="field"><span>最多分析文件</span><input id="config-max-files" type="number" min="1" max="4000"></label><label class="field"><span>最多图节点</span><input id="config-max-nodes" type="number" min="10" max="20000"></label></div></details>
@@ -175,9 +191,9 @@
     </form>
   </dialog>
 
-  <dialog id="migration-dialog" class="migration-dialog" aria-labelledby="migration-title"><div class="dialog-heading"><div><span class="eyebrow">EXPLICIT VERSION BINDING</span><h2 id="migration-title">将笔记关联到当前版本？</h2></div><button class="icon-button" data-close-dialog aria-label="关闭版本关联">×</button></div><p>旧版本绑定与正文修订会保留。请先核对包来源、源码哈希和内容，确认当前版本仍适用。</p><div class="migration-comparison"><section><span class="eyebrow">已有绑定</span><p id="migration-from"></p></section><section><span class="eyebrow">新增绑定</span><p id="migration-to"></p></section></div><p class="inline-notice">此操作只新增版本关联。编辑正文后，请另行保存修订。</p><div class="form-actions"><button class="button" data-close-dialog>返回核对</button><button class="button primary" id="confirm-migration">确认新增关联</button></div></dialog>
+  <dialog id="migration-dialog" class="migration-dialog" aria-labelledby="migration-title"><div class="dialog-heading"><div><h2 id="migration-title">将笔记关联到当前版本？</h2></div><button class="icon-button" data-close-dialog aria-label="关闭版本关联">×</button></div><p>旧版本绑定与正文修订会保留。请先核对包来源、源码哈希和内容，确认当前版本仍适用。</p><div class="migration-comparison"><section><span class="eyebrow">已有绑定</span><p id="migration-from"></p></section><section><span class="eyebrow">新增绑定</span><p id="migration-to"></p></section></div><p class="inline-notice">此操作只新增版本关联。编辑正文后，请另行保存修订。</p><div class="form-actions"><button class="button" data-close-dialog>返回核对</button><button class="button primary" id="confirm-migration">确认新增关联</button></div></dialog>
 
-  <dialog id="import-dialog" class="import-dialog" aria-labelledby="import-title"><div class="dialog-heading"><div><span class="eyebrow">IMPORT READING DATA</span><h2 id="import-title">合并阅读成果</h2></div><button class="icon-button" data-close-dialog aria-label="关闭导入">×</button></div><p class="help-text">选择 Atlas 导出的 JSON，或粘贴完整内容。合并由后端检查来源和冲突，现有历史不会被静默覆盖。</p><button class="button" id="import-file">选择 JSON 文件</button><button class="text-button" id="import-clear">清空内容</button><textarea id="import-content" rows="9" spellcheck="false" placeholder="粘贴 Atlas JSON 导出内容" aria-label="Atlas 导入 JSON"></textarea><div class="form-actions"><span class="help-text" id="import-status"></span><button class="button primary" id="confirm-import">检查并合并</button></div></dialog>
+  <dialog id="import-dialog" class="import-dialog" aria-labelledby="import-title"><div class="dialog-heading"><div><h2 id="import-title">合并阅读成果</h2></div><button class="icon-button" data-close-dialog aria-label="关闭导入">×</button></div><p class="help-text">选择 Atlas 导出的 JSON，或粘贴完整内容。合并由后端检查来源和冲突，现有历史不会被静默覆盖。</p><button class="button" id="import-file">选择 JSON 文件</button><button class="text-button" id="import-clear">清空内容</button><textarea id="import-content" rows="9" spellcheck="false" placeholder="粘贴 Atlas JSON 导出内容" aria-label="Atlas 导入 JSON"></textarea><div class="form-actions"><span class="help-text" id="import-status"></span><button class="button primary" id="confirm-import">检查并合并</button></div></dialog>
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 </body>

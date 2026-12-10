@@ -1,8 +1,9 @@
 import {
-  NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, canUpdateRequest,
+  NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, snapshot,
   normalizeWorkspace, normalizeGraph, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent,
   visibleGraph, layoutGraph, shortestPath, findNode, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
+  positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
   viewForSave, restoreView, collectAnchors, validateBundle, RequestGate
 } from "./atlas-core.js";
@@ -19,11 +20,11 @@ let view = restoreView(null, null);
 let graphIndex = indexGraph(null);
 const ui = {
   tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true,
-  direction: null, focusHistory: [], detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null,
-  layout: null, visible: null, listOverride: null, flowIndex: -1, activeNoteId: null,
+  direction: null, focusHistory: [], detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
+  layout: null, visible: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), pending: new Set(), timers: new Map(), initialProject: null, commandSelection: null,
-  viewDirty: false, settingsDirty: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null
+  viewDirty: false, settingsDirty: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, bannerOwner: null
 };
 const now = () => new Date().toISOString();
 const uid = prefix => prefix + "-" + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
@@ -51,7 +52,53 @@ function button(value, className, action, title) {
   node.addEventListener("click", action);
   return node;
 }
-function showBanner(message, kind = "") {
+// 图标仅来自固定路径表，用户源码与名称始终通过 textContent 显示。
+const ICON_PATHS = {
+  code: ["M8 5 2 12l6 7m8-14 6 7-6 7M14 3l-4 18"],
+  file: ["M14 3H5v18h14V8l-5-5Z", "M14 3v5h5M8 12h8M8 16h5"],
+  package: ["m12 3 9 5v8l-9 5-9-5V8l9-5Z", "m3 8 9 5 9-5M12 13v8M7.5 5.5l9 5"],
+  project: ["M3 7h7l2 3h9v10H3V7Z", "M3 7V4h7l2 3h7v3"],
+  module: ["M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
+  function: ["M7 4H5v16h2M17 4h2v16h-2M9 12h6M12 9v6"],
+  target: ["M12 3v3M12 18v3M3 12h3M18 12h3", "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Z"],
+  type: ["M12 3 3 8v8l9 5 9-5V8l-9-5Z", "M3 8l9 5 9-5M12 13v8"],
+  macro: ["m13 2-8 12h6l-1 8 9-12h-6l1-8Z"],
+  chevron: ["m9 5 7 7-7 7"],
+  pin: ["M9 3h6l-1 6 4 4v2H6v-2l4-4-1-6ZM12 15v6"],
+  map: ["m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2V5Z", "M9 3v16M15 5v16"],
+  journal: ["M5 3h14v18H5zM8 7h8M8 11h8M8 15h5"],
+  overview: ["M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
+  save: ["M5 3h12l4 4v14H3V3h2Z", "M7 3v6h10V3M7 21v-8h10v8"],
+  restore: ["M3 4v6h6M4 9a8 8 0 1 1-1 7"],
+  window: ["M14 3h7v7M21 3 11 13", "M11 5H3v16h16v-8"],
+  dock: ["M3 3h18v18H3zM15 3v18M7 8l4 4-4 4"],
+  import: ["M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5"],
+  export: ["M12 16V4m-4 4 4-4 4 4M4 16v5h16v-5"],
+  format: ["M3 4h7v5H3zM14 4h7v5h-7zM3 15h7v5H3zM14 15h7v5h-7zM6 9v6M18 9v6"],
+  list: ["M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1"],
+  fit: ["M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6"],
+  back: ["m10 5-7 7 7 7M3 12h18"]
+};
+function icon(name, className = "") {
+  const svg = svgElement("svg", { class: "ui-icon " + className, viewBox: "0 0 24 24", "aria-hidden": "true" });
+  for (const d of ICON_PATHS[name] || ICON_PATHS.code) svg.append(svgElement("path", { d }));
+  return svg;
+}
+function nodeIcon(kind) {
+  return ({ project: "project", package: "package", target: "target", file: "file", module: "module",
+    function: "function", method: "function", macro: "macro", struct: "type", enum: "type", trait: "type",
+    impl: "type", type: "type", union: "type", constant: "code" })[kind] || "code";
+}
+function installActionIcons() {
+  const actions = { "save-view": "save", "restore-view": "restore", "open-window": "window", "dock-window": "dock",
+    "import-open": "import", export: "export", "focus-back": "back", "reset-map": "restore",
+    "format-map": "format", "toggle-node-list": "list" };
+  for (const [id, name] of Object.entries(actions)) $(id).prepend(icon(name));
+  for (const tab of $$(".workspace-tab")) tab.prepend(icon(tab.dataset.tab === "records" ? "journal" : tab.dataset.tab));
+  $("zoom-fit").replaceChildren(icon("fit"));
+}
+function showBanner(message, kind = "", owner = "generic") {
+  ui.bannerOwner = message ? owner : null;
   $("banner").hidden = !message;
   $("banner").className = "banner " + kind;
   $("banner-text").textContent = message;
@@ -62,6 +109,33 @@ function toast(message, kind = "") {
   ui.toastTimer = setTimeout(() => $("toast-region").replaceChildren(), kind === "error" ? 7000 : 4500);
 }
 function errorMessage(error) { return text(error?.message || error || "操作未完成"); }
+function recoverStaleSource(entry) {
+  // 错误仍可提示原保存失败，但过期上下文不能触发当前项目的新一轮分析。
+  if (entry?.snapshot && snapshot(state) && entry.snapshot !== snapshot(state)) return;
+  if (entry?.staleRecoverySelection || entry?.staleRecoveryRefresh) {
+    if (ui.staleRecovery) ui.staleRecovery.phase = "failed";
+    ui.sourceLoading = false;
+    ui.sourceError = "项目仍在更新，暂时无法取得当前源码。请稍后重新分析；未保存内容已保留。";
+    showBanner(ui.sourceError, "warning", "stale-source"); renderSource();
+    return;
+  }
+  const cutoff = ui.staleRecoveryCutoff;
+  if (entry && cutoff?.projectId === currentProject(state) && cutoff.root === state.projectRoot && entry.startedAt <= cutoff.at) return;
+  if (ui.staleRecovery?.projectId === currentProject(state) && ui.staleRecovery.phase === "refreshing") return;
+  ui.staleRecovery = { projectId: currentProject(state), root: state.projectRoot,
+    cause: entry?.type || "select-node", phase: "refreshing", requestId: null };
+  ui.sourceLoading = false; ui.sourceError = "";
+  showBanner("项目源码有更新，正在重新分析地图。已保留未保存内容。", "", "stale-source");
+  // 只恢复地图与只读预览；AI、写入和编辑器跳转必须由用户再次明确发起。
+  const awaiting = [...ui.pending].map(id => gate.get(id)).find(request =>
+    request?.id === gate.latestSnapshotRequest && ["ready", "refresh"].includes(request.type));
+  if (awaiting) ui.staleRecovery.requestId = awaiting.id;
+  else {
+    const id = send("refresh", {}, { staleRecoveryRefresh: true });
+    if (ui.staleRecovery) { ui.staleRecovery.requestId = id; if (!id) ui.staleRecovery.phase = "failed"; }
+  }
+}
+
 
 function send(type, payload = {}, meta = {}) {
   if (!connected) { showBanner("尚未连接宿主。请在 OpenIDEA 的 Atlas 工具窗口中打开此页面。", "warning"); return null; }
@@ -76,6 +150,10 @@ function send(type, payload = {}, meta = {}) {
     ui.timers.set(requestId, setTimeout(() => {
       if (!ui.pending.has(requestId)) return;
       ui.pending.delete(requestId);
+      if (["ready", "refresh"].includes(type) && ui.staleRecovery?.requestId === requestId) {
+        ui.staleRecovery.phase = "failed";
+        showBanner("地图更新尚未完成，请稍后重新分析。未保存内容已保留。", "warning", "stale-source");
+      }
       renderStatus();
       toast("宿主尚未完成「" + (type === "refresh" ? "分析项目" : type) + "」。输入已保留，可稍后重试。", "error");
     }, type === "ai-request" ? 120000 : 45000));
@@ -116,6 +194,14 @@ async function receive(raw) {
     finishRequest(message.requestId);
     const code = text(message.error?.code || "HOST_ERROR");
     const explanation = text(message.error?.message || "宿主未完成请求");
+    if (code === "STALE_SOURCE") { recoverStaleSource(entry); renderStatus(); return; }
+    if (["ready", "refresh"].includes(entry?.type) && ui.staleRecovery?.projectId === currentProject(state)) ui.staleRecovery.phase = "failed";
+    if (code === "WINDOW_MODE_UNAVAILABLE" && entry?.type === "set-window-mode" && entry.payload.mode === "window") {
+      // 由真实执行结果确认能力缺失；禁用此入口，停靠和其它工作区功能仍可继续。
+      ui.windowUnsupported = true; ui.lastErrorType = null;
+      showBanner("当前 OpenIDEA 不支持插件独立窗口。请使用支持此功能的 IDE 版本；Atlas 可继续在工具窗口中使用。");
+      renderStatus(); return;
+    }
     showBanner(explanation + " [" + code + "]", "error");
     ui.lastErrorType = entry?.type || message.type;
     if (entry?.type === "select-node") { ui.sourceLoading = false; ui.sourceError = explanation; renderSource(); }
@@ -138,12 +224,14 @@ async function receive(raw) {
       if (data.node?.id === view.selectedNode) {
         ui.detail = data; ui.sourceLoading = false; ui.sourceError = "";
         renderInspector();
+        if (entry?.type === "select-node" && state.status === "stale" &&
+          data.source?.available === false && data.source?.historical === true) recoverStaleSource(entry);
       }
       break;
     case "ai-request":
       if (data.request) mergeRequest(data.request);
       if (data.analysis) mergeAnalysis(data.analysis);
-      toast(data.delivery === "host-prefill" ? "已预填宿主 Agent；等待明确执行和 Atlas 结果回写。" : "AI 请求已提交，结果会绑定本次源码快照。");
+      toast(data.delivery === "host-prefill" ? "已将代码和问题带入 IDE Agent，请在 IDE 中确认后发送。分析结果回写后会显示在 Atlas。" : "AI 请求已提交，结果会绑定本次源码快照。");
       renderAnalysis();
       break;
     case "ai-cancel":
@@ -159,7 +247,15 @@ async function receive(raw) {
       if (typeof data.content === "string") await saveExport(data);
       else toast("宿主未返回导出内容；请检查默认导出目录。", "error");
       break;
-    case "open-source": toast("已请求在宿主编辑器中打开源码。"); break;
+    case "open-source":
+      if (!entry?.automatic) toast("已请求在宿主编辑器中打开源码。");
+      break;
+    case "set-window-mode":
+      // requested 只代表宿主接受命令；原生窗口创建/回退由宿主负责，前端不伪造当前模式。
+      toast(data.status === "requested" ? (data.message || (data.mode === "window" ?
+        "已请求宿主打开独立窗口。" : "已请求宿主将 Atlas 停靠回主窗口。")) :
+        "宿主尚未确认窗口切换请求。", data.status === "requested" ? "" : "error");
+      break;
     case "set-secret":
       $("config-secret-value").value = "";
       $("settings-status").textContent = "密钥已存入宿主秘密服务。";
@@ -199,6 +295,8 @@ function receiveProgress(data) {
   renderAnalysis(); renderStatus();
 }
 function acceptState(data, entry) {
+  ui.cancelPanelResize?.();
+  ui.cancelGraphDrag?.();
   const previousProject = currentProject(state);
   const previousSnapshot = snapshot(state);
   const layoutAnchorId = ui.layoutAnchorId || view.selectedNode;
@@ -208,12 +306,18 @@ function acceptState(data, entry) {
     warnings: array(data.warnings), capabilities: data.capabilities || {}, projectRoot: text(data.projectRoot) };
   const nextProject = currentProject(incoming);
   const projectChanged = previousProject !== nextProject || state.projectRoot !== incoming.projectRoot;
+  const recovery = ui.staleRecovery;
+  const recovered = !projectChanged && recovery?.projectId === nextProject && recovery.root === incoming.projectRoot &&
+    incoming.graph && ["ready", "partial"].includes(incoming.status);
+  if (projectChanged) { ui.staleRecovery = null; ui.staleRecoveryCutoff = null; if (ui.bannerOwner === "stale-source") showBanner(""); }
   if (projectChanged && ui.reading?.dirty) ui.readingDrafts.set(ui.reading.projectId + ":" + ui.reading.id, ui.reading);
   state = incoming;
   graphIndex = indexGraph(state.graph);
   if (projectChanged || ui.initialProject === null) {
     transport.clear();
     ui.initialProject = nextProject;
+    ui.navigationCollapsed = new Set(["dependencies"]);
+    ui.selectedEdgeId = null;
     ui.settingsDirty = false;
     $("config-secret-value").value = "";
     for (const dialog of $$("dialog[open]")) dialog.close();
@@ -230,7 +334,7 @@ function acceptState(data, entry) {
   } else if (previousSnapshot !== snapshot(state)) {
     // 新图沿用仍存在的节点 ID；草稿保留旧锚点，必须经显式确认才可改绑。
     view = restoreView(view, state.graph);
-    ui.detail = null; ui.sourceError = "";
+    ui.detail = null; ui.sourceError = ""; ui.selectedEdgeId = null;
     if (ui.viewDirty) toast("源码快照已更新；阅读视角保留，笔记版本需要重新核对。");
   }
   if (entry?.type === "save-note") acknowledgeNoteSave(entry);
@@ -268,14 +372,27 @@ function acceptState(data, entry) {
       if (report.conflicts || report.warnings?.length) showBanner(message + " " + array(report.warnings).join("；"), "warning");
     } else toast("导入已合并。");
   }
-  if (state.status === "stale") showBanner("当前地图来自较早的源码快照。请重新分析，再核对版本绑定。", "warning");
-  else if (state.status === "error") showBanner(state.warnings.join("；") || "项目分析未完成。已有记录仍可阅读。", "error");
-  else if (entry?.type === "refresh" || entry?.type === "ready") showBanner("");
+  if (recovered) {
+    // 同一轮其它在途请求可能晚到 STALE_SOURCE，不能再连锁刷新。
+    ui.staleRecoveryCutoff = { projectId: nextProject, root: incoming.projectRoot, at: Date.now() };
+    ui.staleRecovery = null; ui.detail = null; ui.sourceError = "";
+    if (ui.bannerOwner === "stale-source") showBanner("");
+    const retry = recovery.cause === "ai-request" ? "请再次发起解读。" :
+      ["save-note", "save-reading", "migrate-note"].includes(recovery.cause) ? "请核对版本后再次保存；草稿已保留。" :
+      recovery.cause === "open-source" ? "如需在编辑器打开，请再次点击节点。" : "当前节点预览正在重新读取。";
+    toast("地图已更新。" + retry);
+  }
+  if (state.status === "stale") {
+    if (ui.staleRecovery?.phase !== "refreshing") showBanner("当前地图来自较早的源码快照。请重新分析，再核对版本绑定。", "warning", "stale-source");
+  } else if (state.status === "error") showBanner(state.warnings.join("；") || "项目分析未完成。已有记录仍可阅读。", "error");
+  else if (ui.bannerOwner === "stale-source" && ["ready", "partial"].includes(state.status)) showBanner("");
+  else if (!recovery && !entry?.staleRecoveryRefresh && (entry?.type === "refresh" || entry?.type === "ready")) showBanner("");
   applyCommandSelection();
   renderAll();
   if (!projectChanged && previousScreen && !ui.fitPending) keepNodePosition(layoutAnchorId, previousScreen);
   ui.layoutAnchorId = null;
-  if (view.selectedNode && !ui.detail && (projectChanged || previousSnapshot !== snapshot(state))) loadSelection();
+  if (recovered && graphIndex.nodes.has(view.selectedNode)) loadSelection({ staleRecoverySelection: true });
+  else if (view.selectedNode && !ui.detail && (projectChanged || previousSnapshot !== snapshot(state))) loadSelection();
 }
 function applyCommandSelection() {
   const data = ui.commandSelection;
@@ -326,6 +443,13 @@ function renderStatus() {
   $("empty-analyze").disabled = !connected || busy;
   $("save-view").disabled = !connected || !currentProject(state) || isBusy("save-view");
   $("restore-view").disabled = !state.graph;
+  $("format-map").disabled = !state.graph;
+  for (const [id, mode] of [["open-window", "window"], ["dock-window", "dockPinned"]]) {
+    const supported = state.capabilities.windowModeRequests === true && array(state.capabilities.windowModes).includes(mode);
+    $(id).disabled = !connected || !currentProject(state) || !supported || isBusy("set-window-mode") || mode === "window" && ui.windowUnsupported;
+    $(id).title = mode === "window" && ui.windowUnsupported ? "当前 IDE 不支持插件独立窗口；请使用支持此功能的 OpenIDEA 版本" : supported ? (mode === "window" ? "请求宿主原生独立窗口；实际支持由宿主执行结果确认" : "请求宿主将 Atlas 停靠回主窗口") :
+      "当前连接未提供窗口切换请求接口";
+  }
   $("export").disabled = !connected || !currentProject(state) || isBusy("export");
   $("confirm-import").disabled = !connected || isBusy("import");
   $("save-config").disabled = !connected || !currentProject(state) || isBusy("save-config");
@@ -386,7 +510,7 @@ function renderOverview() {
   if (!entries.length) $("entry-list").append(element("p", "list-empty", "当前覆盖范围内没有可确认的入口标记。"));
   const coverage = graph.coverage;
   const partial = coverage.truncated || coverage.errors?.length || coverage.limitations?.length;
-  $("coverage-badge").textContent = partial ? "PARTIAL" : "STATIC";
+  $("coverage-badge").textContent = partial ? "部分覆盖" : "静态分析";
   $("coverage-detail").replaceChildren(element("p", "coverage-line", coverage.filesAnalyzed + " / " + coverage.filesDiscovered + " 个文件已分析。"));
   const details = [...array(coverage.errors), ...array(coverage.limitations), ...array(state.warnings)];
   if (coverage.truncated) details.unshift("触及分析上限：这张图不是完整项目图。");
@@ -399,6 +523,7 @@ function renderOverview() {
 
 function graphOptions() { return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction }; }
 function renderMap() {
+  ui.cancelGraphDrag?.();
   $("node-search").value = view.query;
   $("kind-filter").value = ui.kind;
   $("edge-filter").value = ui.edgeKind;
@@ -409,6 +534,7 @@ function renderMap() {
   workspace.classList.toggle("list-visible", ui.listOverride === true);
   $("node-sidebar").hidden = ui.listOverride === false;
   $("toggle-node-list").setAttribute("aria-expanded", String(ui.listOverride !== false));
+  applyPanelWidths();
   $("show-hidden").hidden = !view.hidden.length;
   $("show-hidden").textContent = "恢复隐藏 (" + view.hidden.length + ")";
   $("focus-back").disabled = !ui.focusHistory.length && !view.focusedNode;
@@ -416,8 +542,10 @@ function renderMap() {
   $("breadcrumbs").replaceChildren(button("项目地图", "text-button", resetMap));
   if (focused) $("breadcrumbs").append(document.createTextNode(" / "), element("span", "", focused.name + (ui.direction === "upstream" ? " · 上游" : ui.direction === "downstream" ? " · 下游" : "")));
   ui.visible = visibleGraph(state.graph, view, graphOptions());
-  ui.layout = layoutGraph(ui.visible.nodes, state.graph);
+  if (!ui.visible.edges.some(edge => edge.id === ui.selectedEdgeId)) ui.selectedEdgeId = null;
+  ui.layout = layoutGraph(ui.visible.nodes, state.graph, view.nodePositions);
   $("node-count").textContent = ui.visible.total;
+  $("format-map").disabled = !state.graph;
   renderNodeList();
   renderSvg();
   const empty = !ui.visible.nodes.length;
@@ -427,6 +555,7 @@ function renderMap() {
   $("graph-info").textContent = !empty ? ui.visible.nodes.length + " 个节点 · " + ui.drawnEdges + " / " + ui.visible.edges.length + " 条连线" +
     (ui.drawnEdges < ui.visible.edges.length ? " · 选中节点展开关系" : "") +
     (ui.visible.truncated ? " · 画布显示前 " + GRAPH_LIMIT + " 个，请聚焦或搜索" : "") : "";
+  renderEdgeSelection();
   for (const node of $$(".needs-node")) node.disabled = !selectedNode();
   $("selected-label").textContent = selectedNode()?.qualifiedName || selectedNode()?.name || "选择节点以查看源码";
   $("pin-node").textContent = view.pinned.includes(view.selectedNode) ? "取消固定" : "固定";
@@ -436,37 +565,83 @@ function renderMap() {
   if (ui.tab === "map" && ui.fitPending) requestAnimationFrame(fitGraph);
 }
 function renderNodeList() {
-  const list = $("node-list"), visible = ui.visible;
-  const fragment = document.createDocumentFragment();
-  for (const node of visible.allNodes.slice(0, 1000)) {
-    const row = element("div", "node-item" + (node.id === view.selectedNode ? " active" : ""));
-    row.setAttribute("role", "listitem");
-    const depth = Math.min(3, ancestors(node.id, graphIndex).length);
-    row.style.paddingLeft = depth * 6 + "px";
-    const expandable = graphIndex.children.has(node.id) || node.external && node.kind === "package";
-    const expanded = view.expanded.includes(node.id);
-    const toggle = button(expandable ? expanded ? "⌄" : "›" : "·", "expand-button", () => toggleExpansion(node.id));
-    toggle.disabled = !expandable;
-    toggle.setAttribute("aria-label", (expanded ? "折叠 " : "展开 ") + node.name);
-    if (expandable) toggle.setAttribute("aria-expanded", String(expanded));
-    const select = button("", "node-select", () => selectNode(node.id), node.qualifiedName + "\n" + label(node.kind));
-    if (node.id === view.selectedNode) select.setAttribute("aria-current", "true");
-    select.append(element("span", "node-kind-glyph" + (node.external ? " external" : ""), kindGlyph(node.kind)),
-      element("span", "", node.name));
-    row.append(toggle, select);
-    if (view.pinned.includes(node.id)) row.append(element("span", "pin-indicator", "◆"));
-    fragment.append(row);
+  const list = $("node-list"), visible = ui.visible, fragment = document.createDocumentFragment();
+  const searching = Boolean(view.query.trim() || ui.kind !== "all");
+  let remaining = 1000;
+  for (const section of navigationSections(state.graph, visible.allNodes)) {
+    const group = element("details", "navigation-group");
+    group.dataset.section = section.id;
+    group.open = searching || !ui.navigationCollapsed.has(section.id);
+    const heading = element("summary", "navigation-group-heading");
+    heading.append(icon("chevron", "section-chevron"), icon(section.icon), element("strong", "", section.title),
+      element("span", "count", section.total));
+    const hint = element("p", "navigation-group-hint", searching ? "当前搜索与筛选结果" : section.hint);
+    const body = element("div", "navigation-group-body");
+    body.setAttribute("role", "list");
+    body.setAttribute("aria-label", section.title);
+    for (const entry of section.rows.slice(0, Math.max(0, remaining))) {
+      const { node, depth, detail, typeLabel } = entry;
+      const row = element("div", "node-item" + (node.id === view.selectedNode ? " active" : "") + (node.external ? " external" : ""));
+      row.dataset.nodeId = node.id; row.setAttribute("role", "listitem");
+      row.style.setProperty("--node-depth", Math.min(5, depth));
+      const expandable = graphIndex.children.has(node.id) || node.external && node.kind === "package";
+      const expanded = view.expanded.includes(node.id);
+      const toggle = button("", "expand-button", () => toggleExpansion(node.id));
+      toggle.disabled = !expandable;
+      if (expandable) {
+        toggle.append(icon("chevron"));
+        toggle.setAttribute("aria-label", (expanded ? "折叠 " : "展开 ") + node.name);
+        toggle.setAttribute("aria-expanded", String(expanded));
+      } else { toggle.setAttribute("aria-hidden", "true"); toggle.tabIndex = -1; }
+      const select = button("", "node-select", () => selectNode(node.id, false, true),
+        [node.qualifiedName, typeLabel, detail].filter(Boolean).join("\n"));
+      if (node.id === view.selectedNode) select.setAttribute("aria-current", "true");
+      const content = element("span", "node-copy"), title = element("span", "node-title");
+      title.append(element("span", "node-label", node.name), element("span", "node-type", typeLabel));
+      content.append(title, element("span", "node-location", detail));
+      const glyph = element("span", "node-kind-icon kind-" + nodeIcon(node.kind));
+      glyph.append(icon(nodeIcon(node.kind)));
+      select.append(glyph, content);
+      row.append(toggle, select);
+      if (node.entryPoint) { const entryFlag = element("span", "node-entry", "入口"); row.append(entryFlag); }
+      if (view.pinned.includes(node.id)) row.append(icon("pin", "pin-indicator"));
+      body.append(row);
+    }
+    remaining -= section.rows.length;
+    if (!section.total) body.append(element("p", "list-empty", state.graph ? "当前范围内没有" + section.title + "。" : "分析后显示真实节点。"));
+    group.append(heading, hint, body);
+    // 折叠的是导航分区，不修改地图中的真实节点展开状态或任何阅读数据。
+    group.addEventListener("toggle", () => {
+      if (!group.isConnected || searching) return;
+      if (group.open) ui.navigationCollapsed.delete(section.id); else ui.navigationCollapsed.add(section.id);
+    });
+    fragment.append(group);
   }
-  if (!visible.total) fragment.append(element("p", "list-empty", state.graph ? "没有匹配结果。" : "分析后显示真实节点。"));
   if (visible.total > 1000) fragment.append(element("p", "list-empty", "列表显示前 1000 个节点，请继续搜索缩小范围。"));
   list.replaceChildren(fragment);
 }
-function kindGlyph(kind) {
-  return ({ project: "A", package: "P", target: "T", module: "M", file: "F", function: "ƒ",
-    method: "ƒ", struct: "S", enum: "E", trait: "Tr", impl: "I", type: "Ty", macro: "!", union: "U" })[kind] || "·";
+function activeEdge() { return ui.visible?.edges.find(edge => edge.id === ui.selectedEdgeId) || null; }
+function renderEdgeSelection() {
+  const edge = activeEdge();
+  $("edge-selection").hidden = !edge;
+  if (!edge) { $("edge-selection-text").textContent = ""; return; }
+  const from = graphIndex.nodes.get(edge.from), to = graphIndex.nodes.get(edge.to);
+  $("edge-selection-text").textContent = (from?.name || edge.from) + " → " + (to?.name || edge.to) +
+    " · " + label(edge.kind, EDGE_LABELS) + " · " + (edge.confidence === "candidate" ? "候选" : "已确认") +
+    (edge.projected || edge.sourceEdges?.length > 1 ? " · 汇总 " + edge.sourceEdges.length + " 条原始关系" : "");
+  $("edge-selection-text").title = [from?.qualifiedName, "→ " + to?.qualifiedName, edge.evidence].filter(Boolean).join("\n");
 }
-function renderSvg() {
-  const edges = document.createDocumentFragment(), nodes = document.createDocumentFragment();
+function selectEdge(id) {
+  if (id && !ui.visible?.edges.some(edge => edge.id === id)) return;
+  ui.selectedEdgeId = id || null;
+  // 连线选择只是临时阅读高亮，不改节点选择、阅读路径，也不打开编辑器。
+  renderSvg(); renderEdgeSelection();
+  // 重绘会替换 SVG 元素，恢复焦点以保留键盘 Escape 与后续操作。
+  const target = [...document.querySelectorAll(".graph-edge-hit")].find(hit => hit.dataset.edgeHit === ui.selectedEdgeId);
+  (target || $("graph-viewport")).focus({ preventScroll: true });
+}
+function renderSvgGeometry() {
+  const edges = document.createDocumentFragment();
   const groups = document.createDocumentFragment();
   for (const zone of ui.layout.groups) {
     const group = svgElement("g", { class: "graph-group " + zone.kind, "aria-hidden": "true" });
@@ -480,20 +655,30 @@ function renderSvg() {
   for (const edge of ui.visible.edges) {
     const a = positions.get(edge.from), b = positions.get(edge.to);
     if (!a || !b) continue;
-    const from = graphIndex.nodes.get(edge.from), to = graphIndex.nodes.get(edge.to);
     const inPath = view.path.some((id, i) => id === edge.from && view.path[i + 1] === edge.to);
-    const incident = edge.from === view.selectedNode || edge.to === view.selectedNode;
-    const structural = edge.kind === "contains" && from.external === to.external &&
-      (!from.external || from.packageId === to.packageId) && (graphIndex.children.get(edge.from)?.length || 0) <= 6;
-    // 大图默认收起非当前关系，避免依赖扇出淹没节点；证据列表和“全部连线”始终可访问完整关系。
-    if (!ui.allEdges && ui.visible.nodes.length > 18 && !inPath && !incident && !structural) continue;
+    // 两端函数/方法已显示时，真实 calls 默认保留（包括跨文件）；其它远端关系按选择展开。
+    if (!edgeVisibleByDefault(edge, graphIndex, { allEdges: ui.allEdges, nodeCount: ui.visible.nodes.length,
+      selectedNode: view.selectedNode, path: view.path }) && edge.id !== ui.selectedEdgeId) continue;
     ui.drawnEdges++;
     let route;
-    if (Math.abs(a.y - b.y) < a.height) {
+    if (edge.from === edge.to) {
+      // 递归调用绕节点外侧绘制，起点和箭头仍分别落在调用者/被调者边界。
+      route = "M" + (a.x + a.width - 36) + " " + a.y + " C" + (a.x + a.width - 36) + " " + (a.y - 42) +
+        " " + (a.x + a.width + 44) + " " + (a.y - 42) + " " + (a.x + a.width + 44) + " " + (a.y + a.height / 2) +
+        " L" + (a.x + a.width) + " " + (a.y + a.height / 2);
+    } else if (Math.abs(a.y - b.y) < a.height) {
       const right = b.x >= a.x;
       const startX = a.x + (right ? a.width : 0), endX = b.x + (right ? 0 : b.width);
       const centerY = a.y + a.height / 2, bend = (startX + endX) / 2;
-      route = "M" + startX + " " + centerY + " C" + bend + " " + centerY + " " + bend + " " +
+      const blocked = [...positions].some(([id, box]) => id !== edge.from && id !== edge.to &&
+        box.x < Math.max(startX, endX) && box.x + box.width > Math.min(startX, endX) &&
+        box.y <= centerY && box.y + box.height >= centerY);
+      if (blocked) {
+        // 同排跨节点关系走上方通道，避免连线和点击带被中间卡片遮住。
+        const lane = Math.min(a.y, b.y) - 28, from = a.x + a.width / 2, to = b.x + b.width / 2;
+        route = "M" + from + " " + a.y + " C" + from + " " + lane + " " + from + " " + lane + " " + (from + (right ? 24 : -24)) + " " + lane +
+          " L" + (to + (right ? -24 : 24)) + " " + lane + " Q" + to + " " + lane + " " + to + " " + b.y;
+      } else route = "M" + startX + " " + centerY + " C" + bend + " " + centerY + " " + bend + " " +
         (b.y + b.height / 2) + " " + endX + " " + (b.y + b.height / 2);
     } else {
       const down = b.y > a.y, startX = a.x + a.width / 2, endX = b.x + b.width / 2;
@@ -501,59 +686,101 @@ function renderSvg() {
       const bend = (startY + endY) / 2;
       route = "M" + startX + " " + startY + " C" + startX + " " + bend + " " + endX + " " + bend + " " + endX + " " + endY;
     }
-    const classes = ["graph-edge", edge.confidence === "candidate" ? "candidate" : "",
+    const relationStyle = edge.kind === "contains" ? "structure" : edge.kind === "calls" ? "call" :
+      text(edge.kind).endsWith("dependency") ? "dependency" : "reference";
+    const classes = ["graph-edge", "edge-" + relationStyle, edge.projected ? "projected" : "",
+      edge.confidence === "candidate" ? "candidate" : "", edge.id === ui.selectedEdgeId ? "edge-focused" : "",
       inPath ? "in-path" : edge.from === view.selectedNode || edge.to === view.selectedNode ? "selected-edge" : ""].join(" ");
-    const path = svgElement("path", { d: route, class: classes, "marker-end": "url(#edge-arrow)" });
+    const path = svgElement("path", { d: route, class: classes, "data-edge-id": edge.id, "marker-end": "url(#edge-arrow-" + relationStyle + ")" });
     path.append(svgElement("title", {}, label(edge.kind, EDGE_LABELS) + " · " +
-      (edge.confidence === "candidate" ? "候选关系，尚未语义确认" : "已确认关系") + "\n" + edge.evidence));
-    edges.append(path);
+      (edge.confidence === "candidate" ? "候选关系，尚未语义确认" : "已确认关系") + "\n" + edge.evidence +
+      (edge.projected || edge.sourceEdges?.length > 1 ? "\n按可见祖先展示 " + edge.sourceEdges.length + " 条原始关系：\n" +
+        edge.sourceEdges.slice(0, 12).map(source => (graphIndex.nodes.get(source.from)?.qualifiedName || source.from) + " → " +
+          (graphIndex.nodes.get(source.to)?.qualifiedName || source.to) + " · " + source.evidence).join("\n") +
+        (edge.sourceEdges.length > 12 ? "\n其余来源可展开节点查看。" : "") : "")));
+    // 透明点击带保持屏幕像素宽度，缩小地图后仍可稳定命中细线。
+    const hit = svgElement("path", { d: route, class: "graph-edge-hit", "data-edge-hit": edge.id, tabindex: "0", role: "button",
+      "aria-label": label(edge.kind, EDGE_LABELS) + "：" + (graphIndex.nodes.get(edge.from)?.name || edge.from) + " → " + (graphIndex.nodes.get(edge.to)?.name || edge.to) });
+    hit.addEventListener("keydown", event => {
+      if (["Enter", " "].includes(event.key)) { event.preventDefault(); event.stopPropagation(); selectEdge(edge.id); }
+    });
+    hit.addEventListener("click", event => { if (!event.detail) { event.stopPropagation(); selectEdge(edge.id); } });
+    edges.append(hit, path);
+    if (edge.projected || edge.sourceEdges?.length > 1) edges.append(svgElement("text",
+      { class: "edge-summary", x: (a.x + a.width / 2 + b.x + b.width / 2) / 2,
+        y: (a.y + a.height / 2 + b.y + b.height / 2) / 2 - 5, "text-anchor": "middle" },
+      "汇总 " + edge.sourceEdges.length));
   }
+  $("graph-edges").replaceChildren(edges);
+}
+function renderSvg() {
+  renderSvgGeometry();
+  const edge = activeEdge(), endpoints = new Set(edge ? [edge.from, edge.to] : []);
+  const nodes = document.createDocumentFragment(), positions = ui.layout.positions;
+  ui.graphNodes.clear();
   for (const node of ui.visible.nodes) {
     const p = positions.get(node.id);
     const className = "graph-node" + (node.id === view.selectedNode ? " selected" : "") +
-      (node.external ? " external" : "") + (view.path.includes(node.id) ? " in-path" : "");
-    const group = svgElement("g", { class: className, transform: "translate(" + p.x + " " + p.y + ")",
+      (node.external ? " external" : "") + (view.path.includes(node.id) ? " in-path" : "") +
+      (endpoints.has(node.id) ? " edge-endpoint" : edge ? " relationship-dimmed" : "");
+    const group = svgElement("g", { class: className, "data-node-id": node.id, transform: "translate(" + p.x + " " + p.y + ")",
       tabindex: "0", role: "button", "aria-label": label(node.kind) + " " + node.qualifiedName +
-        (node.external ? "，外部依赖" : "") + (node.id === view.selectedNode ? "，已选择" : "") });
+        (node.external ? "，外部依赖，仅预览" : "") + (node.id === view.selectedNode ? "，已选择" : "") + "；可拖动；Enter 选择，空格展开" });
     group.append(svgElement("title", {}, node.qualifiedName + "\n" + (node.source ? anchorSummary(node.source) : label(node.kind))),
       svgElement("rect", { class: "node-box", width: p.width, height: p.height, rx: 5 }),
       svgElement("rect", { class: "node-accent", x: 0, y: 14, width: 3, height: 38, rx: 1 }),
-      svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name.length > 27 ? node.name.slice(0, 25) + "…" : node.name),
+      svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name.length > 24 ? node.name.slice(0, 22) + "…" : node.name),
       svgElement("text", { class: "node-meta", x: 14, y: 47 }, label(node.kind) +
         (node.external ? " · 外部" : node.entryPoint ? " · 入口" : "") +
         (node.source?.package?.version ? " · " + node.source.package.version : "")));
-    if (view.pinned.includes(node.id)) group.append(svgElement("text", { class: "node-marker", x: 202, y: 17 }, "◆"));
+    if (view.pinned.includes(node.id)) group.append(svgElement("text", { class: "node-marker", x: 174, y: 17 }, "◆"));
     const children = graphIndex.children.get(node.id)?.length || 0;
     if (children && !view.expanded.includes(node.id)) group.append(svgElement("text", { class: "node-marker", x: 180, y: 48 }, "+" + children));
-    group.addEventListener("click", () => selectNode(node.id));
-    group.addEventListener("dblclick", event => { event.preventDefault(); toggleExpansion(node.id); });
+    if (children || node.external && node.kind === "package") {
+      const expanded = view.expanded.includes(node.id);
+      const expand = svgElement("g", { class: "node-expand", "data-expand-node": node.id, transform: "translate(188 8)",
+        tabindex: "0", role: "button", "aria-label": (expanded ? "折叠 " : "展开 ") + node.name, "aria-expanded": expanded });
+      expand.append(svgElement("rect", { width: 24, height: 24, rx: 4 }),
+        svgElement("text", { x: 12, y: 17, "text-anchor": "middle" }, expanded ? "−" : "+"));
+      expand.addEventListener("click", event => { event.stopPropagation(); toggleExpansion(node.id); });
+      expand.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggleExpansion(node.id); }
+      });
+      group.append(expand);
+    }
+    // 指针点击由统一手势状态机确认；辅助技术的无指针 click 仍可使用等价入口。
+    group.addEventListener("click", event => {
+      if (event.detail === 0 && !event.target.closest(".node-expand")) selectNode(node.id, false, true);
+    });
     group.addEventListener("keydown", event => {
-      if (event.key === "Enter") { event.preventDefault(); selectNode(node.id); }
+      if (event.target !== group) return;
+      if (event.key === "Enter") { event.preventDefault(); selectNode(node.id, false, true); }
       if (event.key === " ") { event.preventDefault(); toggleExpansion(node.id); }
     });
+    ui.graphNodes.set(node.id, group);
     nodes.append(group);
   }
-  $("graph-edges").replaceChildren(edges);
   $("graph-nodes").replaceChildren(nodes);
 }
 function applyTransform() {
   $("graph-transform").setAttribute("transform", "translate(" + view.panX + " " + view.panY + ") scale(" + view.zoom + ")");
-  $("zoom-label").textContent = Math.round(view.zoom * 100) + "%";
+  $("zoom-label").textContent = view.zoom < .01 ? "<1%" : Math.round(view.zoom * 100) + "%";
 }
 function fitGraph() {
   if (ui.tab !== "map" || !ui.layout || !ui.visible?.nodes.length) return;
   const rect = $("graph-viewport").getBoundingClientRect();
   if (!rect.width || !rect.height) return;
-  view.zoom = clamp(Math.min((rect.width - 40) / ui.layout.width, (rect.height - 50) / ui.layout.height, 1), .02, 3);
-  view.panX = Math.max(18, (rect.width - ui.layout.width * view.zoom) / 2);
-  view.panY = Math.max(18, (rect.height - ui.layout.height * view.zoom) / 2);
+  const bounds = ui.layout.bounds;
+  view.zoom = clamp(Math.min((rect.width - 40) / bounds.width, (rect.height - 50) / bounds.height, 1), MIN_GRAPH_ZOOM, 3);
+  view.panX = (rect.width - bounds.width * view.zoom) / 2 - bounds.x * view.zoom;
+  view.panY = (rect.height - bounds.height * view.zoom) / 2 - bounds.y * view.zoom;
   ui.fitPending = false;
   applyTransform(); markViewDirty();
 }
 function zoomGraph(factor, position) {
   const rect = $("graph-viewport").getBoundingClientRect();
   const x = position?.x ?? rect.width / 2, y = position?.y ?? rect.height / 2;
-  const zoom = clamp(view.zoom * factor, .02, 3);
+  const zoom = clamp(view.zoom * factor, MIN_GRAPH_ZOOM, 3);
   const ratio = zoom / view.zoom;
   view.panX = x - (x - view.panX) * ratio;
   view.panY = y - (y - view.panY) * ratio;
@@ -610,10 +837,19 @@ function resetMap() {
   ui.direction = null; ui.focusHistory = []; ui.kind = "all"; ui.edgeKind = "all";
   markViewDirty(); renderMap(); fitGraph();
 }
-function selectNode(id, reveal = false) {
+function formatMap() {
+  ui.cancelGraphDrag?.();
+  // 只清理手工坐标；选择、展开、固定、隐藏、筛选、路径和笔记草稿均保持原样。
+  view.nodePositions = {};
+  markViewDirty(); renderMap(); fitGraph();
+  toast("已恢复自动布局并适应画布。阅读上下文保持不变，保存视图后会记录此布局。");
+}
+function selectNode(id, reveal = false, navigate = false) {
   const node = graphIndex.nodes.get(id);
   if (!node) return;
   const changed = view.selectedNode !== id;
+  ui.selectedEdgeId = null;
+  ui.navigationCollapsed.delete(node.external ? "dependencies" : "workspace");
   ui.layoutAnchorId = null;
   view.selectedNode = id;
   if (reveal) {
@@ -630,13 +866,15 @@ function selectNode(id, reveal = false) {
   }
   ui.flowIndex = view.path.indexOf(id);
   markViewDirty(); renderMap(); renderInspector();
-  if (changed || !ui.detail) loadSelection();
+  if (changed || !ui.detail || navigate) loadSelection();
+  // 自动定位仅来自明确的节点点击；恢复视图、宿主同步、展开与拖动不进入此分支。
+  if (navigate && canOpenSource(node)) send("open-source", { nodeId: id }, { automatic: true });
   if (reveal) centerNode(id);
 }
-function loadSelection() {
-  if (!view.selectedNode) return;
+function loadSelection(meta = {}) {
+  if (!graphIndex.nodes.has(view.selectedNode)) return;
   ui.sourceLoading = true; renderSource();
-  send("select-node", { nodeId: view.selectedNode });
+  send("select-node", { nodeId: view.selectedNode }, meta);
 }
 function renderPath() {
   $("path-count").textContent = view.path.length;
@@ -684,8 +922,8 @@ function findPath() {
 function renderInspector() {
   const node = selectedNode();
   $("inspector-title").textContent = node?.qualifiedName || node?.name || "选一个节点，开始阅读。";
-  $("inspector-kind").textContent = node ? label(node.kind).toUpperCase() + (node.external ? " / EXTERNAL SOURCE" : " / WORKSPACE SOURCE") : "SOURCE READER";
-  $("open-source").disabled = !connected || !node?.source || Boolean(node?.external);
+  $("inspector-kind").textContent = node ? label(node.kind) + (node.external ? " · 外部源码" : " · 项目源码") : "源码阅读";
+  $("open-source").disabled = !connected || !canOpenSource(node);
   $("open-source").title = node?.external ? "外部源码使用 Atlas 预览；宿主原生跳转不可保证" : "在宿主编辑器中打开源码";
   $("source-anchor").hidden = !node?.source;
   $("source-anchor").replaceChildren();
@@ -717,7 +955,7 @@ function renderSource() {
   $("source-docs").textContent = node.documentation || node.summary || "";
   $("source-file").textContent = source?.path || node.source?.path || "此节点无独立源码";
   let notice = ui.sourceError || (ui.sourceLoading ? "正在读取已验证来源的源码…" : "");
-  if (!notice && source?.historical) notice = "当前展示历史快照，磁盘源码已变化。不会把旧内容标记为当前源码。";
+  if (!notice && source?.historical) notice = "当前展示分析时的历史快照。项目源码状态更新后需重新核验，旧内容不会标记为当前源码。";
   if (!notice && !source?.available) notice = source?.error || (node.source?.excerpt ? "完整源码暂不可用，显示分析时保存的源码摘录。" : "此节点暂未获得可预览源码。");
   if (!notice && node.external) notice = "外部依赖使用 Atlas 自有预览；记录仍保存在当前项目。";
   $("source-notice").hidden = !notice; $("source-notice").textContent = notice;
@@ -1029,8 +1267,8 @@ function renderAnalysis() {
   const node = selectedNode(), config = state.workspace.config.ai;
   $("ai-backend-description").textContent = config.mode === "compatible-api" ?
     "独立兼容 API · " + (config.model || "模型尚未指定") :
-    config.mode === "disabled" ? "本项目已关闭 AI。" : "宿主 Agent · " + (config.providerId || "提供方尚未指定");
-  $("ai-send").textContent = config.mode === "host-agent" ? "预填宿主 Agent" : config.mode === "disabled" ? "AI 已关闭" : "请求模型解读";
+    config.mode === "disabled" ? "本项目已关闭 AI。" : "将所选代码和问题带入新任务，请在 IDE 中确认后发送。" + (config.providerId ? " 当前 Agent：" + config.providerId : " 请先在设置中选择 Agent。");
+  $("ai-send").textContent = config.mode === "disabled" ? "AI 已关闭" : "AI 解读";
   const ownRequests = state.workspace.requests.filter(request => request.projectId === currentProject(state));
   const requests = (node ? recordsForSource(ownRequests, node.source) : ownRequests).slice().reverse().slice(0, 8);
   $("ai-request-list").replaceChildren(...requests.map(request => {
@@ -1041,7 +1279,7 @@ function renderAnalysis() {
     if (node && !analysisIsCurrent(request, node.source, snapshot(state), Boolean(ui.detail?.source?.historical))) {
       item.append(element("p", "", "历史来源请求 · snapshot " + shortHash(request.graphSnapshotId)));
     }
-    if (request.status === "handed-off") item.append(element("p", "", "只完成了宿主会话预填。等待 Agent 明确执行并通过 Atlas 工具回写。"));
+    if (request.status === "handed-off") item.append(element("p", "", "请在 IDE Agent 中确认并发送任务。分析结果回写后会显示在这里。"));
     if (request.error) item.append(element("p", "", request.error));
     const stream = ui.requestStreams.get(request.id);
     if (stream && request.status === "streaming") item.append(element("p", "stream-text", stream));
@@ -1192,6 +1430,7 @@ function saveView() {
   send("save-view", { view: saved, expectedRevision: revision() }, { fingerprint: JSON.stringify(saved) });
 }
 function restoreSavedView() {
+  ui.cancelGraphDrag?.();
   view = restoreView(state.workspace.view, state.graph);
   readFiltersFromView();
   ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "map";
@@ -1214,6 +1453,8 @@ function setupEvents() {
   $("banner-dismiss").addEventListener("click", () => showBanner(""));
   $("save-view").addEventListener("click", saveView);
   $("restore-view").addEventListener("click", restoreSavedView);
+  $("open-window").addEventListener("click", () => send("set-window-mode", { mode: "window" }));
+  $("dock-window").addEventListener("click", () => send("set-window-mode", { mode: "dockPinned" }));
   $("export").addEventListener("click", () => send("export"));
   $("import-open").addEventListener("click", () => $("import-dialog").showModal());
   $("import-file").addEventListener("click", chooseImportFile);
@@ -1240,6 +1481,7 @@ function setupEvents() {
   $("downstream").addEventListener("click", () => focusNode(view.selectedNode, "downstream"));
   $("focus-back").addEventListener("click", focusBack);
   $("reset-map").addEventListener("click", resetMap);
+  $("format-map").addEventListener("click", formatMap);
   $("show-hidden").addEventListener("click", () => { view.hidden = []; markViewDirty(); renderMap(); });
   $("pin-node").addEventListener("click", () => {
     view.pinned = view.pinned.includes(view.selectedNode) ? view.pinned.filter(id => id !== view.selectedNode) : [...view.pinned, view.selectedNode];
@@ -1272,7 +1514,7 @@ function setupEvents() {
   $("path-to-reading").addEventListener("click", () => {
     createReading(true); setTab("records"); $("reading-title").focus();
   });
-  $("open-source").addEventListener("click", () => { if (view.selectedNode) send("open-source", { nodeId: view.selectedNode }); });
+  $("open-source").addEventListener("click", () => { if (canOpenSource(selectedNode())) send("open-source", { nodeId: view.selectedNode }); });
   $("source-wrap").addEventListener("click", () => {
     const active = $("source-code").classList.toggle("wrap");
     $("source-wrap").setAttribute("aria-pressed", String(active));
@@ -1299,6 +1541,8 @@ function setupEvents() {
   $("settings-form").addEventListener("submit", saveConfig);
   $("set-secret").addEventListener("click", setSecret);
   setupGraphGestures();
+  setupPanelResizing();
+  $("clear-edge-selection").addEventListener("click", () => selectEdge(null));
   document.addEventListener("keydown", event => {
     const editing = event.target.matches("input,textarea,select,[contenteditable]");
     if (event.key === "/" && !editing && !document.querySelector("dialog[open]")) {
@@ -1313,7 +1557,7 @@ function setupEvents() {
   });
   $("node-list").addEventListener("keydown", event => {
     if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
-    const buttons = [...$("node-list").querySelectorAll(".node-select")];
+    const buttons = [...$("node-list").querySelectorAll(".node-select")].filter(button => button.getClientRects().length);
     const index = buttons.indexOf(document.activeElement);
     if (index < 0) return;
     event.preventDefault();
@@ -1327,27 +1571,175 @@ function setupEvents() {
     new ResizeObserver(() => { if (ui.fitPending && ui.tab === "map") fitGraph(); }).observe($("graph-viewport"));
   }
 }
+function applyPanelWidths() {
+  const workspace = document.querySelector(".map-workspace");
+  if (!workspace) return;
+  const desktop = window.innerWidth > 850, navigationVisible = ui.listOverride !== false;
+  const width = workspace.getBoundingClientRect().width;
+  const fitted = fittedPanelWidths(view.panelWidths, width, navigationVisible);
+  workspace.style.setProperty("--navigation-width", fitted.navigation + "px");
+  workspace.style.setProperty("--inspector-width", fitted.inspector + "px");
+  const minMap = Math.min(320, Math.max(190, width - (navigationVisible ? 220 : 0) - 300 - (navigationVisible ? 12 : 6)));
+  for (const name of ["navigation", "inspector"]) {
+    const handle = $(name + "-splitter"), limit = PANEL_WIDTH_LIMITS[name];
+    const enabled = desktop && (name !== "navigation" || navigationVisible);
+    const other = name === "navigation" ? fitted.inspector : navigationVisible ? fitted.navigation : 0;
+    const maximum = Math.max(limit.min, Math.min(limit.max, width - other - minMap - (navigationVisible ? 12 : 6)));
+    handle.hidden = !enabled;
+    handle.tabIndex = enabled ? 0 : -1;
+    handle.setAttribute("aria-valuemin", limit.min);
+    handle.setAttribute("aria-valuemax", Math.round(maximum));
+    handle.setAttribute("aria-valuenow", Math.round(fitted[name]));
+    handle.setAttribute("aria-valuetext", Math.round(fitted[name]) + " 像素");
+  }
+}
+function setupPanelResizing() {
+  let resizing = null;
+  const update = (name, width) => {
+    const handle = $(name + "-splitter");
+    view.panelWidths = { ...sanitizePanelWidths(view.panelWidths), [name]:
+      clamp(width, PANEL_WIDTH_LIMITS[name].min, Number(handle.getAttribute("aria-valuemax"))) };
+    applyPanelWidths();
+  };
+  const finish = (event, cancel = false) => {
+    if (!resizing || event && event.pointerId !== resizing.pointer) return;
+    const completed = resizing; resizing = null;
+    document.body.classList.remove("panel-resizing"); completed.handle.classList.remove("resizing");
+    if (cancel) { view.panelWidths = completed.previous; applyPanelWidths(); }
+    else if (JSON.stringify(view.panelWidths) !== JSON.stringify(completed.previous)) markViewDirty();
+    if (completed.handle.hasPointerCapture(completed.pointer)) completed.handle.releasePointerCapture(completed.pointer);
+  };
+  ui.cancelPanelResize = () => finish(null, true);
+  for (const name of ["navigation", "inspector"]) {
+    const handle = $(name + "-splitter");
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || event.isPrimary === false || handle.hidden || window.innerWidth <= 850) return;
+      ui.cancelGraphDrag?.(); finish(null, true);
+      resizing = { name, handle, pointer: event.pointerId, startX: event.clientX,
+        startWidth: Number(handle.getAttribute("aria-valuenow")), previous: sanitizePanelWidths(view.panelWidths) };
+      handle.classList.add("resizing"); document.body.classList.add("panel-resizing");
+      handle.focus({ preventScroll: true }); event.preventDefault(); event.stopPropagation();
+      try { handle.setPointerCapture(event.pointerId); } catch { /* 合成事件可能没有活动捕获，取消路径仍生效。 */ }
+    });
+    handle.addEventListener("pointermove", event => {
+      if (!resizing || resizing.pointer !== event.pointerId || resizing.name !== name) return;
+      const delta = (event.clientX - resizing.startX) * (name === "navigation" ? 1 : -1);
+      update(name, resizing.startWidth + delta);
+    });
+    handle.addEventListener("pointerup", event => finish(event));
+    handle.addEventListener("pointercancel", event => finish(event, true));
+    handle.addEventListener("lostpointercapture", event => finish(event, true));
+    handle.addEventListener("dblclick", () => {
+      if (handle.hidden) return;
+      view.panelWidths = { ...sanitizePanelWidths(view.panelWidths), [name]: PANEL_WIDTH_LIMITS[name].default };
+      applyPanelWidths(); markViewDirty();
+    });
+    handle.addEventListener("keydown", event => {
+      if (event.key === "Escape" && resizing) { event.preventDefault(); finish(null, true); return; }
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || handle.hidden) return;
+      event.preventDefault();
+      const step = (event.shiftKey ? 32 : 16) * (name === "navigation" ? 1 : -1);
+      const width = event.key === "Home" ? PANEL_WIDTH_LIMITS[name].min :
+        event.key === "End" ? Number(handle.getAttribute("aria-valuemax")) :
+          Number(handle.getAttribute("aria-valuenow")) + (event.key === "ArrowRight" ? step : -step);
+      update(name, width); markViewDirty();
+    });
+  }
+  window.addEventListener("pointerup", event => finish(event));
+  window.addEventListener("pointercancel", event => finish(event, true));
+  window.addEventListener("blur", () => finish(null, true));
+  window.addEventListener("resize", () => { if (resizing) finish(null, true); applyPanelWidths(); });
+  if (typeof ResizeObserver === "function") new ResizeObserver(applyPanelWidths).observe(document.querySelector(".map-workspace"));
+}
 function setupGraphGestures() {
   const viewport = $("graph-viewport");
-  let drag = null;
+  let drag = null, suppressClickUntil = 0;
+  const localPoint = event => {
+    const rect = viewport.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  };
+  const moveNode = (id, position) => {
+    if (!ui.layout?.positions.has(id)) return;
+    ui.layout = positionLayout(ui.layout, { [id]: position });
+    const placed = ui.layout.positions.get(id);
+    ui.graphNodes.get(id)?.setAttribute("transform", "translate(" + placed.x + " " + placed.y + ")");
+    // 只重绘边与分区，保留节点 DOM 和指针捕获；连线立即跟随手工位置。
+    renderSvgGeometry();
+  };
+  const finishDrag = (event, cancelled = false) => {
+    if (!drag || event && event.pointerId !== drag.pointer) return;
+    const completed = drag;
+    drag = null;
+    suppressClickUntil = performance.now() + 500;
+    viewport.classList.remove("dragging", "node-dragging");
+    ui.graphNodes.get(completed.nodeId)?.classList.remove("dragging");
+    if (cancelled && completed.moved) {
+      if (completed.nodeId) {
+        if (completed.previous) Object.defineProperty(view.nodePositions, completed.nodeId,
+          { value: completed.previous, enumerable: true, writable: true, configurable: true });
+        else delete view.nodePositions[completed.nodeId];
+        moveNode(completed.nodeId, completed.position);
+      } else {
+        view.panX = completed.panX; view.panY = completed.panY; applyTransform();
+      }
+    } else if (completed.moved) markViewDirty();
+    // 先清空手势再释放捕获，避免 lostpointercapture 将正常结束误判为取消。
+    if (viewport.hasPointerCapture(completed.pointer)) viewport.releasePointerCapture(completed.pointer);
+    if (!cancelled && !completed.moved) {
+      if (completed.nodeId) {
+        selectNode(completed.nodeId, false, true);
+        ui.graphNodes.get(completed.nodeId)?.focus({ preventScroll: true });
+      } else selectEdge(completed.edgeId || null);
+    }
+  };
+  ui.cancelGraphDrag = () => finishDrag(null, true);
   viewport.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || event.target.closest(".graph-node,button")) return;
-    drag = { x: event.clientX, y: event.clientY, panX: view.panX, panY: view.panY, pointer: event.pointerId };
-    viewport.setPointerCapture(event.pointerId);
-    viewport.classList.add("dragging");
-    viewport.focus({ preventScroll: true });
+    suppressClickUntil = 0;
+    if (event.button !== 0 || event.isPrimary === false || drag || event.target.closest("button,.node-expand")) return;
+    const nodeElement = event.target.closest(".graph-node"), nodeId = nodeElement?.dataset.nodeId;
+    const edgeElement = event.target.closest(".graph-edge-hit"), edgeId = edgeElement?.dataset.edgeHit;
+    const position = nodeId ? ui.layout?.positions.get(nodeId) : null;
+    if (nodeId && !position) return;
+    const point = graphPoint(localPoint(event), view);
+    drag = { x: event.clientX, y: event.clientY, panX: view.panX, panY: view.panY,
+      pointer: event.pointerId, nodeId, edgeId, position, moved: false,
+      previous: nodeId && Object.hasOwn(view.nodePositions, nodeId) ? { ...view.nodePositions[nodeId] } : null,
+      offset: position ? { x: point.x - position.x, y: point.y - position.y } : null };
+    suppressClickUntil = 0;
+    event.preventDefault();
+    try { viewport.setPointerCapture(event.pointerId); } catch { /* 非活动合成指针没有捕获权；取消监听仍有效。 */ }
+    (nodeElement || edgeElement || viewport).focus({ preventScroll: true });
   });
   viewport.addEventListener("pointermove", event => {
     if (!drag || drag.pointer !== event.pointerId) return;
-    view.panX = drag.panX + event.clientX - drag.x; view.panY = drag.panY + event.clientY - drag.y;
-    applyTransform();
+    // 阈值使用屏幕像素，避免低缩放下轻微抖动被当作拖动；拖动从不触发选中或编辑器导航。
+    if (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+    drag.moved = true;
+    viewport.classList.add("dragging");
+    if (drag.nodeId) {
+      viewport.classList.add("node-dragging");
+      ui.graphNodes.get(drag.nodeId)?.classList.add("dragging");
+      // 从当前平移和 zoom 反算图坐标，并保留按下点在节点内的偏移。
+      const position = draggedNodePosition(localPoint(event), drag.offset, view);
+      Object.defineProperty(view.nodePositions, drag.nodeId,
+        { value: position, enumerable: true, writable: true, configurable: true });
+      moveNode(drag.nodeId, position);
+    } else {
+      view.panX = drag.panX + event.clientX - drag.x; view.panY = drag.panY + event.clientY - drag.y;
+      applyTransform();
+    }
   });
-  const stop = event => {
-    if (!drag) return;
-    if (viewport.hasPointerCapture(event.pointerId)) viewport.releasePointerCapture(event.pointerId);
-    drag = null; viewport.classList.remove("dragging"); markViewDirty();
-  };
-  viewport.addEventListener("pointerup", stop); viewport.addEventListener("pointercancel", stop);
+  viewport.addEventListener("pointerup", event => finishDrag(event));
+  viewport.addEventListener("pointercancel", event => finishDrag(event, true));
+  viewport.addEventListener("lostpointercapture", event => finishDrag(event, true));
+  window.addEventListener("pointerup", event => finishDrag(event));
+  window.addEventListener("pointercancel", event => finishDrag(event, true));
+  window.addEventListener("blur", () => finishDrag(null, true));
+  viewport.addEventListener("click", event => {
+    if (event.detail && performance.now() < suppressClickUntil) {
+      event.preventDefault(); event.stopPropagation();
+    }
+  }, true);
   const gesture = { active: false, scale: 1, endedAt: -Infinity };
   const gesturePoint = event => {
     const rect = viewport.getBoundingClientRect();
@@ -1356,6 +1748,7 @@ function setupGraphGestures() {
   };
   viewport.addEventListener("wheel", event => {
     event.preventDefault();
+    finishDrag(null, true);
     const rect = viewport.getBoundingClientRect(), intent = wheelIntent(event, rect);
     if (intent.kind === "zoom") {
       // WebKit 同时发出 gesture 和 ctrl-wheel 时只处理 gesture，避免一次捏合放大两次。
@@ -1367,7 +1760,7 @@ function setupGraphGestures() {
     }
   }, { passive: false });
   viewport.addEventListener("gesturestart", event => {
-    event.preventDefault(); gesture.active = true; gesture.scale = Number(event.scale) || 1;
+    event.preventDefault(); finishDrag(null, true); gesture.active = true; gesture.scale = Number(event.scale) || 1;
   }, { passive: false });
   viewport.addEventListener("gesturechange", event => {
     if (!gesture.active) return;
@@ -1381,6 +1774,8 @@ function setupGraphGestures() {
     event.preventDefault(); gesture.active = false; gesture.endedAt = performance.now();
   }, { passive: false });
   viewport.addEventListener("keydown", event => {
+    if (event.key === "Escape" && drag) { event.preventDefault(); finishDrag(null, true); return; }
+    if (event.key === "Escape" && ui.selectedEdgeId) { event.preventDefault(); selectEdge(null); return; }
     if (event.target !== viewport) return;
     const actions = { "+": () => zoomGraph(1.2), "=": () => zoomGraph(1.2), "-": () => zoomGraph(1 / 1.2),
       "0": fitGraph, ArrowLeft: () => { view.panX += 50; }, ArrowRight: () => { view.panX -= 50; },
@@ -1396,6 +1791,7 @@ function applyTheme(theme) {
   }
 }
 
+installActionIcons();
 setupEvents();
 createReading(false);
 renderAll();

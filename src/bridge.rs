@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const VIEW_ID: &str = "atlas";
+// 宿主未分组插件视图的工具窗口 ID；网页不能提供其它窗口或宿主命令。
+const TOOL_WINDOW_ID: &str = "plugin.treedeep.atlas.atlas";
 fn refresh_timer(project_id: &str) -> String {
     stable_id("atlas-refresh", project_id)
 }
@@ -254,6 +256,8 @@ impl AtlasBridge {
             "capabilities":{
                 "hostAgentPrefill":true,"hostAgentExecution":false,"compatibleApi":true,
                 "semantic":true,"externalSources":true,"cargoMetadata":true,"streaming":true,"cancel":true,
+                "windowModeRequests":true,"windowModes":["window","dockPinned"],
+                "windowModeStatus":"host-command-required",
                 "backend":session.workspace.config.ai.mode,"granted":self.grants
             }
         })
@@ -720,6 +724,7 @@ impl AtlasBridge {
                 }
                 Ok(self.state(session))
             }
+            "set-window-mode" => self.set_window_mode(session, payload),
             "select-node" => self.select_node(session, project, required(payload, "nodeId")?),
             "open-source" => {
                 let node = self.node(session, required(payload, "nodeId")?)?;
@@ -727,16 +732,21 @@ impl AtlasBridge {
                     .source
                     .as_ref()
                     .ok_or_else(|| BridgeError::new("SOURCE_UNAVAILABLE", "此节点没有源码"))?;
-                self.verify_anchor(session, project, anchor)?;
                 if node.external || relative_path(&session.root, &anchor.path).is_none() {
                     return Err(BridgeError::new(
                         "PREVIEW_ONLY",
                         "外部库源码已在 Atlas 右栏预览；宿主原生跳转不支持该外部路径",
                     ));
                 }
+                let text = self.verify_anchor(session, project, anchor)?;
                 let path = absolute_path(&session.root, &anchor.path)?;
-                host::open_location(&path, anchor.range.start.line, anchor.range.start.character)?;
-                Ok(json!({"opened":true,"projectId":session.workspace.config.project_id}))
+                // 声明范围包含文档和属性；实际跳转使用当前文本的声明标识符，避免落在注释或同名属性上。
+                let position = semantic_position(&text, &node);
+                host::open_location(&path, position.line, position.character)?;
+                Ok(
+                    json!({"opened":true,"projectId":session.workspace.config.project_id,
+                    "location":{"path":path,"line":position.line,"character":position.character}}),
+                )
             }
             "semantic" => self.semantic(session, project, payload),
             "expand-dependency" => {
@@ -1562,18 +1572,78 @@ impl AtlasBridge {
         }).map(|result| result.to_string()).map_err(Error::from)
     }
 
+    fn set_window_mode(&self, session: &Session, payload: &Value) -> Result<Value> {
+        if ["command", "commandId", "windowId", "viewId", "target"]
+            .iter()
+            .any(|field| payload.get(field).is_some())
+        {
+            return Err(BridgeError::new(
+                "INVALID_REQUEST",
+                "窗口操作仅接受 Atlas 自身的模式，不接受命令或目标窗口字段",
+            ));
+        }
+        let mode = required(payload, "mode")?;
+        let (command, message) = match mode {
+            "window" => (
+                "toolwindow.viewMode.window",
+                "已请求宿主将 Atlas 切换为独立窗口；实际创建结果由宿主提示。",
+            ),
+            "dockPinned" => (
+                "toolwindow.viewMode.dockPinned",
+                "已请求宿主将 Atlas 恢复为停靠窗口。",
+            ),
+            _ => {
+                return Err(BridgeError::new(
+                    "INVALID_REQUEST",
+                    "窗口模式仅支持 window 或 dockPinned",
+                ));
+            }
+        };
+        // 使用锁定 SDK 已有的公开命令接口；固定动作和原始字符串参数，不能变成任意命令执行桥。
+        // 老宿主可能尚未注册 window；绝不偷偷改成 undock/放大，也不把接受请求当作原生窗口已创建。
+        host::execute_command(command, Some(TOOL_WINDOW_ID)).map_err(|error| match error {
+            Error::NotFound(_) => BridgeError::new(
+                "WINDOW_MODE_UNAVAILABLE",
+                "当前 OpenIDEA 不支持此工具窗口模式；独立窗口需要包含该功能的宿主构建。",
+            ),
+            Error::Denied(_) => BridgeError::new(
+                "PERMISSION_DENIED",
+                "窗口模式需要 Atlas 的可选 ide.commands 权限，请在插件权限中授权后重试。",
+            ),
+            other => BridgeError::from(other),
+        })?;
+        Ok(json!({
+            "projectId":session.workspace.config.project_id,"mode":mode,
+            "status":"requested","message":message
+        }))
+    }
+
     pub fn command(
         &mut self,
         id: &str,
         ctx: &Invocation,
     ) -> std::result::Result<Option<String>, Error> {
-        if !matches!(id, "open" | "refresh" | "focus-current" | "export") {
+        if !matches!(
+            id,
+            "open" | "refresh" | "focus-current" | "export" | "open-window" | "dock-window"
+        ) {
             return Err(Error::NotFound(format!("command {id}")));
         }
         host::reveal_view(VIEW_ID)?;
         self.with_session(ctx, |this, session, project| {
             if id == "open" {
                 return Ok(None);
+            }
+            if matches!(id, "open-window" | "dock-window") {
+                let mode = if id == "open-window" {
+                    "window"
+                } else {
+                    "dockPinned"
+                };
+                let result = this.set_window_mode(session, &json!({"mode":mode}))?;
+                return Ok(Some(
+                    result["message"].as_str().unwrap_or_default().to_string(),
+                ));
             }
             if id == "export" {
                 let exported = this.export(session, project)?;
@@ -2314,15 +2384,17 @@ fn semantic_position_inner(source: &str, node: &GraphNode) -> openidea_plugin::P
         .map(|a| &a.range.start)
         .cloned()
         .unwrap_or_default();
-    struct IdentSearch<'a> {
+    struct DeclarationSearch<'a> {
         source: &'a str,
         name: &'a str,
+        kind: &'a str,
         range: &'a SourceRange,
         found: Option<openidea_plugin::Position>,
     }
-    impl<'ast> syn::visit::Visit<'ast> for IdentSearch<'_> {
-        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+    impl DeclarationSearch<'_> {
+        fn consider(&mut self, kind: &str, ident: &syn::Ident) {
             if self.found.is_some()
+                || kind != self.kind
                 || ident.to_string().trim_start_matches("r#") != self.name.trim_start_matches("r#")
             {
                 return;
@@ -2330,27 +2402,70 @@ fn semantic_position_inner(source: &str, node: &GraphNode) -> openidea_plugin::P
             let start = ident.span().start();
             let line = start.line.saturating_sub(1) as u32;
             let text = self.source.lines().nth(line as usize).unwrap_or_default();
-            let column = text
+            let character = text
                 .chars()
                 .take(start.column)
                 .map(|c| c.len_utf16() as u32)
                 .sum();
-            let position = Position {
-                line,
-                character: column,
-            };
+            let position = Position { line, character };
             if contains_position(self.range, &position) {
-                self.found = Some(openidea_plugin::Position {
-                    line,
-                    character: column,
-                });
+                self.found = Some(openidea_plugin::Position { line, character });
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for DeclarationSearch<'_> {
+        fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            // 只接受对应声明的 ident，不能把同名属性、可见性路径或函数体引用误当作声明位置。
+            match item {
+                syn::Item::Fn(item) => self.consider("function", &item.sig.ident),
+                syn::Item::Mod(item) => self.consider("module", &item.ident),
+                syn::Item::Struct(item) => self.consider("struct", &item.ident),
+                syn::Item::Enum(item) => self.consider("enum", &item.ident),
+                syn::Item::Union(item) => self.consider("union", &item.ident),
+                syn::Item::Trait(item) => self.consider("trait", &item.ident),
+                syn::Item::Type(item) => self.consider("type", &item.ident),
+                syn::Item::Const(item) => self.consider("constant", &item.ident),
+                syn::Item::Static(item) => self.consider("constant", &item.ident),
+                syn::Item::Macro(item) => {
+                    if let Some(ident) = &item.ident {
+                        self.consider("macro", ident);
+                    }
+                }
+                _ => {}
+            }
+            if self.found.is_none() {
+                syn::visit::visit_item(self, item);
+            }
+        }
+        fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+            match item {
+                syn::ImplItem::Fn(item) => self.consider("method", &item.sig.ident),
+                syn::ImplItem::Type(item) => self.consider("type", &item.ident),
+                syn::ImplItem::Const(item) => self.consider("constant", &item.ident),
+                _ => {}
+            }
+            if self.found.is_none() {
+                syn::visit::visit_impl_item(self, item);
+            }
+        }
+        fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+            match item {
+                syn::TraitItem::Fn(item) => self.consider("method", &item.sig.ident),
+                syn::TraitItem::Type(item) => self.consider("type", &item.ident),
+                syn::TraitItem::Const(item) => self.consider("constant", &item.ident),
+                _ => {}
+            }
+            if self.found.is_none() {
+                syn::visit::visit_trait_item(self, item);
             }
         }
     }
     if let (Ok(file), Some(anchor)) = (syn::parse_file(source), &node.source) {
-        let mut search = IdentSearch {
+        let mut search = DeclarationSearch {
             source,
             name: &node.name,
+            kind: &node.kind,
             range: &anchor.range,
             found: None,
         };
@@ -2359,6 +2474,7 @@ fn semantic_position_inner(source: &str, node: &GraphNode) -> openidea_plugin::P
             return found;
         }
     }
+    // 文件/目标/控制流等没有命名声明；保留其经过版本校验的源码范围起点。
     openidea_plugin::Position {
         line: fallback.line,
         character: fallback.character,
@@ -2509,6 +2625,22 @@ mod host_boundary_tests {
         let opened = reply(&mut bridge, &host, "open-source", json!({"nodeId":node.id}));
         assert_eq!(opened["error"]["code"], "PREVIEW_ONLY");
         assert!(host.opened_locations().is_empty());
+        // 即使节点的 external 标记损坏，项目根边界也独立阻止把外包路径交给原生跳转。
+        bridge
+            .sessions
+            .get_mut("/project")
+            .unwrap()
+            .graph
+            .as_mut()
+            .unwrap()
+            .nodes
+            .iter_mut()
+            .find(|item| item.id == node.id)
+            .unwrap()
+            .external = false;
+        let outside = reply(&mut bridge, &host, "open-source", json!({"nodeId":node.id}));
+        assert_eq!(outside["error"]["code"], "PREVIEW_ONLY");
+        assert!(host.opened_locations().is_empty());
         let note = reply(
             &mut bridge,
             &host,
@@ -2627,6 +2759,7 @@ mod host_boundary_tests {
         let source = "/* 中文🙂 */ pub fn target() {}\n";
         let node = GraphNode {
             name: "target".into(),
+            kind: "function".into(),
             source: Some(SourceAnchor {
                 range: SourceRange {
                     start: Position {

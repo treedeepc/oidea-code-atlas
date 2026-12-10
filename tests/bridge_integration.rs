@@ -5,7 +5,9 @@ use openidea_plugin::{
 };
 use openidea_plugin_treedeep_atlas::{Main, ai, model::SourceAnchor};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ROOT: &str = "/project";
@@ -973,4 +975,192 @@ fn failed_ai_launch_broadcasts_committed_revision_before_next_user_save() {
         Some(state["workspace"]["revision"].as_u64().unwrap() + 2)
     );
     success(&mut plugin, &host, "save-note", note_payload(&current));
+}
+
+#[test]
+fn native_window_request_is_fixed_permission_gated_and_project_bound() {
+    let (host, mut plugin, state) = setup();
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    for action in [
+        "toolwindow.viewMode.window",
+        "toolwindow.viewMode.dockPinned",
+    ] {
+        let calls = calls.clone();
+        host.on_command(action, move |arg| {
+            assert_eq!(arg, Some("plugin.treedeep.atlas.atlas"));
+            calls.borrow_mut().push(action.to_owned());
+            Ok(None)
+        });
+    }
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "set-window-mode",
+            json!({"mode":"window"})
+        )["error"]["code"],
+        "PERMISSION_DENIED"
+    );
+    assert!(calls.borrow().is_empty());
+    let capabilities = CAPS
+        .iter()
+        .copied()
+        .chain(std::iter::once("ide.commands"))
+        .collect::<Vec<_>>();
+    let host = host.with_capabilities(&capabilities);
+    for mode in ["window", "dockPinned"] {
+        let result = success(&mut plugin, &host, "set-window-mode", json!({"mode":mode}));
+        assert_eq!(result["status"], "requested");
+        assert_eq!(result["mode"], mode);
+        assert!(
+            result.get("opened").is_none(),
+            "接受动作不能伪报原生窗口已创建"
+        );
+    }
+    assert_eq!(calls.borrow().len(), 2);
+    for payload in [
+        json!({"mode":"float"}),
+        json!({"mode":"window","windowId":"plugin.other.panel"}),
+        json!({"mode":"window","command":"other.action"}),
+    ] {
+        assert_eq!(
+            send(&mut plugin, &host, "set-window-mode", payload)["error"]["code"],
+            "INVALID_REQUEST"
+        );
+    }
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "set-window-mode",
+            json!({"mode":"window","projectId":"another-project"})
+        )["error"]["code"],
+        "PROJECT_MISMATCH"
+    );
+    assert_eq!(calls.borrow().len(), 2);
+    assert_eq!(
+        success(&mut plugin, &host, "ready", json!({}))["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    let requested = plugin
+        .run_command("open-window", &host.invocation(), None)
+        .unwrap()
+        .unwrap();
+    assert!(requested.contains("已请求"));
+    assert_eq!(calls.borrow().len(), 3);
+    host.set_project_root(None);
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "set-window-mode",
+            json!({"mode":"window"})
+        )["error"]["code"],
+        "NO_PROJECT"
+    );
+    assert_eq!(calls.borrow().len(), 3);
+}
+
+#[test]
+fn native_window_missing_host_action_is_reported_without_fallback() {
+    let (host, mut plugin, _) = setup();
+    let capabilities = CAPS
+        .iter()
+        .copied()
+        .chain(std::iter::once("ide.commands"))
+        .collect::<Vec<_>>();
+    let host = host.with_capabilities(&capabilities);
+    let fallback_calls = Rc::new(RefCell::new(0));
+    for action in [
+        "toolwindow.viewMode.undock",
+        "toolwindow.maximize",
+        "toolwindow.viewMode.dockPinned",
+    ] {
+        let calls = fallback_calls.clone();
+        host.on_command(action, move |_| {
+            *calls.borrow_mut() += 1;
+            Ok(None)
+        });
+    }
+    let result = send(
+        &mut plugin,
+        &host,
+        "set-window-mode",
+        json!({"mode":"window"}),
+    );
+    assert_eq!(result["error"]["code"], "WINDOW_MODE_UNAVAILABLE");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("不支持")
+    );
+    assert_eq!(*fallback_calls.borrow(), 0);
+}
+
+#[test]
+fn source_navigation_uses_current_declaration_identifiers_and_utf16() {
+    let (host, mut plugin, _) = setup();
+    let source = "mod scope {\n    /// target mentions target before the declaration.\n    #[target]\n    /* 中文🙂 */ pub(in crate::scope) fn target() {}\n}\nstruct Worker;\nimpl Worker {\n    #[work]\n    /* 😀 */ pub fn work(&self) {}\n}\n#[r#type]\npub fn r#type() {}\n";
+    host.add_file("src/lib.rs", source);
+    let state = success(&mut plugin, &host, "refresh", json!({}));
+    for (name, kind, declaration) in [
+        ("target", "function", "fn target"),
+        ("work", "method", "fn work"),
+        ("type", "function", "fn r#type"),
+    ] {
+        let selected = state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["name"] == name && node["kind"] == kind)
+            .unwrap();
+        let (line, text) = source
+            .lines()
+            .enumerate()
+            .find(|(_, text)| text.contains(declaration))
+            .unwrap();
+        let byte_column = text.find(declaration).unwrap() + "fn ".len();
+        let character = text[..byte_column].encode_utf16().count() as u32;
+        let result = success(
+            &mut plugin,
+            &host,
+            "open-source",
+            json!({"nodeId":selected["id"]}),
+        );
+        assert_eq!(
+            host.opened_locations().last().unwrap(),
+            &("/project/src/lib.rs".to_owned(), line as u32, character)
+        );
+        assert_eq!(result["location"]["line"], line);
+        assert_eq!(result["location"]["character"], character);
+    }
+    // 即使没收到文件事件、快照 ID 仍旧，也必须先比较当前文本 hash；不得把旧节点跳到新文件。
+    let before = host.opened_locations().len();
+    host.add_file(
+        "src/lib.rs",
+        &source.replace("fn target() {}", "fn target() { unreachable!(); }"),
+    );
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "open-source",
+            json!({"nodeId":node(&state,"target")["id"]})
+        )["error"]["code"],
+        "STALE_SOURCE"
+    );
+    assert_eq!(host.opened_locations().len(), before);
+    let unsaved = format!("// 未保存位置调整\n{source}");
+    host.open_editor("/project/src/lib.rs", "rust", &unsaved, &[(0, 0, 0, 0)]);
+    let refreshed = success(&mut plugin, &host, "refresh", json!({}));
+    let selected = node(&refreshed, "target");
+    assert_eq!(selected["source"]["unsaved"], true);
+    let result = success(
+        &mut plugin,
+        &host,
+        "open-source",
+        json!({"nodeId":selected["id"]}),
+    );
+    assert_eq!(result["location"]["line"], 4);
 }

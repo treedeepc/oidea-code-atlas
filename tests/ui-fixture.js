@@ -53,8 +53,8 @@ export function makeFixture() {
       ai: { mode: "host-agent", providerId: "", endpoint: "", model: "", secretName: "atlas-model-key" } },
     notes: [], readings: [], analyses: [], requests: [],
     view: { selectedNode: null, focusedNode: null, expanded: [], pinned: [], hidden: [], path: [], filters: [],
-      query: "", zoom: 0, panX: 0, panY: 0, tab: "overview" } };
+      query: "", zoom: 0, panX: 0, panY: 0, tab: "overview", nodePositions: {} } };
   return { projectId, graph, workspace, projectRoot: graph.project.root, capabilities: { hostAgentPrefill: true, compatibleApi: true,
     semantic: true, externalSources: true, cargoMetadata: true, streaming: true, cancel: true,
-    backend: "host-agent", hostAgentExecution: false }, status: "partial", warnings: [] };
+    backend: "host-agent", hostAgentExecution: false, windowModeRequests: true, windowModes: ["window", "dockPinned"], windowModeStatus: "host-command-required" }, status: "partial", warnings: [] };
 }

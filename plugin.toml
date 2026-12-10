@@ -16,6 +16,8 @@ activation = ["on-view:atlas"]
 required = ["project.read", "project.write", "editor.read", "events"]
 # 可选能力逐项由宿主批准；默认不运行 Cargo，不发送网络请求，不自动选择模型。
 optional = [
+  # 独立窗口/恢复停靠仅调用固定的宿主工具窗口动作；旧宿主会明确报告不支持。
+  "ide.commands",
   "code.semantics",
   "agents",
   "process:cargo",
@@ -44,6 +46,16 @@ category = "Atlas"
 [[contributes.commands]]
 id = "export"
 title = "Atlas：导出当前项目阅读成果"
+category = "Atlas"
+
+[[contributes.commands]]
+id = "open-window"
+title = "Atlas：请求独立窗口"
+category = "Atlas"
+
+[[contributes.commands]]
+id = "dock-window"
+title = "Atlas：请求恢复停靠窗口"
 category = "Atlas"
 
 [[contributes.views]]

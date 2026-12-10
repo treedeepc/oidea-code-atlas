@@ -9,14 +9,14 @@ export const NODE_LABELS = {
 };
 export const EDGE_LABELS = {
   contains: "包含", "declares-dependency": "声明依赖", "resolves-dependency": "解析依赖",
-  calls: "调用", references: "引用", implements: "实现", "uses-type": "使用类型"
+  "locks-dependency": "锁文件依赖", calls: "调用", references: "引用", implements: "实现", "uses-type": "使用类型"
 };
 export const AI_LABELS = {
   explain: "源码解读", architecture: "架构梳理", pattern: "模式分析",
   learn: "随读学习", summary: "阅读摘要", flow: "静态流程讲解"
 };
 export const REQUEST_LABELS = {
-  pending: "等待处理", "handed-off": "已预填 · 等待回写", streaming: "正在生成",
+  pending: "等待处理", "handed-off": "等待 IDE Agent 回写", streaming: "正在生成",
   completed: "已回写", cancelled: "已停止接收", failed: "请求失败"
 };
 export const ACTIVE_REQUESTS = new Set(["pending", "handed-off", "streaming"]);
@@ -29,6 +29,62 @@ export function canUpdateRequest(previous, incoming) {
 }
 export const ARRAY_FIELDS = ["notes", "readings", "analyses", "requests"];
 export const GRAPH_LIMIT = 220;
+export const MIN_GRAPH_ZOOM = 0.000001;
+export const NODE_POSITION_LIMIT = 10000000;
+export const MAX_NODE_POSITIONS = 20000;
+export const PANEL_WIDTH_LIMITS = {
+  navigation: { min: 220, max: 440, default: 260 },
+  inspector: { min: 300, max: 720, default: 380 }
+};
+export function sanitizePanelWidths(value) {
+  return Object.fromEntries(Object.entries(PANEL_WIDTH_LIMITS).map(([name, limit]) => {
+    const width = value?.[name];
+    return [name, typeof width === "number" && Number.isFinite(width) ? clamp(width, limit.min, limit.max) : limit.default];
+  }));
+}
+/** 窄窗口只收敛本次显示宽度，绝不把响应式结果写回用户保存的偏好。 */
+export function fittedPanelWidths(preferred, available, navigationVisible = true) {
+  const widths = sanitizePanelWidths(preferred);
+  const handles = navigationVisible ? 12 : 6;
+  const mapWidth = Math.min(320, Math.max(190, available - (navigationVisible ? 220 : 0) - 300 - handles));
+  const budget = Math.max(0, available - handles - mapWidth);
+  if (!navigationVisible) return { ...widths, inspector: Math.min(widths.inspector, Math.max(300, budget)) };
+  const excess = Math.max(0, widths.navigation + widths.inspector - budget);
+  const navFlex = widths.navigation - 220, inspectorFlex = widths.inspector - 300;
+  const totalFlex = navFlex + inspectorFlex;
+  if (excess && totalFlex) {
+    widths.navigation -= Math.min(navFlex, excess * navFlex / totalFlex);
+    widths.inspector -= Math.min(inspectorFlex, excess * inspectorFlex / totalFlex);
+  }
+  return widths;
+}
+const validPosition = value => value && !Array.isArray(value) &&
+  typeof value.x === "number" && typeof value.y === "number" &&
+  Number.isFinite(value.x) && Number.isFinite(value.y) &&
+  Math.abs(value.x) <= NODE_POSITION_LIMIT && Math.abs(value.y) <= NODE_POSITION_LIMIT;
+export function sanitizeNodePositions(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const result = [], encoder = new TextEncoder();
+  // 图可能处于 loading、部分分析或外库惰性加载阶段，缺席不代表删除；仅格式化明确清空位置。
+  for (const [id, position] of Object.entries(value)) {
+    if (!id || encoder.encode(id).byteLength > 256 || !validPosition(position)) continue;
+    result.push([id, { x: position.x, y: position.y }]);
+    if (result.length >= MAX_NODE_POSITIONS) break;
+  }
+  return Object.fromEntries(result);
+}
+export function graphPoint(point, view) {
+  const zoom = clamp(view.zoom || 1, MIN_GRAPH_ZOOM, 3);
+  return { x: (point.x - (Number(view.panX) || 0)) / zoom, y: (point.y - (Number(view.panY) || 0)) / zoom };
+}
+export function draggedNodePosition(point, offset, view) {
+  const location = graphPoint(point, view);
+  return { x: clamp(location.x - offset.x, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT),
+    y: clamp(location.y - offset.y, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT) };
+}
+export function canOpenSource(node) {
+  return Boolean(node && !node.external && node.source?.package?.workspace === true && text(node.source.path).trim());
+}
 
 export function text(value) { return value == null ? "" : String(value); }
 export function array(value) { return Array.isArray(value) ? value : []; }
@@ -64,7 +120,7 @@ export function normalizeWorkspace(workspace) {
   const source = workspace || {};
   const result = { ...source, revision: Number(source.revision) || 0,
     config: { ...source.config, ai: { mode: "host-agent", providerId: "", endpoint: "", model: "",
-      secretName: "atlas-model-key", ...source.config?.ai } }, view: { ...source.view } };
+      secretName: "atlas-model-key", ...source.config?.ai } }, view: { ...source.view, nodePositions: sanitizeNodePositions(source.view?.nodePositions) } };
   for (const key of ARRAY_FIELDS) result[key] = array(source[key]);
   return result;
 }
@@ -72,24 +128,80 @@ export function normalizeGraph(graph) {
   if (!graph || !Array.isArray(graph.nodes)) return null;
   const seen = new Set();
   const nodes = graph.nodes.filter(n => n && typeof n.id === "string" && !seen.has(n.id) && seen.add(n.id));
+  const nodeMap = new Map(nodes.map(node => [node.id, node]));
   return { ...graph, nodes, packages: array(graph.packages), edges: array(graph.edges)
-    .filter(e => e && seen.has(e.from) && seen.has(e.to)), coverage: graph.coverage || {} };
+    .filter(e => e && seen.has(e.from) && seen.has(e.to) && !legacyDependencyContainment(e, nodeMap)),
+    coverage: graph.coverage || {} };
+}
+function legacyDependencyContainment(edge, nodes) {
+  const from = nodes.get(edge.from), to = nodes.get(edge.to);
+  // 旧缓存用根 contains 做外包目录分组；它不是依赖来源，不能作为结构或路径证据。
+  return edge.kind === "contains" && from && !from.external && to?.external && to.kind === "package";
 }
 export function indexGraph(graph) {
   const nodes = new Map(array(graph?.nodes).map(n => [n.id, n]));
   const children = new Map();
   const parents = new Map();
   for (const node of nodes.values()) {
-    if (node.parentId && nodes.has(node.parentId)) parents.set(node.id, node.parentId);
+    if (node.parentId && nodes.has(node.parentId) &&
+      !legacyDependencyContainment({ from: node.parentId, to: node.id, kind: "contains" }, nodes)) parents.set(node.id, node.parentId);
   }
   for (const edge of array(graph?.edges)) {
-    if (edge.kind === "contains" && !parents.has(edge.to) && edge.from !== edge.to) parents.set(edge.to, edge.from);
+    if (edge.kind === "contains" && !legacyDependencyContainment(edge, nodes) &&
+      !parents.has(edge.to) && edge.from !== edge.to) parents.set(edge.to, edge.from);
   }
   for (const [child, parent] of parents) {
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push(child);
   }
   return { nodes, children, parents };
+}
+/**
+ * 导航使用真实父链整理可见节点，和输入数组/画布坐标顺序无关。
+ * 项目源码与外库分区仅用于阅读；不会生成 contains 或依赖关系。
+ */
+export function navigationSections(graph, visibleNodes) {
+  const index = indexGraph(graph);
+  const packages = new Map(array(graph?.packages).map(pkg => [pkg.id, pkg]));
+  const category = node => node.external ? "dependencies" : "workspace";
+  const rank = { project: 0, package: 1, target: 2, file: 3, module: 4 };
+  const compare = (a, b) => (rank[a.kind] ?? 5) - (rank[b.kind] ?? 5) ||
+    text(a.name).localeCompare(text(b.name), "zh-CN", { numeric: true }) || text(a.id).localeCompare(text(b.id));
+  return [
+    { id: "workspace", title: "项目源码", hint: "按包、文件和符号展开", icon: "code" },
+    { id: "dependencies", title: "第三方依赖", hint: "按需展开，查看版本与来源", icon: "package" }
+  ].map(section => {
+    const nodes = array(visibleNodes).filter(node => category(node) === section.id);
+    const visible = new Set(nodes.map(node => node.id)), children = new Map(), roots = [];
+    for (const node of nodes) {
+      // 搜索与聚焦可能略去中间层，缩进只计算仍在列表中的祖先。
+      const parent = ancestors(node.id, index).find(id => visible.has(id));
+      if (!parent) roots.push(node);
+      else { if (!children.has(parent)) children.set(parent, []); children.get(parent).push(node); }
+    }
+    const rows = [], seen = new Set();
+    const append = (node, depth) => {
+      if (seen.has(node.id)) return;
+      seen.add(node.id);
+      const pkg = node.source?.package || packages.get(node.packageId);
+      const location = text(node.source?.path || (node.kind === "package" ? pkg?.manifestPath : ""));
+      const line = node.source?.range?.start?.line;
+      const sourceType = text(pkg?.source);
+      const origin = sourceType.startsWith("registry") ? "包仓库" : sourceType.startsWith("git") ? "Git 源" :
+        sourceType.startsWith("path") ? "本地路径" : pkg?.workspace ? "工作区" : "外部来源";
+      const detail = node.external && node.kind === "package" ?
+        [text(pkg?.version), origin].filter(Boolean).join(" · ") :
+        location ? location + (node.kind !== "file" && Number.isInteger(line) ? ":" + (line + 1) : "") :
+          node.kind === "project" ? "工作区根节点" : text(node.qualifiedName);
+      rows.push({ node, depth, detail, version: text(pkg?.version), typeLabel:
+        node.external && node.kind === "package" ? "外部包" : label(node.kind) });
+      for (const child of (children.get(node.id) || []).sort(compare)) append(child, depth + 1);
+    };
+    for (const node of roots.sort(compare)) append(node, 0);
+    // 异常循环/局部图仍可浏览，每个节点只显示一次。
+    for (const node of nodes.slice().sort(compare)) append(node, 0);
+    return { ...section, rows, total: rows.length };
+  });
 }
 export function initialExpanded(graph) {
   return array(graph?.nodes).filter(n => !n.external && ["project", "package", "target"].includes(n.kind)).map(n => n.id);
@@ -130,8 +242,9 @@ export function kindMatches(node, kind) {
 }
 export function relations(graph, id, direction = "both", options = {}) {
   const result = new Set([id]);
-  const queue = [id];
-  const edges = array(graph?.edges).filter(e => (options.candidates !== false || e.confidence !== "candidate") &&
+  const queue = [id], index = indexGraph(graph);
+  const edges = array(graph?.edges).filter(e => !legacyDependencyContainment(e, index.nodes) &&
+    (options.candidates !== false || e.confidence !== "candidate") &&
     (!options.edgeKind || options.edgeKind === "all" || e.kind === options.edgeKind));
   for (let at = 0; at < queue.length; at++) {
     const current = queue[at];
@@ -153,6 +266,7 @@ export function shortestPath(graph, start, end, options = {}) {
   if (!index.nodes.has(start) || !index.nodes.has(end)) return [];
   const adjacency = new Map();
   for (const edge of array(graph?.edges)) {
+    if (legacyDependencyContainment(edge, index.nodes)) continue;
     if (options.candidates === false && edge.confidence === "candidate") continue;
     if (options.edgeKind && options.edgeKind !== "all" && edge.kind !== options.edgeKind) continue;
     if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
@@ -218,13 +332,62 @@ export function visibleGraph(graph, view, options = {}) {
   // 达到画布预算时优先保留当前选择、阅读路径和固定节点，避免关键证据突然消失。
   const priority = n => (n.id === view.selectedNode ? 0 : path.has(n.id) ? 1 : pinned.has(n.id) ? 2 : 3);
   const displayed = nodes.slice().sort((a, b) => priority(a) - priority(b)).slice(0, options.limit || GRAPH_LIMIT);
-  const ids = new Set(displayed.map(n => n.id));
-  const edges = array(graph?.edges).filter(e => ids.has(e.from) && ids.has(e.to) &&
-    (options.candidates !== false || e.confidence !== "candidate") &&
-    (!options.edgeKind || options.edgeKind === "all" || e.kind === options.edgeKind));
+  const edges = visibleEdges(graph, displayed, view, options, index);
   return { nodes: displayed, allNodes: nodes, edges, total: nodes.length, truncated: displayed.length < nodes.length, matched };
 }
-export function layoutGraph(nodes, graph) {
+function visibleEdges(graph, displayed, view, options, index) {
+  const ids = new Set(displayed.map(node => node.id)), hidden = new Set(array(view.hidden));
+  const blocked = id => hidden.has(id) || ancestors(id, index).some(parent => hidden.has(parent));
+  const nearest = id => {
+    if (blocked(id)) return null;
+    if (ids.has(id)) return id;
+    // 只沿真实父链投影，绝不兜底到项目根；原始端点与证据一并保留，投影不是新发现的关系。
+    return ancestors(id, index).find(parent => ids.has(parent) && index.nodes.get(parent)?.kind !== "project") || null;
+  };
+  const edges = [], grouped = new Map();
+  for (const edge of array(graph?.edges)) {
+    if (legacyDependencyContainment(edge, index.nodes) ||
+      options.candidates === false && edge.confidence === "candidate" ||
+      options.edgeKind && options.edgeKind !== "all" && edge.kind !== options.edgeKind) continue;
+    const fromNode = index.nodes.get(edge.from), toNode = index.nodes.get(edge.to);
+    if (!fromNode || !toNode) continue;
+    const external = edge.kind !== "contains" && (fromNode.external || toNode.external);
+    const from = external ? nearest(edge.from) : ids.has(edge.from) ? edge.from : null;
+    const to = external ? nearest(edge.to) : ids.has(edge.to) ? edge.to : null;
+    if (!from || !to || from === to && edge.from !== edge.to) continue;
+    if (!external) { edges.push(edge); continue; }
+    const key = JSON.stringify([from, to, edge.kind, edge.confidence]);
+    const existing = grouped.get(key), projected = from !== edge.from || to !== edge.to;
+    if (existing) {
+      existing.sourceEdges.push(edge);
+      existing.projected ||= projected;
+    } else {
+      const item = { ...edge, from, to, projected, originalFrom: edge.from, originalTo: edge.to, sourceEdges: [edge] };
+      grouped.set(key, item); edges.push(item);
+    }
+  }
+  return edges;
+}
+function sameLocalScope(from, to, index) {
+  if (!from || !to || from.external !== to.external) return false;
+  const a = from.source, b = to.source;
+  if (a?.path && b?.path) return a.path === b.path && a.package?.id === b.package?.id;
+  const container = node => [node.id, ...ancestors(node.id, index)].find(id =>
+    ["file", "module"].includes(index.nodes.get(id)?.kind));
+  const local = container(from);
+  return Boolean(local && local === container(to));
+}
+export function edgeVisibleByDefault(edge, index, options = {}) {
+  if (options.allEdges || options.nodeCount <= 18) return true;
+  const inPath = array(options.path).some((id, n) => id === edge.from && options.path[n + 1] === edge.to);
+  if (inPath || edge.from === options.selectedNode || edge.to === options.selectedNode) return true;
+  const from = index.nodes.get(edge.from), to = index.nodes.get(edge.to);
+  if (edge.kind === "calls" && (["function", "method"].includes(from?.kind) &&
+    ["function", "method"].includes(to?.kind) || sameLocalScope(from, to, index))) return true;
+  return Boolean(edge.kind === "contains" && from && to && from.external === to.external &&
+    (!from.external || from.packageId === to.packageId) && (index.children.get(edge.from)?.length || 0) <= 6);
+}
+export function layoutGraph(nodes, graph, nodePositions = {}) {
   const index = indexGraph(graph), positions = new Map(), groups = [];
   const width = 220, height = 66, stepX = 252, stepY = 102;
   const sorted = list => list.slice().sort((a, b) =>
@@ -272,7 +435,7 @@ export function layoutGraph(nodes, graph) {
     const top = cursorY;
     cursorY = placeLayers(workspaceLayers, top + 54) + 14;
     groups.push({ kind: "workspace", label: "工作区 · " + workspace.length + " 个节点",
-      x: 16, y: top, width: canvasWidth - 32, height: cursorY - top });
+      x: 16, y: top, width: canvasWidth - 32, height: cursorY - top, nodeIds: workspace.map(node => node.id) });
     cursorY += 28;
   }
   if (packages.length) {
@@ -291,10 +454,33 @@ export function layoutGraph(nodes, graph) {
     }
     cursorY += 14;
     groups.push({ kind: "external", label: "外部依赖 · " + packages.length + " 个包 · 按需展开",
-      x: 16, y: top, width: canvasWidth - 32, height: cursorY - top });
+      x: 16, y: top, width: canvasWidth - 32, height: cursorY - top, nodeIds: packages.flat().map(node => node.id) });
     cursorY += 20;
   }
-  return { positions, groups, width: canvasWidth, height: Math.max(300, cursorY) };
+  return positionLayout({ positions, groups, width: canvasWidth, height: Math.max(300, cursorY) }, nodePositions);
+}
+export function positionLayout(layout, nodePositions) {
+  const positions = new Map([...layout.positions].map(([id, position]) => {
+    const custom = Object.hasOwn(nodePositions, id) ? nodePositions[id] : null;
+    return [id, validPosition(custom) ? { ...position, x: custom.x, y: custom.y } : position];
+  }));
+  const baseGroups = layout.baseGroups || layout.groups;
+  const baseBounds = layout.baseBounds || { x: 0, y: 0, width: layout.width, height: layout.height };
+  const groups = baseGroups.map(zone => {
+    const members = array(zone.nodeIds).map(id => positions.get(id)).filter(Boolean);
+    if (!members.length) return { ...zone };
+    const left = Math.min(zone.x, ...members.map(p => p.x - 24));
+    const top = Math.min(zone.y, ...members.map(p => p.y - 54));
+    const right = Math.max(zone.x + zone.width, ...members.map(p => p.x + p.width + 24));
+    const bottom = Math.max(zone.y + zone.height, ...members.map(p => p.y + p.height + 24));
+    return { ...zone, x: left, y: top, width: right - left, height: bottom - top };
+  });
+  // 手工拖动允许负坐标；适应视图必须按完整边界计算，不能假定图从 (0, 0) 开始。
+  const boxes = [baseBounds, ...groups, ...positions.values()];
+  const left = Math.min(...boxes.map(p => p.x)), top = Math.min(...boxes.map(p => p.y));
+  const right = Math.max(...boxes.map(p => p.x + p.width)), bottom = Math.max(...boxes.map(p => p.y + p.height));
+  const bounds = { x: left, y: top, width: right - left, height: bottom - top };
+  return { ...layout, positions, groups, baseGroups, baseBounds, bounds, width: bounds.width, height: bounds.height };
 }
 // 触控板普通滚动始终平移；只有浏览器 pinch 产生的 ctrlKey 或显式修饰键才缩放。
 export function wheelIntent(event, viewport = { width: 800, height: 600 }) {
@@ -418,18 +604,24 @@ export function viewForSave(view, tab) {
     selectedNode: view.selectedNode || null, focusedNode: view.focusedNode || null,
     expanded: array(view.expanded), pinned: array(view.pinned), hidden: array(view.hidden),
     path: array(view.path), filters: array(view.filters), query: text(view.query),
-    zoom: clamp(view.zoom || 1, 0.02, 3), panX: Number(view.panX) || 0, panY: Number(view.panY) || 0,
+    nodePositions: sanitizeNodePositions(view.nodePositions), panelWidths: sanitizePanelWidths(view.panelWidths),
+    zoom: clamp(view.zoom || 1, MIN_GRAPH_ZOOM, 3), panX: Number(view.panX) || 0, panY: Number(view.panY) || 0,
     tab: tab || "overview"
   };
 }
 export function restoreView(saved, graph) {
-  const ids = new Set(array(graph?.nodes).map(n => n.id));
-  const filter = value => array(value).filter(id => ids.has(id));
+  const encoder = new TextEncoder();
+  const validId = id => typeof id === "string" && id.length > 0 && encoder.encode(id).byteLength <= 256;
+  const keep = value => array(value).filter(validId).slice(0, MAX_NODE_POSITIONS);
   const view = viewForSave(saved || {}, saved?.tab);
-  return { ...view, expanded: saved?.expanded?.length ? filter(saved.expanded) : initialExpanded(graph),
-    pinned: filter(view.pinned), hidden: filter(view.hidden), path: filter(view.path),
-    selectedNode: ids.has(view.selectedNode) ? view.selectedNode : null,
-    focusedNode: ids.has(view.focusedNode) ? view.focusedNode : null };
+  // loading/partial 和外库按需读取都可能暂缺节点；保留合法阅读状态，渲染与操作只消费当前索引。
+  // 用户主动保存过的空展开集合代表“全部折叠”，不能在恢复时擅自重新展开。
+  const explicitExpansion = saved?.expanded?.length || array(saved?.filters).includes("layout:compact-v2");
+  return { ...view, expanded: explicitExpansion ? keep(view.expanded) : initialExpanded(graph),
+    pinned: keep(view.pinned), hidden: keep(view.hidden), path: keep(view.path),
+    nodePositions: sanitizeNodePositions(view.nodePositions),
+    selectedNode: validId(view.selectedNode) ? view.selectedNode : null,
+    focusedNode: validId(view.focusedNode) ? view.focusedNode : null };
 }
 export function collectAnchors(graph, ids) {
   const index = indexGraph(graph), seen = new Set(), result = [];
@@ -450,10 +642,11 @@ export function validateBundle(content) {
 
 /** 请求绑定发送时的项目和源码快照，旧响应不能越过当前阅读上下文。 */
 export class RequestGate {
-  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; }
+  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; }
   begin(type, state, payload = {}) {
     const id = "ui-" + Date.now().toString(36) + "-" + (++this.sequence).toString(36);
     if (type === "ready" || type === "refresh") this.latestSnapshotRequest = id;
+    if (type === "select-node") this.latestSelectionRequest = id;
     this.pending.set(id, { id, type, payload, projectId: currentProject(state),
       root: text(state?.projectRoot), snapshot: snapshot(state), startedAt: Date.now() });
     return id;
@@ -466,6 +659,9 @@ export class RequestGate {
     const projectId = currentProject(state), root = text(state?.projectRoot), currentSnapshot = snapshot(state);
     const data = message.data || {};
     if (entry && ["ready", "refresh"].includes(entry.type) && entry.id !== this.latestSnapshotRequest) return false;
+    // 同节点与同快照也会重取预览，只接受最近一次请求，避免旧历史摘录晚到覆盖。
+    if (entry?.type === "select-node" && entry.id !== this.latestSelectionRequest) return false;
+    if (!entry && message.requestId && message.type === "select-node") return false;
     if (entry?.projectId && projectId && entry.projectId !== projectId) return false;
     if (entry?.root && root && entry.root !== root) return false;
     const messageProject = text(data.projectId || data.request?.projectId);

@@ -7,7 +7,7 @@ use super::{
 use crate::model::*;
 use proc_macro2::Span;
 use quote::ToTokens;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use syn::spanned::Spanned;
 use syn::{
     Attribute, Item,
@@ -53,6 +53,17 @@ struct Pending {
     source: SourceAnchor,
     conditions: Vec<String>,
     evidence: String,
+    estimated_bytes: usize,
+}
+
+// 调用优先保留；同一优先级再按文件和来源节点轮转，避免前面的巨型函数吞掉整张图。
+fn relation_priority(kind: &str) -> u8 {
+    match kind {
+        "calls" => 0,
+        "implements" => 1,
+        "uses-type" => 2,
+        _ => 3,
+    }
 }
 
 struct RustAnalyzer<'a, 'b> {
@@ -60,21 +71,40 @@ struct RustAnalyzer<'a, 'b> {
     catalog: &'a Catalog,
     symbols: BTreeMap<(String, String), Vec<Symbol>>,
     imports: BTreeMap<(String, String), BTreeMap<String, Vec<Import>>>,
-    pending: Vec<Pending>,
-    pending_bytes: usize,
+    pending: BTreeMap<String, Vec<Pending>>,
+    pending_count: usize,
+    pending_file_bytes: BTreeMap<String, usize>,
+    pending_file_budget: usize,
+    pending_file_count: usize,
     linked: BTreeSet<String>,
     visited: BTreeSet<(String, String, String)>,
     counts: BTreeMap<&'static str, usize>,
 }
 
 pub(super) fn analyze_sources(engine: &mut Engine<'_>, catalog: &Catalog) {
+    let source_count = engine
+        .files
+        .keys()
+        .filter(|path| path.ends_with(".rs"))
+        .count()
+        .max(1);
+    let pending_file_count = engine
+        .input
+        .config
+        .max_nodes
+        .saturating_mul(16)
+        .min(250_000)
+        / source_count;
     let mut analyzer = RustAnalyzer {
         engine,
         catalog,
         symbols: BTreeMap::new(),
         imports: BTreeMap::new(),
-        pending: vec![],
-        pending_bytes: 0,
+        pending: BTreeMap::new(),
+        pending_count: 0,
+        pending_file_bytes: BTreeMap::new(),
+        pending_file_budget: super::MAX_GRAPH_BYTES / source_count,
+        pending_file_count,
         linked: BTreeSet::new(),
         visited: BTreeSet::new(),
         counts: BTreeMap::new(),
@@ -736,6 +766,17 @@ impl RustAnalyzer<'_, '_> {
                             path: vec![ident(&item.ident)],
                             glob: false,
                         });
+                    self.pending_relation(
+                        &context.parent,
+                        "references",
+                        vec![ident(&item.ident)],
+                        context,
+                        None,
+                        file,
+                        item.span(),
+                        conditions(&item.attrs),
+                        "extern crate declaration; package binding is a syntax candidate".into(),
+                    );
                 }
                 Item::ForeignMod(_) => self.count("foreign-items-unresolved"),
                 Item::TraitAlias(_) => self.count("trait-alias-unresolved"),
@@ -1144,18 +1185,6 @@ impl RustAnalyzer<'_, '_> {
         extra: Vec<String>,
         evidence: String,
     ) {
-        if self.pending.len()
-            >= self
-                .engine
-                .input
-                .config
-                .max_nodes
-                .saturating_mul(16)
-                .min(250_000)
-        {
-            self.engine.limited_edges = true;
-            return;
-        }
         if path.is_empty() {
             return;
         }
@@ -1163,7 +1192,7 @@ impl RustAnalyzer<'_, '_> {
         conditions.extend(extra);
         conditions.sort();
         conditions.dedup();
-        let source = self.engine.anchor(
+        let source = self.engine.relation_anchor(
             file,
             &context.package,
             &path.join("::"),
@@ -1176,13 +1205,7 @@ impl RustAnalyzer<'_, '_> {
             + conditions.iter().map(String::len).sum::<usize>()
             + context.scope.iter().map(String::len).sum::<usize>()
             + 512;
-        if self.pending_bytes.saturating_add(estimated_bytes) > super::MAX_GRAPH_BYTES {
-            self.engine.limited_bytes = true;
-            self.count("pending-relation-byte-limit");
-            return;
-        }
-        self.pending_bytes += estimated_bytes;
-        self.pending.push(Pending {
+        let pending = Pending {
             from: from.into(),
             kind,
             source,
@@ -1191,11 +1214,123 @@ impl RustAnalyzer<'_, '_> {
             local_scope,
             conditions,
             evidence,
-        });
+            estimated_bytes,
+        };
+        let rows = self.pending.entry(file.path.clone()).or_default();
+        let bytes = self
+            .pending_file_bytes
+            .entry(file.path.clone())
+            .or_default();
+        if bytes.saturating_add(estimated_bytes) <= self.pending_file_budget
+            && rows.len() < self.pending_file_count
+        {
+            *bytes += estimated_bytes;
+            self.pending_count += 1;
+            rows.push(pending);
+            return;
+        }
+
+        // 每个文件有独立配额；超额时让高优先级调用及尚无证据的来源节点替换低价值重复。
+        // 被替换的关系同样算作截断，不把预算筛选说成“没有调用”。
+        let mut owners = BTreeMap::<(&str, u8), usize>::new();
+        let mut category_bytes = [0usize; 4];
+        for row in rows.iter() {
+            let rank = relation_priority(row.kind);
+            *owners.entry((&row.from, rank)).or_default() += 1;
+            category_bytes[rank as usize] += row.estimated_bytes;
+        }
+        let priority = relation_priority(kind);
+        let incoming_count = owners.get(&(from, priority)).copied().unwrap_or(0);
+        // 调用可借用空闲类别的额度；但类型/引用/实现一旦出现，就必须能收回保底。
+        let reserved = |rank: u8| self.pending_file_budget * [60, 10, 15, 15][rank as usize] / 100;
+        let incoming_under_share = category_bytes[priority as usize] < reserved(priority)
+            || category_bytes[priority as usize] == 0;
+        let victim = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                let rank = relation_priority(row.kind);
+                let count = owners.get(&(row.from.as_str(), rank)).copied().unwrap_or(0);
+                let category_can_yield = category_bytes[rank as usize]
+                    .saturating_sub(row.estimated_bytes)
+                    >= reserved(rank);
+                let different_category = rank != priority
+                    && category_can_yield
+                    && (rank > priority || incoming_under_share);
+                let same_category = rank == priority && count > incoming_count + 1;
+                (different_category || same_category)
+                    && bytes
+                        .saturating_sub(row.estimated_bytes)
+                        .saturating_add(estimated_bytes)
+                        <= self.pending_file_budget
+            })
+            .max_by_key(|(_, row)| {
+                let rank = relation_priority(row.kind);
+                (
+                    rank,
+                    owners.get(&(row.from.as_str(), rank)).copied().unwrap_or(0),
+                )
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = victim {
+            *bytes = bytes.saturating_sub(rows[index].estimated_bytes) + estimated_bytes;
+            rows[index] = pending;
+        }
+        self.engine.limited_bytes = true;
+        self.count("pending-relation-byte-limit");
+    }
+
+    /// 依次发出各文件、各来源节点的候选；最后阶段仍服从图的 1 MiB 关系预算。
+    fn fair_pending(&mut self) -> Vec<Pending> {
+        let mut buckets =
+            BTreeMap::<u8, BTreeMap<String, BTreeMap<String, VecDeque<Pending>>>>::new();
+        for (file, rows) in std::mem::take(&mut self.pending) {
+            for row in rows {
+                buckets
+                    .entry(relation_priority(row.kind))
+                    .or_default()
+                    .entry(file.clone())
+                    .or_default()
+                    .entry(row.from.clone())
+                    .or_default()
+                    .push_back(row);
+            }
+        }
+        let mut categories = BTreeMap::<u8, VecDeque<Pending>>::new();
+        for (rank, mut files) in buckets {
+            let ordered = categories.entry(rank).or_default();
+            // 一次轮转只取每个文件的一条；文件内按调用者轮转，而不是先耗尽首个函数。
+            let mut file_queues: Vec<VecDeque<VecDeque<Pending>>> = files
+                .values_mut()
+                .map(|owners| std::mem::take(owners).into_values().collect())
+                .collect();
+            while file_queues.iter().any(|queue| !queue.is_empty()) {
+                for queue in &mut file_queues {
+                    if let Some(mut owner) = queue.pop_front() {
+                        if let Some(row) = owner.pop_front() {
+                            ordered.push_back(row);
+                        }
+                        if !owner.is_empty() {
+                            queue.push_back(owner);
+                        }
+                    }
+                }
+            }
+        }
+        let mut ordered = Vec::with_capacity(self.pending_count);
+        // calls 加权而不独占：若先耗尽整个 calls 桶，1 MiB 图预算会吃掉所有类型与引用。
+        while categories.values().any(|rows| !rows.is_empty()) {
+            for rank in [0, 0, 0, 1, 2, 3] {
+                if let Some(row) = categories.get_mut(&rank).and_then(VecDeque::pop_front) {
+                    ordered.push(row);
+                }
+            }
+        }
+        ordered
     }
 
     fn resolve_relations(&mut self) {
-        for pending in std::mem::take(&mut self.pending) {
+        for pending in self.fair_pending() {
             let mut candidates = self.lookup(&pending);
             candidates.retain(|symbol| match pending.kind {
                 "calls" => matches!(symbol.kind.as_str(), "function" | "method" | "struct"),
@@ -1206,6 +1341,10 @@ impl RustAnalyzer<'_, '_> {
                 ),
                 _ => true,
             });
+            let external_boundary = candidates.is_empty();
+            if external_boundary {
+                candidates = self.external_packages(&pending);
+            }
             candidates.sort_by(|a, b| a.id.cmp(&b.id));
             candidates.dedup_by(|a, b| a.id == b.id);
             if candidates.is_empty() {
@@ -1225,6 +1364,10 @@ impl RustAnalyzer<'_, '_> {
                         .iter()
                         .map(|condition| format!("target-condition={condition}")),
                 );
+                if external_boundary {
+                    conditions.push("target-scope=external-package".into());
+                    conditions.push("symbol-resolution=unverified".into());
+                }
                 conditions.sort();
                 conditions.dedup();
                 self.engine.add_edge(GraphEdge {
@@ -1234,9 +1377,10 @@ impl RustAnalyzer<'_, '_> {
                     // 同名、cfg 分支与关联函数都可能产生多个候选，语法层绝不冒充已确认调用。
                     confidence: "candidate".into(),
                     evidence: format!(
-                        "{}; path={}; ambiguous={ambiguous}",
+                        "{}; path={}; ambiguous={ambiguous}{}",
                         pending.evidence,
-                        pending.path.join("::")
+                        pending.path.join("::"),
+                        if external_boundary { "; external package boundary only; symbol and runtime dispatch are unverified" } else { "" }
                     ),
                     source: Some(pending.source.clone()),
                     conditions,
@@ -1244,6 +1388,87 @@ impl RustAnalyzer<'_, '_> {
                 });
             }
         }
+    }
+
+    // 外包默认不展开时，仍能从真正的文件/模块/函数连到明确声明的包边界。
+    // 不按 Cargo.lock 全局短名猜调用：lock 中的传递依赖也不自动进入源码 extern prelude。
+    fn external_packages(&self, pending: &Pending) -> Vec<Symbol> {
+        let context = &pending.context;
+        let mut paths = vec![pending.path.clone()];
+        let mut result = vec![];
+        let mut seen = BTreeSet::new();
+        while let Some(path) = paths.pop() {
+            if path.is_empty()
+                || !seen.insert(path.clone())
+                || seen.len() > 16
+                || matches!(path[0].as_str(), "crate" | "self" | "super" | "Self")
+            {
+                continue;
+            }
+            let scope_keys = pending
+                .local_scope
+                .iter()
+                .chain(std::iter::once(&context.scope));
+            let mut aliases = None;
+            let mut local_binding = false;
+            for scope in scope_keys {
+                let key = (context.target.clone(), scope.join("::"));
+                if let Some(found) = self
+                    .imports
+                    .get(&key)
+                    .and_then(|imports| imports.get(&path[0]))
+                {
+                    aliases = Some(found);
+                    break;
+                }
+                let name = [scope.clone(), vec![path[0].clone()]].concat().join("::");
+                if self.symbols.contains_key(&(context.target.clone(), name)) {
+                    local_binding = true;
+                    break;
+                }
+            }
+            if local_binding {
+                continue;
+            }
+            if let Some(aliases) = aliases {
+                let mut changed = false;
+                for alias in aliases.iter().filter(|alias| !alias.glob) {
+                    let expanded = [alias.path.clone(), path[1..].to_vec()].concat();
+                    if expanded != path {
+                        paths.push(expanded);
+                        changed = true;
+                    }
+                }
+                // 显式别名优先于同名依赖；别名指向本地模块时不能回退成外包调用。
+                if changed {
+                    continue;
+                }
+            }
+            for dependency in &self.catalog.dependencies {
+                if dependency.from != context.package.id
+                    || !matches!(
+                        dependency.kind.as_str(),
+                        "declares-dependency" | "resolves-dependency"
+                    )
+                    || dependency.alias.replace('-', "_") != path[0]
+                {
+                    continue;
+                }
+                if let Some(package) = self
+                    .catalog
+                    .packages
+                    .iter()
+                    .find(|package| package.identity.id == dependency.to && package.external)
+                {
+                    result.push(Symbol {
+                        id: package_node_id(&package.identity.id),
+                        kind: "package".into(),
+                        conditions: dependency.conditions.clone(),
+                    });
+                }
+            }
+        }
+        result
     }
 
     fn lookup(&self, pending: &Pending) -> Vec<Symbol> {
@@ -1321,6 +1546,10 @@ impl RustAnalyzer<'_, '_> {
         let mut packages = BTreeSet::new();
         for dependency in &self.catalog.dependencies {
             if dependency.from == context.package.id
+                && matches!(
+                    dependency.kind.as_str(),
+                    "declares-dependency" | "resolves-dependency"
+                )
                 && dependency.alias.replace('-', "_") == path[0]
             {
                 packages.insert(dependency.to.clone());

@@ -3,7 +3,8 @@ import {
   normalizeGraph, indexGraph, initialExpanded, visibleGraph, ancestors, descendants, relations,
   shortestPath, findNode, layoutGraph, sameAnchor, sameNoteSource, sameSourceFamily, matchingBinding,
   relatedNote, noteBody, sourceLines, restoreView, collectAnchors, validateBundle, RequestGate, label, canUpdateRequest,
-  boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent
+  boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent,
+  sanitizeNodePositions, positionLayout, graphPoint, draggedNodePosition, canOpenSource, viewForSave, MAX_NODE_POSITIONS, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths
 } from "../web/atlas-core.js";
 import { ChunkAssembler, encodeTransport } from "../web/atlas-transport.js";
 import { makeFixture } from "./ui-fixture.js";
@@ -106,15 +107,154 @@ describe("图可见性与有界证据", () => {
     const layout = layoutGraph(result.nodes, graph);
     expect([...layout.positions.values()].every(p => Number.isFinite(p.x + p.y))).toBe(true);
   });
-  test("同名终点不能被随意挑选，保存视图忽略已失效节点", () => {
+  test("同名终点不能被随意挑选，保存视图保留暂缺的合法节点ID", () => {
     const { graph } = makeFixture();
     graph.nodes.push({ ...graph.nodes.find(n => n.id === "write"), id: "write2", qualifiedName: "other::write" });
     expect(findNode(graph, "write")).toBeNull();
     expect(findNode(graph, "other::write").id).toBe("write2");
     const view = restoreView({ selectedNode: "gone", expanded: ["index", "gone"], pinned: ["build"], zoom: Infinity }, graph);
-    expect(view.selectedNode).toBeNull();
-    expect(view.expanded).toEqual(["index"]);
+    expect(view.selectedNode).toBe("gone");
+    expect(view.expanded).toEqual(["index", "gone"]);
     expect(Number.isFinite(view.zoom)).toBe(true);
+  });
+});
+
+describe("手工布局与明确激活", () => {
+  test("旧视图默认空位置，保存恢复保留被筛选/折叠/隐藏节点的位置", () => {
+    const { graph } = makeFixture();
+    expect(restoreView({}, graph).nodePositions).toEqual({});
+    const original = { ...baseView(graph), hidden: ["write"], query: "build", selectedNode: "build",
+      nodePositions: { build: { x: -250, y: -100 }, write: { x: 800, y: 320 }, gone: { x: 20, y: 30 } } };
+    const saved = viewForSave(original, "map"), restored = restoreView(saved, graph);
+    expect(restored.nodePositions).toEqual(original.nodePositions);
+    expect(ids(visibleGraph(graph, restored).nodes)).not.toContain("write");
+    restored.query = ""; restored.hidden = []; restored.expanded.push("store");
+    const layout = layoutGraph(visibleGraph(graph, restored).nodes, graph, restored.nodePositions);
+    expect(layout.positions.get("write").x).toBe(800);
+    expect(original.nodePositions.gone).toEqual({ x: 20, y: 30 });
+  });
+  test("位置限额与宿主一致，拒绝非数值、越界、空/过长ID且不污染原型", () => {
+    const positions = JSON.parse('{"__proto__":{"x":1,"y":2}}');
+    Object.assign(positions, { good: { x: -10000000, y: 10000000 },
+      nan: { x: NaN, y: 1 }, infinite: { x: 0, y: Infinity },
+      string: { x: "12", y: 2 }, large: { x: 10000001, y: 0 }, "": { x: 0, y: 0 },
+      ["x".repeat(257)]: { x: 0, y: 0 }, ["中".repeat(86)]: { x: 0, y: 0 } });
+    const clean = sanitizeNodePositions(positions);
+    expect(Object.keys(clean).sort()).toEqual(["__proto__", "good"]);
+    expect(Object.getPrototypeOf(clean)).toBe(Object.prototype);
+    expect(clean.good).toEqual({ x: -10000000, y: 10000000 });
+    expect(sanitizeNodePositions(null)).toEqual({});
+    expect(sanitizeNodePositions([])).toEqual({});
+    const many = Object.fromEntries(Array.from({ length: MAX_NODE_POSITIONS + 1 }, (_, n) => ["n" + n, { x: n, y: 0 }]));
+    expect(Object.keys(sanitizeNodePositions(many))).toHaveLength(MAX_NODE_POSITIONS);
+  });
+  test("手工位置覆盖绝对图坐标，负坐标和分区完整进入fit边界，自动布局未被修改", () => {
+    const { graph } = makeFixture(), nodes = visibleGraph(graph, baseView(graph)).nodes;
+    const automatic = layoutGraph(nodes, graph);
+    const custom = positionLayout(automatic, { lib: { x: -180, y: -95 }, dep: { x: 1500, y: 2000 } });
+    expect(custom.positions.get("lib")).toMatchObject({ x: -180, y: -95, width: 220, height: 66 });
+    expect(custom.positions.get("index")).toEqual(automatic.positions.get("index"));
+    expect(automatic.positions.get("lib").x).not.toBe(-180);
+    for (const box of custom.positions.values()) {
+      expect(custom.bounds.x).toBeLessThanOrEqual(box.x);
+      expect(custom.bounds.y).toBeLessThanOrEqual(box.y);
+      expect(custom.bounds.x + custom.bounds.width).toBeGreaterThanOrEqual(box.x + box.width);
+      expect(custom.bounds.y + custom.bounds.height).toBeGreaterThanOrEqual(box.y + box.height);
+    }
+    expect(custom.groups.find(group => group.kind === "workspace").x).toBeLessThan(-180);
+    expect(layoutGraph(nodes, graph).positions).toEqual(automatic.positions);
+  });
+  test("拖动反算使用当前zoom和平移，抓取点偏移保持且坐标受限", () => {
+    const half = { zoom: .5, panX: 70, panY: -25 };
+    expect(graphPoint({ x: 120, y: 75 }, half)).toEqual({ x: 100, y: 200 });
+    expect(draggedNodePosition({ x: 135, y: 85 }, { x: 10, y: 20 }, half)).toEqual({ x: 120, y: 200 });
+    expect(draggedNodePosition({ x: 135, y: 85 }, { x: 10, y: 20 }, { zoom: 2, panX: 70, panY: -25 }))
+      .toEqual({ x: 22.5, y: 35 });
+    expect(draggedNodePosition({ x: -500000, y: 500000 }, { x: 0, y: 0 }, { zoom: .001 }))
+      .toEqual({ x: -10000000, y: 10000000 });
+    expect(viewForSave({ zoom: .00001 }, "map").zoom).toBe(.00001);
+  });
+  test("仅工作区且具有有效路径的源码节点可触发原生定位", () => {
+    const { graph } = makeFixture();
+    expect(canOpenSource(graph.nodes.find(node => node.id === "build"))).toBe(true);
+    expect(canOpenSource(graph.nodes.find(node => node.id === "root"))).toBe(false);
+    expect(canOpenSource(graph.nodes.find(node => node.id === "dep-fn"))).toBe(false);
+    const node = clone(graph.nodes.find(node => node.id === "build"));
+    node.source.path = " "; expect(canOpenSource(node)).toBe(false);
+    node.source.path = "src/lib.rs"; node.source.package.workspace = false;
+    expect(canOpenSource(node)).toBe(false);
+  });
+  test("窗口请求固定项目身份且无需源码快照", () => {
+    const state = makeFixture();
+    const payload = boundPayload("set-window-mode", state, { projectId: "other", mode: "window" });
+    expect(payload).toEqual({ projectId: state.projectId, mode: "window" });
+    expect(SOURCE_BOUND_REQUESTS.has("set-window-mode")).toBe(false);
+  });
+});
+
+describe("过渡图恢复与真实关系呈现", () => {
+  test("loading空图到部分主图再到惰性外库，保存位置与阅读状态都不丢", () => {
+    const { graph } = makeFixture();
+    const original = { ...baseView(graph), selectedNode: "dep-fn", focusedNode: "dep", path: ["build", "dep-fn", "build"],
+      pinned: ["dep-fn"], hidden: ["write"], expanded: ["root", "pkg", "lib", "index", "dep"],
+      filters: ["layout:compact-v2"], nodePositions: { build: { x: -250, y: -100 }, "dep-fn": { x: 800, y: 320 } } };
+    const main = { ...graph, nodes: graph.nodes.filter(node => node.id !== "dep-fn") };
+    let restored = original;
+    for (const current of [null, main, graph]) {
+      restored = restoreView(viewForSave(restored, "map"), current);
+      for (const key of ["selectedNode", "focusedNode", "path", "pinned", "hidden", "expanded", "nodePositions"])
+        expect(restored[key]).toEqual(original[key]);
+    }
+    expect(layoutGraph(visibleGraph(graph, restored).nodes, graph, restored.nodePositions).positions.get("dep-fn"))
+      .toMatchObject({ x: 800, y: 320 });
+    expect(restoreView({ expanded: [], filters: ["layout:compact-v2"] }, graph).expanded).toEqual([]);
+  });
+  test("旧缓存的根到外包contains不是来源边，外包自身结构仍保留", () => {
+    const { graph } = makeFixture(), normalized = normalizeGraph(graph), index = indexGraph(graph);
+    expect(normalized.edges.some(edge => edge.id === "contains-dep")).toBe(false);
+    expect(normalized.edges.some(edge => edge.id === "contains-dep-fn")).toBe(true);
+    expect(index.parents.has("dep")).toBe(false);
+    expect(index.parents.get("dep-fn")).toBe("dep");
+    expect(visibleGraph(graph, baseView(graph)).edges.some(edge => edge.from === "root" && edge.to === "dep")).toBe(false);
+    expect(shortestPath(graph, "root", "dep")).toEqual(["root", "pkg", "dep"]);
+  });
+  test("折叠源码到外库关系投影到最近可见模块并保留每个真实来源，展开后回到函数", () => {
+    const { graph } = makeFixture(), view = baseView(graph), build = graph.nodes.find(node => node.id === "build");
+    graph.nodes.push({ ...build, id: "helper", name: "helper", qualifiedName: "atlas_ui_fixture::helper" });
+    for (const from of ["build", "helper"]) graph.edges.push({ id: "external-" + from, from, to: "dep-fn",
+      kind: "calls", confidence: "candidate", evidence: from + " 的真实调用证据", conditions: [] });
+    let edges = visibleGraph(graph, view).edges.filter(edge => edge.id.startsWith("external-"));
+    expect(edges).toHaveLength(1);
+    expect(edges[0]).toMatchObject({ from: "index", to: "dep", projected: true, originalFrom: "build", originalTo: "dep-fn" });
+    expect(edges[0].sourceEdges.map(edge => edge.from)).toEqual(["build", "helper"]);
+    view.expanded.push("index", "dep");
+    edges = visibleGraph(graph, view).edges.filter(edge => edge.id.startsWith("external-"));
+    expect(edges.map(edge => edge.from)).toEqual(["build", "helper"]);
+    expect(edges.every(edge => edge.to === "dep-fn" && !edge.projected)).toBe(true);
+    view.hidden = ["index"];
+    expect(visibleGraph(graph, view).edges.some(edge => edge.id.startsWith("external-"))).toBe(false);
+    expect(visibleGraph(graph, { ...view, hidden: [] }, { candidates: false }).edges.some(edge => edge.id.startsWith("external-"))).toBe(false);
+  });
+  test("来源无可见真实祖先时不伪造项目根连线，锁文件依赖保留candidate分类", () => {
+    const { graph } = makeFixture(), view = baseView(graph);
+    graph.nodes.find(node => node.id === "build").parentId = null;
+    graph.edges = graph.edges.filter(edge => edge.id !== "contains-build");
+    graph.edges.push({ id: "orphan-external", from: "build", to: "dep", kind: "calls", confidence: "candidate" },
+      { id: "lock", from: "pkg", to: "dep", kind: "locks-dependency", confidence: "candidate", evidence: "Cargo.lock recorded dependency" });
+    expect(visibleGraph(graph, view, { kind: "package" }).edges.some(edge => edge.id === "orphan-external")).toBe(false);
+    const lock = visibleGraph(graph, view, { edgeKind: "locks-dependency" }).edges;
+    expect(lock).toHaveLength(1);
+    expect(lock[0]).toMatchObject({ from: "pkg", to: "dep", confidence: "candidate", kind: "locks-dependency" });
+    expect(label("locks-dependency", { "locks-dependency": "锁文件依赖" })).toBe("锁文件依赖");
+  });
+  test("大图中两个跨文件函数均可见时，选中文件仍默认显示调用；选择函数突出跨模块关联", () => {
+    const { graph } = makeFixture(), view = baseView(graph);
+    view.expanded.push("index", "store"); view.selectedNode = "index";
+    graph.nodes.find(node => node.id === "write").source.path = "src/store.rs";
+    const edge = visibleGraph(graph, view).edges.find(item => item.id === "call"), index = indexGraph(graph);
+    expect(edgeVisibleByDefault(edge, index, { nodeCount: 100, selectedNode: "index" })).toBe(true);
+    expect(edgeVisibleByDefault(edge, index, { nodeCount: 100, selectedNode: "build" })).toBe(true);
+    expect(visibleGraph(graph, view, { candidates: false }).edges.some(item => item.id === "call")).toBe(false);
   });
 });
 
@@ -261,6 +401,18 @@ describe("异步响应归属", () => {
     expect(gate.accepts({ requestId: id, type: "select-node", ok: true, data: {} }, state, "write")).toBe(false);
     expect(gate.accepts({ requestId: id, type: "select-node", ok: true, data: {} }, state, "build")).toBe(true);
   });
+  test("同快照重取源码只接受最新选择，晚到成功或错误不覆盖当前预览", () => {
+    const state = makeFixture(), gate = new RequestGate();
+    const old = gate.begin("select-node", state, { nodeId: "build" });
+    const latest = gate.begin("select-node", state, { nodeId: "build" });
+    expect(gate.accepts({ requestId: latest, type: "select-node", ok: true, data: {} }, state, "build")).toBe(true);
+    expect(gate.accepts({ requestId: old, type: "select-node", ok: true, data: {} }, state, "build")).toBe(false);
+    expect(gate.accepts({ requestId: old, type: "select-node", ok: false, error: { code: "STALE_SOURCE" } }, state, "build")).toBe(false);
+    gate.finish(latest);
+    expect(gate.accepts({ requestId: old, type: "select-node", ok: true, data: {} }, state, "build")).toBe(false);
+    expect(gate.accepts({ requestId: latest, type: "select-node", ok: true, data: {} }, state, "build")).toBe(false);
+    expect(gate.accepts({ type: "select-node", ok: true, data: { node: { id: "build" } } }, state, "build")).toBe(true);
+  });
   test("跨项目和跨快照的旧AI、源码响应不可覆盖当前", () => {
     const state = makeFixture(), gate = new RequestGate();
     const id = gate.begin("ai-request", state);
@@ -349,5 +501,52 @@ describe("宿主大消息分片", () => {
     expect(() => assembler.push(bad)).toThrow("格式无效");
     const nested = chunks({ ...envelope, type: "transport-chunk" }, 1000)[0];
     expect(() => assembler.push(nested)).toThrow("请求归属无效");
+  });
+});
+
+describe("清晰导航与可恢复的面板宽度", () => {
+  test("导航独立分区并按真实父链排列，输入倒序也不会让函数脱离文件", () => {
+    const { graph } = makeFixture();
+    const all = graph.nodes.slice().reverse(), sections = navigationSections(graph, all);
+    expect(sections.map(section => section.id)).toEqual(["workspace", "dependencies"]);
+    expect(sections[0].rows.map(row => row.node.id)).not.toContain("dep");
+    const rows = sections[0].rows, index = rows.findIndex(row => row.node.id === "index");
+    expect(rows[index + 1].node.id).toBe("build");
+    expect(rows[index + 1].depth).toBe(rows[index].depth + 1);
+    expect(rows[index + 1].detail).toContain("src/lib.rs:1");
+    const dependency = sections[1].rows.find(row => row.node.id === "dep");
+    expect(dependency.typeLabel).toBe("外部包");
+    expect(dependency.detail).toBe("0.4.0 · 包仓库");
+    expect(dependency.depth).toBe(0);
+    expect(sections[1].rows.find(row => row.node.id === "dep-fn").depth).toBe(1);
+  });
+  test("局部导航只对可见祖先缩进，循环父链每个节点仍只展示一次", () => {
+    const { graph } = makeFixture();
+    const selected = graph.nodes.filter(node => ["build", "dep"].includes(node.id));
+    expect(navigationSections(graph, selected).flatMap(section => section.rows).every(row => row.depth === 0)).toBe(true);
+    graph.nodes.find(node => node.id === "lib").parentId = "build";
+    const rows = navigationSections(graph, graph.nodes).flatMap(section => section.rows);
+    expect(new Set(rows.map(row => row.node.id)).size).toBe(graph.nodes.length);
+    expect(rows).toHaveLength(graph.nodes.length);
+    expect(navigationSections(null, []).every(section => section.rows.length === 0)).toBe(true);
+  });
+  test("面板宽度限制与宿主一致，旧数据与非数值默认值有效，保存可跨空图恢复", () => {
+    expect(sanitizePanelWidths()).toEqual({ navigation: 260, inspector: 380 });
+    expect(sanitizePanelWidths({ navigation: 9999, inspector: -1 })).toEqual({ navigation: 440, inspector: 300 });
+    expect(sanitizePanelWidths({ navigation: NaN, inspector: "500" })).toEqual({ navigation: 260, inspector: 380 });
+    expect(sanitizePanelWidths({ navigation: Infinity, inspector: 520 })).toEqual({ navigation: 260, inspector: 520 });
+    const saved = viewForSave({ panelWidths: { navigation: 410, inspector: 640 } }, "map");
+    expect(restoreView(saved, null).panelWidths).toEqual({ navigation: 410, inspector: 640 });
+    expect(restoreView(saved, makeFixture().graph).panelWidths).toEqual(saved.panelWidths);
+  });
+  test("响应式收敛保留地图空间但不改用户偏好，扩宽后恢复原宽度", () => {
+    const preferred = { navigation: 440, inspector: 720 };
+    const reduced = fittedPanelWidths(preferred, 900);
+    expect(reduced.navigation).toBeGreaterThanOrEqual(220);
+    expect(reduced.inspector).toBeGreaterThanOrEqual(300);
+    expect(900 - reduced.navigation - reduced.inspector - 12).toBeGreaterThanOrEqual(319.9);
+    expect(preferred).toEqual({ navigation: 440, inspector: 720 });
+    expect(fittedPanelWidths(preferred, 1800)).toEqual(preferred);
+    expect(fittedPanelWidths(preferred, 900, false).inspector).toBe(574);
   });
 });

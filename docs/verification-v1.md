@@ -1,5 +1,7 @@
 # Atlas V1 验证与交付记录
 
+本报告记录初始实现提交 bbc663c 对应的验收快照。后续节点拖动、源码联动与窗口能力的当前状态见 [交互更新验收记录](interaction-update-2026-12-11.md)，下方原始构件摘要保留用于历史核对。
+
 - 日期：2026-12-11（Asia/Shanghai）
 - 插件：TreeDeep Atlas 0.1.0；标识：`treedeep.atlas`
 - 项目：`/Volumes/T-DATA/RustProjects/openide_plugins/treedeep-atlas`
