@@ -1,0 +1,30 @@
+/* 分析预算设置与超限说明，颜色继承当前宿主主题。 */
+.analysis-budget-header { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; margin: 10px 0 4px; }
+.analysis-budget-header p { margin: 0; flex: 1; }
+.analysis-budget-header button { flex: 0 0 auto; }
+.analysis-budget-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; }
+.analysis-budget-fields .field { margin: 8px 0; min-width: 0; }
+.analysis-budget-fields .field small { margin-top: 4px; color: var(--muted); font-size: 10px; line-height: 1.45; }
+.analysis-budget-fields input { width: 100%; min-width: 0; }
+.analysis-budget-note { margin: 10px 0 0; }
+.analysis-budget-dialog { width: min(640px, calc(100vw - 32px)); }
+.analysis-budget-dialog > p { font-size: 12px; line-height: 1.7; }
+.analysis-budget-reasons { padding-left: 19px; margin: 14px 0; font-size: 12px; line-height: 1.65; }
+.analysis-budget-reasons li + li { margin-top: 8px; }
+.analysis-budget-observed { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.analysis-budget-dialog h3 { margin: 16px 0 8px; font-size: 12px; }
+.analysis-budget-current { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 16px; margin: 0; font-size: 11px; }
+.analysis-budget-current > div { display: flex; flex-wrap: wrap; gap: 4px 8px; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--border); }
+.analysis-budget-current dt { color: var(--muted); }
+.analysis-budget-current dd { margin: 0; font-variant-numeric: tabular-nums; }
+.analysis-budget-current .analysis-budget-reached dt, .analysis-budget-current .analysis-budget-reached dd { color: var(--strong); font-weight: 600; }
+.analysis-budget-details { margin-top: 14px; font-size: 11px; }
+.analysis-budget-details summary { cursor: pointer; color: var(--muted); }
+.analysis-budget-details pre { margin: 8px 0 0; padding: 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--input); border: 1px solid var(--border); border-radius: 4px; font: 10px/1.7 var(--mono); }
+.analysis-budget-dialog .form-actions { gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+@media (max-width: 520px) {
+  .analysis-budget-header { flex-wrap: wrap; }
+  .analysis-budget-fields { column-gap: 10px; }
+  .analysis-budget-current { grid-template-columns: 1fr; }
+  .analysis-budget-dialog { padding: 18px 16px; }
+}

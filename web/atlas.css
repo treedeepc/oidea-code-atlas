@@ -320,7 +320,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .edge-summary { fill: var(--muted); font: 9px var(--sans); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 /* 统计和图例参与正常布局，长文字换行也不会覆盖画布或相互叠压。 */
 .graph-statusbar { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; min-height: 28px; padding: 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex: 0 0 auto; min-width: 0; }
-.graph-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.graph-legend { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .edge-selection { display: flex; align-items: center; justify-content: space-between; gap: 2px 8px; flex: 1 0 100%; flex-wrap: wrap; padding-top: 3px; border-top: 1px solid var(--border); color: var(--strong); font-size: 11px; }
 .edge-selection > span { min-width: 0; overflow-wrap: anywhere; flex: 1 1 180px; }
 .edge-selection .text-button { color: var(--fg); }
@@ -333,7 +333,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 28px; pointer-events: none; }
 .graph-empty h2 { margin-top: 8px; font-size: 16px; font-weight: 500; }
 .graph-empty p { font-size: 11px; max-width: 260px; color: var(--muted); margin-top: 9px; }
-.graph-info { flex: 1 1 240px; color: var(--muted); font: 11px/1.6 var(--sans); overflow-wrap: anywhere; min-width: 0; }
+.graph-info { flex: 1 0 100%; color: var(--muted); font: 11px/1.6 var(--sans); overflow-wrap: anywhere; min-width: 0; }
 .graph-info:empty { display: none; }
 .graph-group rect { fill: var(--surface); fill-opacity: .36; stroke: var(--border); stroke-width: 1; rx: 8; }
 .graph-group.external rect { fill-opacity: .2; stroke-dasharray: 5 5; }
@@ -695,7 +695,8 @@ dialog .field { margin: 15px 0; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 
 /* 阅读栏的临时开合不改变保存的面板宽度；固定状态仅用克制的按钮底色表达。 */
-.icon-button[aria-pressed="true"] { color: var(--accent); background: var(--selected); }
+#inspector-pin .ui-icon { transform: rotate(35deg); transform-origin: center; }
+#inspector-pin[aria-pressed="true"] .ui-icon { transform: none; }
 .source-toolbar-actions { display: flex; gap: 2px; align-items: center; flex: 0 0 auto; }
 .map-workspace.inspector-hidden { grid-template-columns: var(--navigation-width) 6px minmax(190px,1fr); }
 .map-workspace.list-hidden.inspector-hidden { grid-template-columns: minmax(190px,1fr); }
@@ -733,6 +734,15 @@ dialog .field { margin: 15px 0; }
 .node-detail-dialog #inspector-pin { display: none; }
 .node-detail-dialog .field { margin: 12px 0; }
 
+/* 设置只让中间内容滚动，标题、关闭和保存保持可达；隐藏滚动条不取消滚动。 */
+.settings-dialog { --settings-gutter: clamp(16px, 5vw, 26px); padding: 0; overflow: hidden; }
+#settings-form { display: flex; flex-direction: column; max-height: calc(100vh - 38px); min-height: 0; }
+#settings-form > .dialog-heading { flex: 0 0 auto; margin: 0; padding: 20px var(--settings-gutter) 14px; border-bottom: 1px solid var(--border); }
+#settings-form > .dialog-heading h2 { margin: 0; }
+.settings-body { flex: 1 1 auto; min-height: 0; padding: 14px var(--settings-gutter) 12px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: none; }
+.settings-body::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.settings-body:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+#settings-form > .form-actions { flex: 0 0 auto; margin: 0; padding: 12px var(--settings-gutter) 18px; }
 .settings-permissions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
 .request-status.permission-required { color: var(--warning); }
 

@@ -455,8 +455,33 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   seeds.add(centerId);
   const scopeIds = new Set(seeds), branches = new Map(), relationEdges = [];
   const boundaryRoots = new Set([...seeds].filter(id => index.nodes.get(id)?.kind === "file"));
-  const hidden = new Set(array(view.hidden));
+  const hidden = new Set(array(view.hidden)), expanded = new Set(array(view.expanded));
   const blocked = id => hidden.has(id) || ancestors(id, index).some(parent => hidden.has(parent));
+  const structuralChildren = new Map();
+  const childrenForExpansion = id => {
+    if (structuralChildren.has(id)) return structuralChildren.get(id);
+    const parent = index.nodes.get(id);
+    const children = (index.children.get(id) || []).filter(childId => {
+      const child = index.nodes.get(childId);
+      if (!parent?.source?.path || !child?.source?.path || child.external || blocked(childId) ||
+        ["project", "package", "target"].includes(child.kind) || packageKey(parent) !== packageKey(child)) return false;
+      if (pathScope && !nodeInAnalysisScope(child, graph, pathScope)) return false;
+      return ["module", "file"].includes(parent.kind) || physicalPath(parent.source.path) === physicalPath(child.source.path);
+    });
+    structuralChildren.set(id, children);
+    return children;
+  };
+  // 默认仍是原文件/目录的一跳关系；只有用户展开中心结构时才逐层加入真实子节点。
+  // 新增结构不成为一跳关系种子，避免展开模块后把其调用邻居再扩散到整个项目。
+  const centerScopeIds = new Set(seeds), structureQueue = [...seeds];
+  for (let at = 0; at < structureQueue.length; at++) {
+    const id = structureQueue[at];
+    if (!expanded.has(id) || blocked(id)) continue;
+    for (const childId of childrenForExpansion(id)) {
+      if (centerScopeIds.has(childId)) continue;
+      centerScopeIds.add(childId); scopeIds.add(childId); structureQueue.push(childId);
+    }
+  }
   const externalUsersEnabled = options.showExternalUsers !== false, externalUsers = new Set();
   const usageKinds = new Set(["calls", "references", "uses-type", "implements"]);
   const direction = options.direction || "both";
@@ -465,7 +490,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     (!options.edgeKind || options.edgeKind === "all" || edge.kind === options.edgeKind);
   const addNeighbor = (id, direction) => {
     const endpoint = index.nodes.get(id);
-    if (!endpoint || seeds.has(id) || endpoint.kind === "project") return;
+    if (!endpoint || centerScopeIds.has(id) || endpoint.kind === "project") return;
     const chain = [id, ...ancestors(id, index)];
     // 外库默认以包折叠；工作区只补到最近所属文件，不补项目/target 祖先。
     const boundary = endpoint.external ?
@@ -505,16 +530,25 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     if (upstream) addNeighbor(edge.from, "upstream");
     if (downstream) addNeighbor(edge.to, "downstream");
   }
-  const roles = new Map([...seeds].map(id => [id, "center"])), shared = new Set();
+  const roles = new Map([...centerScopeIds].map(id => [id, "center"])), shared = new Set();
   for (const branch of branches.values()) {
     const role = branch.upstream ? "upstream" : "downstream";
     for (const id of branch.ids) {
-      if (seeds.has(id)) continue;
+      if (centerScopeIds.has(id)) continue;
       roles.set(id, role);
       if (branch.upstream && branch.downstream) shared.add(id);
     }
   }
-  const expanded = new Set(array(view.expanded));
+  // 按钮和数量使用同一可展开集合：中心允许显式结构扩展，邻居仅允许本次实际端点链。
+  const expandableChildren = new Map();
+  for (const id of scopeIds) {
+    if (blocked(id)) continue;
+    const candidates = new Set(centerScopeIds.has(id) ? childrenForExpansion(id) : []);
+    for (const childId of index.children.get(id) || []) {
+      if (scopeIds.has(childId) && index.nodes.has(childId) && !blocked(childId)) candidates.add(childId);
+    }
+    if (candidates.size) expandableChildren.set(id, [...candidates]);
+  }
   const pinned = new Set(array(view.pinned)), path = new Set(array(view.path));
   const query = text(view.query).trim(), kind = options.kind || "all";
   const matched = new Set(), context = new Set();
@@ -540,7 +574,8 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   });
   const endpoints = new Set(relationEdges.flatMap(edge => [edge.from, edge.to]));
   const priority = node => node.id === centerId ? 0 : node.id === view.selectedNode ? 1 :
-    path.has(node.id) ? 2 : pinned.has(node.id) ? 3 : boundaryRoots.has(node.id) ? 4 : endpoints.has(node.id) ? 5 : 6;
+    path.has(node.id) ? 2 : pinned.has(node.id) ? 3 :
+      (boundaryRoots.has(node.id) || centerScopeIds.has(node.id) && node.kind === "file") ? 4 : endpoints.has(node.id) ? 5 : 6;
   const displayed = nodes.slice().sort((a, b) => priority(a) - priority(b)).slice(0, options.limit || GRAPH_LIMIT);
   const structure = array(graph?.edges).filter(edge => edge.kind === "contains" &&
     scopeIds.has(edge.from) && scopeIds.has(edge.to) && accepts(edge));
@@ -551,7 +586,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     kind: pathScope?.kind || "file", label: pathScope?.label || pathScope?.path || center.name,
     centerId, centerIds: groupIds("center"), upstreamIds: groupIds("upstream"), downstreamIds: groupIds("downstream"),
     sharedIds: displayed.filter(node => shared.has(node.id)).map(node => node.id),
-    scopeIds: [...scopeIds],
+    scopeIds: [...scopeIds], expandableChildren,
     // 统计已分析到的来源文件，遵守关系/候选/隐藏过滤；开关、方向、折叠和画布预算不改变计数。
     externalUsersEnabled, externalUserCount: externalUsers.size,
     relationCount: relationEdges.filter(edge => !blocked(edge.from) && !blocked(edge.to)).length

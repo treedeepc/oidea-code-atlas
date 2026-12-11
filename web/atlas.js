@@ -7,10 +7,13 @@ import {
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
+import { projectLanguages } from "./atlas-languages.js";
 import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
 import { renderMarkdownPreview, parseStreamingAnalysis } from "./atlas-markdown.js";
 import { renderProjectOverview } from "./atlas-overview.js";
 import { installSourceCommentTooltip } from "./atlas-comments.js";
+import { fillAnalysisBudgetFields, readAnalysisBudgetFields, validateAnalysisBudgetFields,
+  installAnalysisBudgetUI } from "./atlas-budgets.js";
 
 const $ = id => document.getElementById(id);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -32,6 +35,18 @@ const ui = {
 const sourceComments = installSourceCommentTooltip({
   container: $("graph-nodes"), tooltip: $("source-comment-tooltip"), readNode: id => graphIndex.nodes.get(id),
   isBlocked: () => ui.tab !== "map" || Boolean(ui.nodeMenu) || $("graph-viewport").matches(".dragging,.node-dragging")
+});
+const analysisBudgets = installAnalysisBudgetUI({
+  onAdjust: code => {
+    openSettings();
+    $("analysis-budget-settings").open = true;
+    const input = code ? document.querySelector('[data-analysis-budget="' + code + '"]') : $("config-max-files");
+    input?.focus();
+  },
+  onRestore: () => {
+    ui.settingsDirty = true;
+    $("settings-status").textContent = "推荐预算已填入，保存后生效；请随后重新分析。";
+  }
 });
 const now = () => new Date().toISOString();
 const uid = prefix => prefix + "-" + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
@@ -204,6 +219,8 @@ async function receive(raw) {
     finishRequest(message.requestId);
     const code = text(message.error?.code || "HOST_ERROR");
     const explanation = text(message.error?.message || "宿主未完成请求");
+    if (array(message.error?.budgetExceeded).length || code === "FILE_ANALYSIS_LIMIT")
+      analysisBudgets.update(state, message.error);
     if (["analyze-current", "analyze-file", "analyze-editor-file"].includes(entry?.type || message.type)) {
       // 文件菜单命令由用户明确触发；失败只回显，不把 STALE_SOURCE 自动重发成全项目分析。
       showBanner(explanation + " [" + code + "]", "error", "file-analysis");
@@ -373,6 +390,7 @@ function acceptState(data, entry) {
   graphIndex = indexGraph(state.graph);
   if (projectChanged || ui.initialProject === null) {
     transport.clear();
+    analysisBudgets.reset();
     ui.initialProject = nextProject;
     ui.navigationCollapsed = new Set(["dependencies"]);
     ui.selectedEdgeId = null;
@@ -489,6 +507,7 @@ function acceptState(data, entry) {
   ui.layoutAnchorId = null;
   if (recovered && graphIndex.nodes.has(view.selectedNode)) loadSelection({ staleRecoverySelection: true });
   else if (view.selectedNode && !ui.detail && (commandApplied || projectChanged || previousSnapshot !== snapshot(state))) loadSelection();
+  analysisBudgets.update(state);
 }
 function applyCommandSelection() {
   const data = ui.commandSelection;
@@ -642,6 +661,9 @@ function setTab(tab) {
   if (tab === "records") renderJournal();
 }
 function renderStatus() {
+  const languages = projectLanguages(state.graph);
+  $("brand-language").textContent = languages.caption;
+  $("brand-language").title = languages.tooltip;
   const busy = isBusy("ready") || isBusy("refresh");
   const status = !connected ? "disconnected" : busy ? "loading" : state.status || "empty";
   const labels = { disconnected: "未连接宿主", loading: "正在分析", ready: "已就绪", empty: "等待分析",
@@ -824,6 +846,8 @@ function renderMap() {
     (ui.drawnEdges < ui.visible.edges.length ? " · 选中节点展开关系" : "") +
     (ui.visible.fileScope ? " · " + (ui.analysisScope?.kind === "package" ? "包" : ui.analysisScope ? "目录" : "文件") + "直接关联" : "") +
     (ui.visible.truncated ? " · 画布显示前 " + GRAPH_LIMIT + " 个，请聚焦或搜索" : "") : "";
+  if (state.graph?.coverage?.truncated) $("graph-info").textContent +=
+    ($("graph-info").textContent ? " · " : "") + "部分覆盖：源码分析已截断";
   for (const direction of ["upstream", "downstream"]) {
     $(direction).setAttribute("aria-pressed", String(isRelationScope() && ui.direction === direction));
     $(direction).title = isRelationScope() ? "查看当前" + (ui.analysisScope?.kind === "package" ? "包" : ui.analysisScope ? "目录" : "文件") + "的" + (direction === "upstream" ? "上游" : "下游") + "，再次点击恢复双向" : "";
@@ -837,6 +861,12 @@ function renderMap() {
   renderPath();
   applyTransform();
   if (ui.tab === "map" && ui.fitPending) requestAnimationFrame(fitGraph);
+}
+function nodeExpansion(node) {
+  const children = ui.visible?.fileScope ? ui.visible.fileScope.expandableChildren?.get(node.id) || [] :
+    graphIndex.children.get(node.id) || [];
+  const loadable = node.external && node.kind === "package" && !graphIndex.children.has(node.id);
+  return { children, loadable, expandable: children.length > 0 || loadable };
 }
 function renderNodeList() {
   const list = $("node-list"), visible = ui.visible, fragment = document.createDocumentFragment();
@@ -858,7 +888,7 @@ function renderNodeList() {
       const row = element("div", "node-item" + (node.id === view.selectedNode ? " active" : "") + (node.external ? " external" : ""));
       row.dataset.nodeId = node.id; row.dataset.nodeKind = node.kind; row.setAttribute("role", "listitem");
       row.style.setProperty("--node-depth", Math.min(5, depth));
-      const expandable = graphIndex.children.has(node.id) || node.external && node.kind === "package";
+      const expandable = nodeExpansion(node).expandable;
       const expanded = view.expanded.includes(node.id);
       const toggle = button("", "expand-button", () => toggleExpansion(node.id));
       toggle.disabled = !expandable;
@@ -1003,8 +1033,8 @@ function renderSvg() {
   ui.graphNodes.clear();
   for (const node of ui.visible.nodes) {
     const p = positions.get(node.id), context = graphNodeContext(node, state.graph), comment = sourceCommentPreview(node);
-    const isFile = node.kind === "file", children = graphIndex.children.get(node.id)?.length || 0;
-    const expandable = children || node.external && node.kind === "package", pinned = view.pinned.includes(node.id);
+    const expansion = nodeExpansion(node), isFile = node.kind === "file", children = expansion.children.length;
+    const expandable = expansion.expandable, pinned = view.pinned.includes(node.id);
     const directoryLabel = context.directory || "路径未记录";
     const directoryScope = ({ package: "包内目录", project: "项目目录", source: "源码目录" })[context.directoryScope] || "目录";
     const sourceContext = (context.packageLabel ? "所属 Cargo 包：" + context.packageLabel : isFile ? "包信息未记录" : "") +
@@ -1131,11 +1161,13 @@ function toggleExpansion(id) {
   const oldScreen = oldPosition ? { x: oldPosition.x * view.zoom + view.panX, y: oldPosition.y * view.zoom + view.panY } : null;
   const node = graphIndex.nodes.get(id);
   if (!node) return;
+  const expansion = nodeExpansion(node);
+  if (!expansion.expandable) return;
   if (view.expanded.includes(id)) view.expanded = view.expanded.filter(value => value !== id);
   else {
     view.expanded = [...view.expanded, id];
     // 外部依赖只有用户显式展开后才申请读取，默认不会扩大源码访问范围。
-    if (node.external && node.kind === "package" && !graphIndex.children.has(id)) {
+    if (expansion.loadable) {
       ui.layoutAnchorId = id;
       send("expand-dependency", { packageId: node.packageId });
     }
@@ -1980,8 +2012,7 @@ function openSettings(options = {}) {
     $("config-endpoint").value = ai.endpoint || "";
     $("config-model").value = ai.model || "";
     $("config-metadata").checked = Boolean(analysis.useCargoMetadata);
-    $("config-max-files").value = analysis.maxFiles || 800;
-    $("config-max-nodes").value = analysis.maxNodes || 6000;
+    fillAnalysisBudgetFields(analysis, document, state.analysisBudgetDefaults);
   }
   renderConfigMode();
   if (ui.settingsForOverview) $("settings-status").textContent = $("config-mode").value === "disabled" ?
@@ -2007,8 +2038,8 @@ function readConfigForm() {
     ai: { mode: $("config-mode").value, providerId: $("config-provider").value.trim(),
       endpoint: $("config-endpoint").value.trim(), model: $("config-model").value.trim(),
       secretName: "atlas-model-key" },
-    analysis: { ...state.workspace.config.analysis, maxFiles: Number($("config-max-files").value),
-      maxNodes: Number($("config-max-nodes").value), useCargoMetadata: $("config-metadata").checked } };
+    analysis: { ...readAnalysisBudgetFields(state.workspace.config.analysis),
+      useCargoMetadata: $("config-metadata").checked } };
 }
 function saveConfig(event) {
   event.preventDefault();
@@ -2021,11 +2052,8 @@ function saveConfig(event) {
       $("settings-status").textContent = "请输入 HTTP(S) 地址和明确模型名称；密钥请通过宿主秘密服务设置。"; return;
     }
   }
-  if (!Number.isInteger(config.analysis.maxFiles) || config.analysis.maxFiles < 1 ||
-    config.analysis.maxFiles > 4000 || !Number.isInteger(config.analysis.maxNodes) ||
-    config.analysis.maxNodes < 10 || config.analysis.maxNodes > 20000) {
-    $("settings-status").textContent = "文件上限为 1–4000，节点上限为 10–20000。"; return;
-  }
+  const budgetError = validateAnalysisBudgetFields(config.analysis);
+  if (budgetError) { $("settings-status").textContent = budgetError; return; }
   send("save-config", { config, expectedRevision: revision() }, { fingerprint: configFingerprint(config) });
 }
 function setSecret() {

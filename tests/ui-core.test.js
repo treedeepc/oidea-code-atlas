@@ -622,7 +622,7 @@ describe("宿主大消息分片", () => {
     message.data.chunk = "中".repeat(90000);
     expect(() => assembler.push(message)).toThrow("256 KiB");
     const tiny = new ChunkAssembler({ maxBytes: 10 });
-    expect(() => tiny.push(chunks()[0])).toThrow("20 MiB");
+    expect(() => tiny.push(chunks()[0])).toThrow("32 MiB");
   });
   test("30秒超时和项目切换清空残片", () => {
     let now = 0; const assembler = new ChunkAssembler({ now: () => now });
@@ -632,7 +632,7 @@ describe("宿主大消息分片", () => {
     expect(assembler.transfers.size).toBe(0);
   });
   test("拒绝超限总片、请求替换与嵌套传输", () => {
-    const assembler = new ChunkAssembler(), bad = chunks()[0]; bad.data.total = 81;
+    const assembler = new ChunkAssembler(), bad = chunks()[0]; bad.data.total = 130;
     expect(() => assembler.push(bad)).toThrow("格式无效");
     const nested = chunks({ ...envelope, type: "transport-chunk" }, 1000)[0];
     expect(() => assembler.push(nested)).toThrow("请求归属无效");
@@ -686,6 +686,110 @@ describe("清晰导航与可恢复的面板宽度", () => {
   });
 });
 
+
+describe("文件范围显式跨文件模块展开", () => {
+  const fixture = () => {
+    const pkg = { id: "pkg", name: "runlume", version: "0.1.0", source: "workspace" };
+    const node = (id, kind, parentId, path) => ({ id, name: id, qualifiedName: id, kind, parentId,
+      packageId: pkg.id, external: false, source: { projectId: "project", path, kind, symbol: id, package: pkg } });
+    const modules = ["adapters", "bootstrap", "foundation", "modules", "workers"];
+    const nodes = [
+      node("lib.rs", "file", null, "src/lib.rs"), node("main.rs", "file", null, "src/main.rs"),
+      node("main-use", "function", "main.rs", "src/main.rs"), node("main-unrelated", "function", "main.rs", "src/main.rs"),
+      ...modules.map(id => node(id, "module", "lib.rs", "src/lib.rs")),
+      ...modules.slice(0, 3).map(id => node(id + "-file", "file", id, "src/" + id + "/mod.rs")),
+      node("adapter-work", "function", "adapters-file", "src/adapters/mod.rs"),
+      node("adapter-impl", "impl", "adapters-file", "src/adapters/mod.rs"),
+      node("adapter-method", "method", "adapter-impl", "src/adapters/mod.rs"),
+      node("codec", "module", "adapters-file", "src/adapters/mod.rs"),
+      node("codec-file", "file", "codec", "src/adapters/codec.rs"),
+      node("codec-work", "function", "codec-file", "src/adapters/codec.rs"),
+      node("unrelated-file", "file", null, "src/unrelated.rs"),
+      node("unrelated-work", "function", "unrelated-file", "src/unrelated.rs")
+    ];
+    const edges = nodes.filter(n => n.parentId).map(n => ({ id: "contains-" + n.id, from: n.parentId,
+      to: n.id, kind: "contains", confidence: "confirmed" }));
+    edges.push({ id: "main-uses-lib", from: "main-use", to: "lib.rs", kind: "references", confidence: "confirmed" },
+      { id: "nested-call", from: "codec-work", to: "unrelated-work", kind: "calls", confidence: "confirmed" });
+    const graph = { project: { id: "project", root: "/repo" }, nodes, edges, packages: [pkg] };
+    const view = { ...baseView(graph), focusedNode: "lib.rs", selectedNode: "lib.rs", expanded: ["lib.rs"] };
+    const render = (expanded = [], options = {}, extra = {}) => visibleGraph(graph,
+      { ...view, ...extra, expanded: ["lib.rs", ...expanded] }, { scopeMode: "file-relations", ...options });
+    return { graph, view, render };
+  };
+  test("中心模块可跨文件逐层展开，折叠后恢复7节点6边而不扩散整个项目", () => {
+    const { graph, render } = fixture(), before = JSON.stringify(graph);
+    const initial = render();
+    expect(initial.nodes).toHaveLength(7); expect(initial.edges).toHaveLength(6);
+    const moduleOpen = render(["adapters"]);
+    expect(ids(moduleOpen.nodes)).toContain("adapters-file");
+    expect(ids(moduleOpen.nodes)).not.toContain("adapter-work");
+    expect(moduleOpen.fileScope.centerIds).toContain("adapters-file");
+    const fileOpen = render(["adapters", "adapters-file"]);
+    expect(ids(fileOpen.nodes)).toEqual(expect.arrayContaining(["adapter-work", "adapter-impl", "codec"]));
+    expect(ids(fileOpen.nodes)).not.toContain("adapter-method");
+    expect(ids(fileOpen.nodes)).not.toContain("codec-file");
+    const deeper = render(["adapters", "adapters-file", "adapter-impl", "codec", "codec-file"]);
+    expect(ids(deeper.nodes)).toEqual(expect.arrayContaining(["adapter-method", "codec-file", "codec-work"]));
+    expect(ids(deeper.nodes)).not.toContain("unrelated-file");
+    expect(ids(deeper.nodes)).not.toContain("unrelated-work");
+    const collapsed = render(["adapters-file", "adapter-impl", "codec", "codec-file"], {},
+      { pinned: ["codec-file"], path: ["codec-work"] });
+    expect(ids(collapsed.nodes)).toEqual(ids(initial.nodes)); expect(collapsed.edges).toHaveLength(6);
+    expect(JSON.stringify(graph)).toBe(before);
+  });
+  test("展开候选只含实际可纳入的子项，一跳邻居的无关内容仍排除", () => {
+    const { render } = fixture(), initial = render();
+    expect(initial.fileScope.expandableChildren.get("adapters")).toEqual(["adapters-file"]);
+    expect(initial.fileScope.expandableChildren.get("main.rs")).toEqual(["main-use"]);
+    expect(initial.fileScope.expandableChildren.has("modules")).toBe(false);
+    expect(initial.fileScope.expandableChildren.has("workers")).toBe(false);
+    const opened = render(["adapters", "adapters-file", "main.rs"]);
+    expect(ids(opened.nodes)).toContain("main-use");
+    expect(ids(opened.nodes)).not.toContain("main-unrelated");
+    expect(opened.fileScope.expandableChildren.get("adapters-file"))
+      .toEqual(["adapter-work", "adapter-impl", "codec"]);
+    const hidden = render(["adapters"], {}, { hidden: ["adapters-file"] });
+    expect(hidden.fileScope.expandableChildren.has("adapters")).toBe(false);
+    expect(ids(hidden.nodes)).not.toContain("adapters-file");
+  });
+  test("目录与包范围不经显式结构越过路径边界，实际一跳邻居与文件展开仍保留", () => {
+    const { graph, view } = fixture();
+    for (const node of graph.nodes) if (node.source?.path === "src/lib.rs") node.source.path = "src/feature/mod.rs";
+    const expanded = ["lib.rs", "adapters", "adapters-file"];
+    for (const kind of ["directory", "package"]) {
+      const result = visibleGraph(graph, { ...view, expanded }, { scopeMode: "path-relations",
+        analysisScope: { kind, path: "src/feature" } });
+      expect(ids(result.nodes)).toEqual(expect.arrayContaining(["lib.rs", "adapters", "main.rs"]));
+      expect(result.fileScope.upstreamIds).toContain("main.rs");
+      expect(result.fileScope.scopeIds).not.toContain("adapters-file");
+      expect(result.fileScope.scopeIds).not.toContain("adapter-work");
+      expect(result.fileScope.expandableChildren.has("adapters")).toBe(false);
+    }
+    const file = visibleGraph(graph, { ...view, expanded }, { scopeMode: "file-relations" });
+    expect(ids(file.nodes)).toEqual(expect.arrayContaining(["adapters-file", "adapter-work"]));
+  });
+  test("结构展开保留原一跳方向与范围外使用者语义，目录范围仍受真实contains约束", () => {
+    const { graph, view, render } = fixture();
+    const opened = ["adapters", "adapters-file", "codec", "codec-file"];
+    const noUsers = render(opened, { showExternalUsers: false });
+    expect(ids(noUsers.nodes)).toContain("codec-work");
+    expect(ids(noUsers.nodes)).not.toContain("main.rs");
+    expect(noUsers.fileScope.externalUserCount).toBe(1);
+    expect(noUsers.fileScope.relationCount).toBe(0);
+    expect(ids(render(opened, { direction: "upstream" }).nodes)).toContain("main.rs");
+    expect(ids(render(opened, { direction: "downstream" }).nodes)).not.toContain("main.rs");
+    for (const result of [noUsers, render(opened)]) {
+      expect(ids(result.nodes)).not.toContain("unrelated-file");
+      expect(result.edges.some(edge => edge.id === "nested-call")).toBe(false);
+    }
+    const directory = visibleGraph(graph, { ...view, expanded: ["adapters-file", "codec", "codec-file"] },
+      { scopeMode: "path-relations", analysisScope: { kind: "directory", path: "src/adapters" } });
+    expect(ids(directory.nodes)).toContain("codec-work");
+    expect(ids(directory.nodes)).not.toContain("bootstrap-file");
+    expect(ids(directory.nodes)).not.toContain("foundation-file");
+  });
+});
 
 describe("文件中心直接关系", () => {
   const fixture = () => {

@@ -3,6 +3,7 @@
 //! 源码关系只提供语法候选；结构归属与 Cargo metadata 的依赖解析才标为已确认。
 mod cargo;
 mod rust;
+pub(crate) mod schedule;
 mod source;
 
 use crate::model::*;
@@ -12,10 +13,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-pub(super) const MAX_GRAPH_BYTES: usize = 4 * 1024 * 1024;
-const MAX_NODE_BYTES: usize = 5 * 1024 * 1024 / 2;
-const MAX_EDGE_BYTES: usize = 1024 * 1024;
-const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXCERPT_BYTES: usize = 2048;
 const MAX_RELATION_EXCERPT_BYTES: usize = 256;
 
@@ -83,7 +80,7 @@ fn analyze_inner(
     if input.root.trim().is_empty() {
         return Err("invalid-input: project root must not be empty".into());
     }
-    let mut coverage = Coverage::default();
+    let mut coverage = input.initial_coverage.clone();
     let config_json = serde_json::to_string(&input.config).map_err(|e| e.to_string())?;
     if config_json.len() > 64 * 1024 {
         return Err("config-size-limit: analysis config exceeds 64 KiB".into());
@@ -120,7 +117,7 @@ fn analyze_inner(
             }
         });
     }
-    coverage.files_discovered = eligible.len();
+    coverage.files_discovered = coverage.files_discovered.max(eligible.len());
     let mut snapshot_parts = vec![
         input.root.clone(),
         input.project_id.clone(),
@@ -150,36 +147,54 @@ fn analyze_inner(
         ));
     }
     let snapshot_id = stable_id("snapshot", &snapshot_parts.join("\0"));
-    let mut ordered: Vec<_> = eligible.into_iter().collect();
-    // 输入准入保持普通分析的规则；文件模式只调度已准入源码的图预算，
-    // 不能挤掉真实模块祖先后再把选中文件伪装成未链接来源。
-    ordered.sort_by_key(|(path, _)| (path.ends_with(".rs"), path.clone()));
+    // 清单与真实模块入口先准入，其余文件在各目录分支间轮转；不伪造模块归属。
+    let ordered = schedule::ordered_paths(eligible.keys().cloned(), |path| {
+        if path.ends_with("Cargo.toml") {
+            0
+        } else if schedule::is_entry(path) {
+            1
+        } else if path.ends_with("Cargo.lock") {
+            2
+        } else {
+            3
+        }
+    });
     let mut files = BTreeMap::new();
     let mut input_bytes = 0usize;
-    for (path, (file, unsaved)) in ordered {
+    for path in ordered {
+        let (file, unsaved) = eligible[&path];
         if file.text.len() > input.config.max_file_bytes {
-            coverage.truncated = true;
-            coverage.errors.push(format!(
-                "file-size-limit: {} has {} bytes (limit {})",
-                path,
+            coverage.record_budget(
+                "maxFileBytes",
+                input.config.max_file_bytes,
                 file.text.len(),
-                input.config.max_file_bytes
+                "bytes",
+            );
+            coverage.errors.push(format!(
+                "file-size-limit: maxFileBytes={}; observed={}; skipped {path}",
+                input.config.max_file_bytes,
+                file.text.len()
             ));
-        } else if files.len() >= input.config.max_files
-            || input_bytes.saturating_add(file.text.len()) > MAX_INPUT_BYTES
-        {
-            coverage.truncated = true;
+        } else if files.len() >= input.config.max_files {
+            coverage.record_budget(
+                "maxFiles",
+                input.config.max_files,
+                coverage.files_discovered,
+                "files",
+            );
+        } else if input_bytes.saturating_add(file.text.len()) > input.config.max_total_bytes {
+            coverage.record_budget(
+                "maxTotalBytes",
+                input.config.max_total_bytes,
+                input_bytes.saturating_add(file.text.len()),
+                "bytes",
+            );
         } else {
             input_bytes += file.text.len();
             let mut source = SourceFile::new(path.clone(), file);
             source.unsaved = unsaved;
             files.insert(path, source);
         }
-    }
-    if coverage.files_discovered > files.len() {
-        coverage.limitations.push(format!(
-            "input-limit: analyzing {} of {} supplied eligible files; total input capped at 16 MiB; excluded directories are not counted",
-            files.len(), coverage.files_discovered));
     }
     coverage.limitations.push(
         "syntax-only: calls, type references and trait implementations are candidates; no compiler type checking or dispatch resolution".into());
@@ -219,9 +234,6 @@ fn analyze_inner(
         analyzed: BTreeSet::new(),
         node_ids: BTreeSet::new(),
         edge_ids: BTreeSet::new(),
-        limited_nodes: false,
-        limited_edges: false,
-        limited_bytes: false,
         node_bytes: 0,
         edge_bytes: 0,
         excerpt_limited: Cell::new(false),
@@ -233,7 +245,8 @@ fn analyze_inner(
             Focus::File(path) => rust::plan_scope(&mut engine, &catalog, path, true),
             Focus::Directory(path) => rust::plan_scope(&mut engine, &catalog, path, false),
         })
-        .transpose()?;
+        .transpose()
+        .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
     if external.is_none() {
         let node = GraphNode {
             id: stable_id("project-node", &engine.graph.project.id),
@@ -250,7 +263,8 @@ fn analyze_inner(
             engine.add_package(record);
         }
     }
-    let focus = rust::analyze_sources(&mut engine, &catalog, focus)?;
+    let focus = rust::analyze_sources(&mut engine, &catalog, focus)
+        .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
     // 代码阅读优先：结构与源码调用先获得预算，Cargo 声明/锁依赖最后补入。
     for dependency in &catalog.dependencies {
         engine.add_edge(GraphEdge {
@@ -289,26 +303,8 @@ fn analyze_inner(
         .map(|p| p.identity.clone())
         .collect();
     engine.graph.coverage.files_analyzed = engine.analyzed.len();
-    if engine.limited_nodes {
-        engine.graph.coverage.truncated = true;
-        engine.graph.coverage.limitations.push(format!(
-            "node-limit: reached configured maximum of {} nodes",
-            input.config.max_nodes
-        ));
-    }
-    if engine.limited_edges {
-        engine.graph.coverage.truncated = true;
-        engine.graph.coverage.limitations.push(
-            "edge-limit: relationships were bounded at 16 per configured node (maximum 250000)"
-                .into(),
-        );
-    }
     if engine.excerpt_limited.get() {
         engine.limitation("preview-text-limit: UTF-8-safe source previews are at most 2048 bytes on nodes and 256 bytes on relationships; complete ranges and whole-file hashes are retained; signatures/docs also have bounded previews");
-    }
-    if engine.limited_bytes {
-        engine.graph.coverage.truncated = true;
-        engine.limitation("graph-byte-limit: bounded graph construction; structure has a 2.5 MiB budget and relationships a 1 MiB budget");
     }
     let mut protected_nodes = focus
         .as_ref()
@@ -345,6 +341,26 @@ fn analyze_inner(
     Ok(engine.graph)
 }
 
+fn budget_failure(error: String, coverage: &Coverage) -> String {
+    if error.starts_with("scope-focus-empty:")
+        || error.contains("not supplied or is excluded")
+        || error.contains("module/source planning exceeded")
+        || error.contains("no source context can be established")
+    {
+        return error;
+    }
+    if coverage.budget_exceeded.is_empty() {
+        return error;
+    }
+    let evidence = coverage
+        .budget_exceeded
+        .iter()
+        .map(|item| format!("{}={}; observed>={}", item.code, item.limit, item.observed))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("{error}; {evidence}")
+}
+
 fn is_source_input(path: &str) -> bool {
     path.ends_with(".rs") || matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))
 }
@@ -361,9 +377,6 @@ pub(super) struct Engine<'a> {
     analyzed: BTreeSet<String>,
     node_ids: BTreeSet<String>,
     edge_ids: BTreeSet<String>,
-    limited_nodes: bool,
-    limited_edges: bool,
-    limited_bytes: bool,
     node_bytes: usize,
     edge_bytes: usize,
     excerpt_limited: Cell<bool>,
@@ -466,7 +479,12 @@ impl Engine<'_> {
             return Some(node.id);
         }
         if self.graph.nodes.len() >= self.input.config.max_nodes {
-            self.limited_nodes = true;
+            self.graph.coverage.record_budget(
+                "maxNodes",
+                self.input.config.max_nodes,
+                self.graph.nodes.len() + 1,
+                "nodes",
+            );
             return None;
         }
         for (text, limit) in [
@@ -479,9 +497,15 @@ impl Engine<'_> {
                 self.excerpt_limited.set(true);
             }
         }
-        let bytes = serde_json::to_vec(&node).map_or(MAX_NODE_BYTES + 1, |v| v.len());
-        if self.node_bytes.saturating_add(bytes) > MAX_NODE_BYTES {
-            self.limited_bytes = true;
+        let limit = self.input.config.max_node_bytes;
+        let bytes = serde_json::to_vec(&node).map_or(limit + 1, |v| v.len());
+        if self.node_bytes.saturating_add(bytes) > limit {
+            self.graph.coverage.record_budget(
+                "maxNodeBytes",
+                limit,
+                self.node_bytes.saturating_add(bytes),
+                "bytes",
+            );
             return None;
         }
         self.node_bytes += bytes;
@@ -530,13 +554,24 @@ impl Engine<'_> {
         if self.edge_ids.contains(&edge.id) {
             return true;
         }
-        if self.graph.edges.len() >= self.input.config.max_nodes.saturating_mul(16).min(250_000) {
-            self.limited_edges = true;
+        if self.graph.edges.len() >= self.input.config.max_edges {
+            self.graph.coverage.record_budget(
+                "maxEdges",
+                self.input.config.max_edges,
+                self.graph.edges.len() + 1,
+                "edges",
+            );
             return false;
         }
-        let bytes = serde_json::to_vec(&edge).map_or(MAX_EDGE_BYTES + 1, |v| v.len());
-        if self.edge_bytes.saturating_add(bytes) > MAX_EDGE_BYTES {
-            self.limited_bytes = true;
+        let limit = self.input.config.max_edge_bytes;
+        let bytes = serde_json::to_vec(&edge).map_or(limit + 1, |v| v.len());
+        if self.edge_bytes.saturating_add(bytes) > limit {
+            self.graph.coverage.record_budget(
+                "maxEdgeBytes",
+                limit,
+                self.edge_bytes.saturating_add(bytes),
+                "bytes",
+            );
             return false;
         }
         self.edge_bytes += bytes;
@@ -564,7 +599,7 @@ pub(super) fn clip_text(text: &str, limit: usize) -> String {
     text[..end].to_owned()
 }
 
-/// 构建预算之外再检查实际 JSON，给宿主 8 MiB 消息上限留出工作区状态余量。
+/// 构建预算之外再检查实际 compact JSON；缓存使用相同表示，最大 16 MiB。
 /// 先裁语义候选边，再裁叶子结构；范围与来源身份保持原值，不能截断身份字段。
 fn bound_graph(
     graph: &mut Graph,
@@ -590,11 +625,15 @@ fn bound_graph(
     if graph_fits(graph)? {
         return Ok(());
     }
-    graph.coverage.truncated = true;
-    graph.coverage.limitations.push(
-        "graph-json-limit: graph reduced to 4 MiB compact JSON and 8 MiB pretty JSON; omitted edges/nodes are unknown".into(),
-    );
+    for item in graph_excess(graph)? {
+        graph
+            .coverage
+            .record_budget(&item.code, item.limit, item.observed, &item.unit);
+    }
     while !graph_fits(graph)? {
+        let nodes_over = graph_excess(graph)?
+            .iter()
+            .any(|item| matches!(item.code.as_str(), "maxNodes" | "maxNodeBytes"));
         let semantic: Vec<_> = graph
             .edges
             .iter()
@@ -602,7 +641,7 @@ fn bound_graph(
             .filter(|(_, edge)| edge.kind != "contains" && !protected_edges.contains(&edge.id))
             .map(|(index, _)| index)
             .collect();
-        if !semantic.is_empty() {
+        if !nodes_over && !semantic.is_empty() {
             let remove: BTreeSet<_> = semantic
                 .into_iter()
                 .rev()
@@ -630,9 +669,11 @@ fn bound_graph(
                 .map(|node| node.id.clone())
                 .collect();
             if leaves.is_empty() {
-                return Err(
-                    "graph-size-limit: graph header exceeds the 4 MiB serialization budget".into(),
-                );
+                return Err(budget_failure(
+                    "graph-json-limit: protected graph/header exceeds the configured graph budget"
+                        .into(),
+                    &graph.coverage,
+                ));
             }
             let remove: BTreeSet<_> = leaves
                 .into_iter()
@@ -659,16 +700,67 @@ fn bound_graph(
     Ok(())
 }
 
-fn graph_fits(graph: &Graph) -> Result<bool, String> {
-    let compact = serde_json::to_vec(graph)
-        .map_err(|e| format!("graph-serialize: {e}"))?
-        .len();
-    if compact > MAX_GRAPH_BYTES {
-        return Ok(false);
-    }
-    // 缓存层使用 pretty JSON，缩进开销也必须计入它的 8 MiB 单文件上限。
-    Ok(serde_json::to_vec_pretty(graph)
-        .map_err(|e| format!("graph-serialize: {e}"))?
+fn graph_excess(graph: &Graph) -> Result<Vec<BudgetExceeded>, String> {
+    // 数组标点不计入结构/关系对象预算；总 JSON 预算包含它们以及完整图头。
+    let node_bytes = serde_json::to_vec(&graph.nodes)
+        .map_err(|error| error.to_string())?
         .len()
-        <= 2 * MAX_GRAPH_BYTES)
+        .saturating_sub(graph.nodes.len().saturating_sub(1) + 2);
+    let edge_bytes = serde_json::to_vec(&graph.edges)
+        .map_err(|error| error.to_string())?
+        .len()
+        .saturating_sub(graph.edges.len().saturating_sub(1) + 2);
+    let graph_bytes = serde_json::to_vec(graph)
+        .map_err(|error| error.to_string())?
+        .len();
+    Ok([
+        (
+            "maxNodes",
+            graph.config.max_nodes,
+            graph.nodes.len(),
+            "nodes",
+        ),
+        (
+            "maxEdges",
+            graph.config.max_edges,
+            graph.edges.len(),
+            "edges",
+        ),
+        (
+            "maxNodeBytes",
+            graph.config.max_node_bytes,
+            node_bytes,
+            "bytes",
+        ),
+        (
+            "maxEdgeBytes",
+            graph.config.max_edge_bytes,
+            edge_bytes,
+            "bytes",
+        ),
+        (
+            "maxGraphBytes",
+            graph.config.max_graph_bytes.min(16 * 1024 * 1024),
+            graph_bytes,
+            "bytes",
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, limit, observed, _)| observed > limit)
+    .map(|(code, limit, observed, unit)| BudgetExceeded {
+        code: code.into(),
+        limit,
+        observed,
+        unit: unit.into(),
+    })
+    .collect())
+}
+
+fn graph_fits(graph: &Graph) -> Result<bool, String> {
+    Ok(graph_excess(graph)?.is_empty())
+}
+
+/// 外部依赖碎片合并后同样服从整图预算，不能让每个碎片分别绕过累计上限。
+pub(crate) fn enforce_graph_budget(graph: &mut Graph) -> Result<(), String> {
+    bound_graph(graph, &BTreeSet::new(), &BTreeSet::new(), None)
 }

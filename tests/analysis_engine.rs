@@ -19,6 +19,18 @@ fn input(files: Vec<InputFile>) -> ProjectInput {
         root: "/project/demo".into(),
         project_id: "project-1".into(),
         files,
+        // 旧压力夹具保留原预算，避免提高默认值后不再覆盖截断路径。
+        config: AnalysisConfig {
+            max_files: 800,
+            max_file_bytes: 512 * 1024,
+            max_total_bytes: 16 * 1024 * 1024,
+            max_nodes: 6000,
+            max_edges: 96000,
+            max_node_bytes: 5 * 1024 * 1024 / 2,
+            max_edge_bytes: 1024 * 1024,
+            max_graph_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -1253,8 +1265,16 @@ fn file_priority_preserves_real_modules_symbols_and_direct_calls_under_node_byte
     let project = file_priority_fixture(false, true);
     let ordinary = analyze(&project).unwrap();
     assert!(ordinary.coverage.truncated);
+    assert!(
+        ordinary.nodes.iter().any(|node| node.kind == "file"
+            && node
+                .source
+                .as_ref()
+                .is_some_and(|source| source.path == "src/center.rs")),
+        "全局骨架优先应保留较晚文件入口"
+    );
     assert!(!ordinary.nodes.iter().any(|node| {
-        node.kind == "file"
+        node.kind == "function"
             && node
                 .source
                 .as_ref()

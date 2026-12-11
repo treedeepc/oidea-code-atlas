@@ -1,4 +1,4 @@
-//! TreeDeep Atlas：版本绑定的 Rust 源码阅读工作区。
+//! Code Atlas：版本绑定的 Rust 源码阅读工作区。
 pub mod ai;
 pub mod analysis;
 pub mod bridge;
@@ -45,7 +45,7 @@ impl Views for Main {
             return Err(Error::NotFound(format!("view {view}")));
         }
         // 正式网页由 manifest 的 web 字段加载；保留声明式回退，避免伪造静态演示数据。
-        Ok(View::message("TreeDeep Atlas 正在加载源码阅读工作区。"))
+        Ok(View::message("Code Atlas 正在加载源码阅读工作区。"))
     }
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
         if view != bridge::VIEW_ID {

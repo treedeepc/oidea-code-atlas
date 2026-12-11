@@ -6,11 +6,12 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { makeFixture } from "./ui-fixture.js";
+import { makeAnalysisBudgetFixture, verifyAnalysisBudgets } from "./ui-budget-smoke.mjs";
 
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
   fileURLToPath(new URL("../web/", import.meta.url));
-const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
+const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-languages.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-budgets.js", "atlas-budgets.css", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
   const name = new URL(request.url).pathname.slice(1) || "index.html";
   if (!allowed.has(name)) return new Response("Not found", { status: 404 });
@@ -96,6 +97,134 @@ function makeSourceCommentsFixture() {
     confidence: "confirmed", evidence: "合成方法调用", conditions: [] });
   fixture.workspace.view = { ...fixture.workspace.view, expanded: [file.id, plain.id, type.id], pinned: [], selectedNode: null };
   return fixture;
+}
+
+function makeModuleExpansionFixture() {
+  const fixture = makeFixture(), prototype = fixture.graph.nodes.find(node => node.id === "build");
+  const pkg = fixture.graph.packages[0], modules = ["adapters", "bootstrap", "foundation", "modules", "workers"];
+  const node = (id, kind, parentId, path) => ({ ...prototype, id, kind, parentId, packageId: pkg.id,
+    name: kind === "file" ? path.split("/").at(-1) : id, qualifiedName: "fixture::" + id,
+    documentation: "", summary: "", entryPoint: false, external: false,
+    source: { ...prototype.source, path, kind, symbol: id, package: { ...pkg } } });
+  const nodes = [
+    node("lib-file", "file", null, "src/lib.rs"), node("main-file", "file", null, "src/main.rs"),
+    node("main-use", "function", "main-file", "src/main.rs"), node("main-unrelated", "function", "main-file", "src/main.rs"),
+    ...modules.map(id => node(id, "module", "lib-file", "src/lib.rs")),
+    ...modules.slice(0, 3).map(id => node(id + "-file", "file", id, "src/" + id + "/mod.rs")),
+    node("adapter-work", "function", "adapters-file", "src/adapters/mod.rs"),
+    node("adapter-impl", "impl", "adapters-file", "src/adapters/mod.rs"),
+    node("adapter-method", "method", "adapter-impl", "src/adapters/mod.rs"),
+    node("codec", "module", "adapters-file", "src/adapters/mod.rs"),
+    node("codec-file", "file", "codec", "src/adapters/codec.rs"),
+    node("codec-work", "function", "codec-file", "src/adapters/codec.rs"),
+    node("unrelated-file", "file", null, "src/unrelated.rs"),
+    node("unrelated-work", "function", "unrelated-file", "src/unrelated.rs")
+  ];
+  fixture.graph.nodes = nodes;
+  fixture.graph.edges = nodes.filter(n => n.parentId).map(n => ({ id: "contains-" + n.id, from: n.parentId,
+    to: n.id, kind: "contains", confidence: "confirmed", evidence: "合成模块的真实结构" }));
+  fixture.graph.edges.push({ id: "main-uses-lib", from: "main-use", to: "lib-file", kind: "references",
+    confidence: "confirmed", evidence: "main直接引用lib" },
+    { id: "nested-call", from: "codec-work", to: "unrelated-work", kind: "calls",
+      confidence: "confirmed", evidence: "子模块调用不自动扩张中心文件范围" });
+  fixture.graph.coverage.truncated = false;
+  fixture.workspace.view = { ...fixture.workspace.view, tab: "map", selectedNode: "lib-file", focusedNode: "lib-file",
+    expanded: ["lib-file"], hidden: [], pinned: [], path: [], query: "", nodePositions: {},
+    filters: ["layout:compact-v2", "scope:file-relations"], zoom: 0 };
+  return fixture;
+}
+
+async function verifyModuleExpansion(page) {
+  const card = id => page.locator('.graph-node[data-node-id="' + id + '"]');
+  const expand = async id => {
+    await card(id).locator(".node-expand").click({ timeout: 5000 });
+    await page.locator("#zoom-fit").click();
+  };
+  const info = () => page.locator("#graph-info").textContent();
+  await card("adapters").waitFor();
+  check(await page.locator(".graph-node").count() === 7 && (await info()).includes("6 / 6 条连线"),
+    "lib.rs文件范围初始保持7节点6边，与模块回归截图一致");
+  check(await card("adapters").locator(".node-child-count").textContent() === "+1" &&
+    await card("main-file").locator(".node-child-count").textContent() === "+1" &&
+    !await card("modules").locator(".node-expand").count() && !await card("workers").locator(".node-expand").count(),
+    "可展开数量与候选一致，使用者排除无关函数，缺少真实子节点的模块不伪造内容");
+  const pin = page.locator("#inspector-pin"), pinIcon = pin.locator(".ui-icon");
+  const unpinnedTransform = await pinIcon.evaluate(node => getComputedStyle(node).transform);
+  await pin.click(); await page.mouse.move(0, 0);
+  check(await pin.getAttribute("aria-pressed") === "true" && await pinIcon.evaluate(node => getComputedStyle(node).transform) === "none" &&
+    await pin.evaluate(node => getComputedStyle(node).backgroundColor) === "rgba(0, 0, 0, 0)",
+    "已固定图钉竖直且没有固定高亮背景");
+  await pin.click(); await page.mouse.move(0, 0);
+  check(unpinnedTransform !== "none" && await pinIcon.evaluate(node => getComputedStyle(node).transform) === unpinnedTransform &&
+    await pin.getAttribute("aria-pressed") === "false" && await pin.getAttribute("title") === "固定阅读面板",
+    "未固定图钉倾斜，aria与操作提示保持原语义");
+  await page.locator("#maximize-map").click(); await page.locator("#zoom-fit").click();
+  await page.screenshot({ path: screenshots + "/module-expansion-collapsed.png", fullPage: false });
+  await expand("adapters");
+  check(await card("adapters-file").count() === 1 && !await card("adapter-work").count() &&
+    await page.locator(".graph-node").count() === 8,
+    "展开lib.rs中的模块后出现跨文件mod.rs，未提前展开其符号");
+  check(await card("adapters-file").locator(".node-child-count").textContent() === "+3" &&
+    (await card("adapters-file").locator(".node-directory").textContent()) === "src/adapters",
+    "跨文件卡片显示实际目录及下一层可展开数量");
+  await expand("adapters-file");
+  check(await card("adapter-work").count() === 1 && await card("adapter-impl").count() === 1 && await card("codec").count() === 1 &&
+    !await card("adapter-method").count() && !await card("codec-file").count(),
+    "继续展开文件只显示当前层，impl与嵌套模块仍按各自状态折叠");
+  await expand("adapter-impl"); await expand("codec"); await expand("codec-file");
+  check(await card("adapter-method").count() === 1 && await card("codec-work").count() === 1 &&
+    !await card("unrelated-file").count() && !await card("unrelated-work").count(),
+    "方法与更深跨文件模块可继续展开，不追随子树调用扩散至无关文件");
+  check(await page.locator("#node-detail-dialog").isHidden() &&
+    await card("lib-file").evaluate(node => node.classList.contains("selected")),
+    "展开控件保持当前阅读选择且不会打开最大化节点详情");
+  await page.locator("#zoom-fit").click();
+  await page.screenshot({ path: screenshots + "/module-expansion-open.png", fullPage: false });
+  await expand("adapters");
+  check(await page.locator(".graph-node").count() === 7 && (await info()).includes("6 / 6 条连线") && !await card("codec-file").count(),
+    "折叠祖先恢复7节点6边，子文件与深层内容一并收起");
+  await expand("adapters");
+  check(await card("codec-work").count() === 1, "重新展开祖先保留用户此前逐层展开状态");
+  await expand("main-file");
+  check(await card("main-use").count() === 1 && !await card("main-unrelated").count(),
+    "一跳使用者展开只显示真实端点，不带入同文件无关函数");
+  await page.locator("#downstream").click();
+  check(!await card("main-file").count() && await card("codec-work").count() === 1,
+    "下游过滤不删除显式中心结构，但继续排除纯上游使用者");
+  await page.locator("#downstream").click(); await page.locator("#maximize-map").click();
+  await page.locator("#show-external-users").uncheck();
+  check(!await card("main-file").count() && await card("codec-work").count() === 1 &&
+    await page.locator("#external-user-count").textContent() === "1",
+    "关闭范围外使用者保持显式模块结构及准确来源计数");
+  await page.locator("#show-external-users").check(); await page.locator("#maximize-map").click();
+  await expand("adapters"); await expand("main-file"); await page.locator("#zoom-fit").click();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.graph.coverage.truncated = true;
+    memory.pushState();
+  });
+  check((await info()).includes("部分覆盖：源码分析已截断") && !(await info()).includes("画布显示前") &&
+    await page.locator("#graph-info").isVisible() &&
+    await page.locator(".app-shell").evaluate(node => node.classList.contains("canvas-maximized")),
+    "最大化状态明确提示后端部分覆盖，未混称画布显示上限");
+  await page.screenshot({ path: screenshots + "/module-expansion-partial.png", fullPage: false });
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, graph = memory.state.graph;
+    graph.coverage.truncated = false;
+    const file = graph.nodes.find(node => node.id === "lib-file");
+    for (let i = 0; i < 225; i++) {
+      const id = "display-limit-" + i;
+      graph.nodes.push({ ...file, id, name: id, qualifiedName: id, parentId: file.id, kind: "function",
+        source: { ...file.source, kind: "function", symbol: id } });
+      graph.edges.push({ id: "contains-" + id, from: file.id, to: id, kind: "contains", confidence: "confirmed" });
+    }
+    memory.pushState();
+  });
+  check((await info()).includes("画布显示前 220") && !(await info()).includes("源码分析已截断"),
+    "仅画布节点预算达到上限时使用独立显示提示");
+  await page.evaluate(() => { window.__ATLAS_TEST__.state.graph.coverage.truncated = true; window.__ATLAS_TEST__.pushState(); });
+  check((await info()).includes("画布显示前 220") && (await info()).includes("部分覆盖：源码分析已截断"),
+    "分析截断与画布上限同时发生时分别呈现两种状态");
 }
 
 async function verifyNodeContext(page) {
@@ -1392,13 +1521,71 @@ async function verifyOverviewProgressState(page) {
   await root.locator('[data-overview-action="cancel"]').focus();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, request = memory.state.workspace.requests.at(-1);
-    request.status = "failed"; request.error = "合成终态失败";
+    request.status = "failed"; request.error = "AI_LIMIT: 模型响应超过2MiB限制";
     memory.emit({ type: "progress", data: { projectId: memory.state.projectId, snapshotId: memory.state.graph.snapshotId,
       request: structuredClone(request) } });
   });
   check(await root.locator('[data-overview-action="cancel"]').count() === 0 &&
     await page.evaluate(() => document.activeElement === document.body),
     "生成终止后不把已消失的取消按钮焦点转移到其它操作");
+  const failure = root.locator("[data-overview-failure]");
+  const dismiss = root.getByRole("button", { name: "关闭架构生成错误提示" });
+  const closeOnRight = await dismiss.evaluate(button => {
+    const notice = button.closest("[data-overview-failure]"), copy = notice.querySelector("p");
+    const box = button.getBoundingClientRect(), text = copy.getBoundingClientRect();
+    return box.left >= text.right && box.right <= notice.getBoundingClientRect().right && box.width >= 24;
+  });
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.overviewDismissRecords = JSON.stringify({ requests: memory.state.workspace.requests, analyses: memory.state.workspace.analyses });
+    memory.overviewDismissDiagram = document.querySelector("[data-overview-diagram] svg");
+  });
+  await page.screenshot({ path: screenshots + "/overview-error-dismiss.png", fullPage: false });
+  await dismiss.focus(); await page.keyboard.press("Enter");
+  check(closeOnRight && await failure.count() === 0 && await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    return document.activeElement?.dataset.overviewAction === "generate" &&
+      memory.overviewDismissDiagram === document.querySelector("[data-overview-diagram] svg") &&
+      memory.overviewDismissRecords === JSON.stringify({ requests: memory.state.workspace.requests, analyses: memory.state.workspace.analyses });
+  }), "错误提示右侧可键盘关闭，焦点回到刷新入口，原图DOM与持久请求/成果保持原值");
+  await page.evaluate(() => { window.__ATLAS_TEST__.pushState(); window.__ATLAS_TEST__.pushState(); });
+  await page.locator('[data-tab="map"]').click(); await page.locator('[data-tab="overview"]').click();
+  check(await failure.count() === 0 &&
+    await root.locator("[data-overview-cache]").getAttribute("data-overview-cache") === "overview-restored",
+    "重复state与切换页签不会让同一条已关闭的旧AI_LIMIT重新出现");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.workspace.requests.at(-1).error = "AI_NETWORK: 合成的新网络错误"; memory.pushState();
+  });
+  const changedErrorVisible = (await failure.textContent()).includes("AI_NETWORK");
+  await dismiss.click();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, request = structuredClone(memory.state.workspace.requests.at(-1));
+    request.id = "overview-next-failed"; request.error = "AI_LIMIT: 模型响应超过2MiB限制";
+    memory.state.workspace.requests.push(request); memory.state.overview.requestId = request.id; memory.pushState();
+  });
+  check(changedErrorVisible && (await failure.textContent()).includes("AI_LIMIT") &&
+    await root.locator("[data-overview-cache]").getAttribute("data-overview-cache") === "overview-restored",
+    "同任务的新错误和新任务的同文错误仍提示，保留上次成功架构图");
+  await dismiss.click();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.overviewDismissProjectState = structuredClone(memory.state);
+    const request = structuredClone(memory.state.workspace.requests.at(-1));
+    request.projectId = "overview-dismiss-other";
+    memory.state.projectId = memory.state.workspace.config.projectId = memory.state.graph.project.id = request.projectId;
+    memory.state.projectRoot = "/fixture/overview-dismiss-other";
+    memory.state.workspace.requests.push(request); memory.pushState();
+  });
+  const otherProjectVisible = await failure.isVisible();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state = memory.overviewDismissProjectState; delete memory.overviewDismissProjectState; memory.pushState();
+  });
+  check(otherProjectVisible && await failure.count() === 0 &&
+    await root.locator("[data-overview-cache]").getAttribute("data-overview-cache") === "overview-restored",
+    "相同任务ID/错误在另一项目独立显示，返回原项目仍记住本页面的关闭状态");
+
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, request = structuredClone(memory.state.workspace.requests.at(-1));
     request.id = "overview-progress-empty"; request.status = "streaming"; request.error = null;
@@ -3311,6 +3498,8 @@ try {
   }, process.env.ATLAS_UI_ONLY === "real-entry" ? JSON.parse(await readFile(process.env.ATLAS_UI_STATE, "utf8")) :
     process.env.ATLAS_UI_ONLY?.startsWith("compact-") ? makeCompactLayoutFixture() :
     process.env.ATLAS_UI_ONLY === "edge-alignment" ? makeEdgeAlignmentFixture() :
+    process.env.ATLAS_UI_ONLY === "module-expansion" ? makeModuleExpansionFixture() :
+    process.env.ATLAS_UI_ONLY === "analysis-budgets" ? makeAnalysisBudgetFixture() :
     process.env.ATLAS_UI_ONLY === "source-comments" ? makeSourceCommentsFixture() :
     ["node-context", "canvas-detail"].includes(process.env.ATLAS_UI_ONLY) ? makeNodeContextFixture() :
     process.env.ATLAS_UI_ONLY === "api-permissions" ? makeApiPermissionFixture() :
@@ -3340,6 +3529,10 @@ try {
     await verifyCanvasNodeDetail(page);
   } else if (process.env.ATLAS_UI_ONLY === "source-comments") {
     await verifySourceComments(page);
+  } else if (process.env.ATLAS_UI_ONLY === "module-expansion") {
+    await verifyModuleExpansion(page);
+  } else if (process.env.ATLAS_UI_ONLY === "analysis-budgets") {
+    await verifyAnalysisBudgets(page, { check, includes, screenshots });
   } else if (process.env.ATLAS_UI_ONLY === "markdown") {
     await verifyMarkdownPreview(page);
   } else if (process.env.ATLAS_UI_ONLY === "overview-progress") {
@@ -3410,6 +3603,8 @@ try {
     "依赖导航明确显示外部包与具体版本");
   await page.screenshot({ path: screenshots + "/navigation-dependencies-light.png", fullPage: true });
   await page.locator('.navigation-group[data-section="dependencies"] > summary').click();
+  // 前续用例可能修改 viewport；拖动分栏只在桌面网格布局下验证。
+  await page.setViewportSize({ width: 1360, height: 900 });
   const noOverlap = () => page.evaluate(() => {
     const info = document.querySelector("#graph-info").getBoundingClientRect();
     const legend = document.querySelector(".graph-legend").getBoundingClientRect();
@@ -3419,9 +3614,12 @@ try {
   check(await noOverlap(), "图例和统计分行占位，完整位于画布上方而不遮挡文字");
   const resizePanel = async (name, delta) => {
     const box = await page.locator("#" + name + "-splitter").boundingBox();
+    check(Boolean(box), name + "分栏仅在其实际显示时允许拖动");
     await page.mouse.move(box.x + box.width / 2, box.y + Math.min(60, box.height / 2));
     await page.mouse.down(); await page.mouse.move(box.x + box.width / 2 + delta, box.y + Math.min(60, box.height / 2), { steps: 4 }); await page.mouse.up();
   };
+  // 初始无选中节点时阅读栏会收起；先选中节点再验证阅读栏宽度。
+  await page.locator('.node-item[data-node-id="index"] .node-select').click();
   const nativeBeforeResize = await page.evaluate(() => window.__ATLAS_TEST__.messages.filter(m => ["select-node", "open-source"].includes(m.type)).length);
   await resizePanel("navigation", 70); await resizePanel("inspector", -80);
   check(Math.abs(Number(await page.locator("#navigation-splitter").getAttribute("aria-valuenow")) - 330) < 2 &&

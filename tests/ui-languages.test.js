@@ -1,0 +1,23 @@
+import { describe, expect, test } from 'bun:test';
+import { projectLanguages } from '../web/atlas-languages.js';
+const file = path => ({ kind: 'file', source: { path } });
+describe('Atlas 顶栏语言识别', () => {
+  test('无数据不猜测', () => {
+    expect(projectLanguages(null).caption).toBe('代码地图');
+    expect(projectLanguages({ nodes: [{kind: 'module', name: 'rust'}] }).caption).toBe('代码地图');
+  });
+  test('统计真实源码文件，避免符号和重复路径放大数量', () => {
+    const result = projectLanguages({ nodes: [file('backend/src/main.rs'), file('backend/src/lib.rs'), file('backend/src/lib.rs'),
+      file('frontend/main.tsx'), {kind:'function', source:{path:'backend/src/main.rs'}}] });
+    expect(result.caption).toBe('Rust · TypeScript');
+    expect(result.tooltip).toContain('Rust：2 个（66.7%）');
+    expect(result.tooltip).toContain('TypeScript：1 个（33.3%）');
+  });
+  test('同数量语言排序稳定；路径支持 Windows，长尾语言只在悬停展示', () => {
+    const result = projectLanguages({ nodes: [file('src\\a.py'), file('src/b.rs'), file('src/c.go')] });
+    expect(result.caption.split(' · ')).toHaveLength(2);
+    expect(result.tooltip).toContain('Python：1 个');
+    expect(result.tooltip).toContain('Go：1 个');
+    expect(result.tooltip).toContain('Rust：1 个');
+  });
+});

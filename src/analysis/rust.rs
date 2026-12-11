@@ -6,6 +6,7 @@ use super::{
 };
 use crate::model::*;
 mod comments;
+mod pending;
 
 use proc_macro2::Span;
 use quote::ToTokens;
@@ -19,7 +20,7 @@ use syn::{
     visit::{self, Visit},
 };
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Context {
     package: PackageIdentity,
     target: String,
@@ -50,6 +51,8 @@ impl Context {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
     Discover,
+    Skeleton,
+    Structure,
     Required,
     Nearby,
     FocusRelations,
@@ -63,6 +66,8 @@ pub(super) struct FocusPlan {
     pub protected_nodes: BTreeSet<String>,
     pub protected_edges: BTreeSet<String>,
     selected_paths: BTreeSet<String>,
+    branch_entries: BTreeMap<String, (String, BTreeSet<String>)>,
+    skeleton: BTreeSet<String>,
     strict: bool,
     requested_nodes: usize,
     nearby: BTreeSet<String>,
@@ -166,9 +171,7 @@ struct RustAnalyzer<'a, 'b> {
     catalog: &'a Catalog,
     symbols: BTreeMap<(String, String), Vec<Symbol>>,
     imports: BTreeMap<(String, String), BTreeMap<String, Vec<Import>>>,
-    pending: BTreeMap<String, Vec<Pending>>,
-    pending_count: usize,
-    pending_file_bytes: BTreeMap<String, usize>,
+    pending: pending::Pool,
     pending_file_budget: usize,
     pending_file_count: usize,
     selected_file_budget: usize,
@@ -178,6 +181,7 @@ struct RustAnalyzer<'a, 'b> {
     counts: BTreeMap<&'static str, usize>,
     focus: Option<FocusPlan>,
     pass: Pass,
+    structural_queue: VecDeque<(Context, Vec<String>)>,
 }
 
 pub(super) fn plan_scope(
@@ -221,6 +225,8 @@ pub(super) fn plan_scope(
         protected_nodes: BTreeSet::new(),
         protected_edges: BTreeSet::new(),
         selected_paths,
+        branch_entries: BTreeMap::new(),
+        skeleton: BTreeSet::new(),
         strict,
         requested_nodes: 0,
         nearby: BTreeSet::new(),
@@ -253,6 +259,9 @@ pub(super) fn plan_scope(
             plan.limit_code()
         ));
     }
+    for (_, lineage) in plan.branch_entries.values() {
+        plan.skeleton.extend(lineage.iter().cloned());
+    }
     // 外部包仍默认折叠；先保留源码明确提到的声明别名对应的包边界。
     for dependency in &catalog.dependencies {
         if plan.required_package(&dependency.from)
@@ -271,7 +280,20 @@ pub(super) fn analyze_sources(
 ) -> Result<Option<FocusPlan>, String> {
     let mut analyzer = RustAnalyzer::new(engine, catalog, focus);
     if analyzer.focus.is_some() {
-        analyzer.pass = Pass::Required;
+        if analyzer.focus.as_ref().is_some_and(|plan| !plan.strict) {
+            analyzer.pass = Pass::Skeleton;
+            analyzer.walk_sources();
+            if let Some(plan) = &mut analyzer.focus {
+                plan.protected_nodes.extend(
+                    plan.skeleton
+                        .intersection(&analyzer.engine.node_ids)
+                        .cloned(),
+                );
+            }
+            analyzer.next_pass(Pass::Required);
+        } else {
+            analyzer.pass = Pass::Required;
+        }
         analyzer.walk_sources();
         analyzer.check_required()?;
         for package in &catalog.packages {
@@ -312,6 +334,11 @@ pub(super) fn analyze_sources(
             analyzer.engine.add_package(package);
         }
         analyzer.next_pass(Pass::Complete);
+    } else {
+        // 无聚焦时先给真实模块/文件入口分配一半结构预算，再生成详细符号。
+        analyzer.pass = Pass::Structure;
+        analyzer.walk_sources();
+        analyzer.next_pass(Pass::Complete);
     }
     analyzer.walk_sources();
     analyzer.resolve_relations();
@@ -328,6 +355,11 @@ pub(super) fn analyze_sources(
     Ok(analyzer.focus)
 }
 
+// WASM32 的 usize 乘积在 4 MiB × 1024 文件就会溢出；比例在更宽整数中计算。
+fn budget_share(total: usize, selected: usize, all: usize) -> usize {
+    (total as u128 * selected as u128 / all.max(1) as u128).min(total as u128) as usize
+}
+
 impl<'a, 'b> RustAnalyzer<'a, 'b> {
     fn new(engine: &'a mut Engine<'b>, catalog: &'a Catalog, focus: Option<FocusPlan>) -> Self {
         let source_count = engine
@@ -336,24 +368,20 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             .filter(|path| path.ends_with(".rs"))
             .count()
             .max(1);
-        let count_limit = engine
-            .input
-            .config
-            .max_nodes
-            .saturating_mul(16)
-            .min(250_000);
+        let count_limit = engine.input.config.max_edges;
+        let candidate_bytes = engine.input.config.max_edge_bytes.saturating_mul(2);
         // 范围内文件至少共享四分之一候选预算；大目录按文件占比获得配额。
         // 每条候选仍经过原有有界队列，总配额不随选中文件数量增加。
         let selected_count = focus.as_ref().map_or(0, |plan| plan.selected_paths.len());
         let selected_bytes = if selected_count == 0 {
             0
         } else {
-            (super::MAX_GRAPH_BYTES / 4).max(super::MAX_GRAPH_BYTES * selected_count / source_count)
+            (candidate_bytes / 4).max(budget_share(candidate_bytes, selected_count, source_count))
         };
         let selected_relations = if selected_count == 0 {
             0
         } else {
-            (count_limit / 4).max(count_limit * selected_count / source_count)
+            (count_limit / 4).max(budget_share(count_limit, selected_count, source_count))
         };
         let others = source_count.saturating_sub(selected_count).max(1);
         Self {
@@ -361,12 +389,11 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             catalog,
             focus,
             pass: Pass::Complete,
+            structural_queue: VecDeque::new(),
             symbols: BTreeMap::new(),
             imports: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            pending_count: 0,
-            pending_file_bytes: BTreeMap::new(),
-            pending_file_budget: (super::MAX_GRAPH_BYTES - selected_bytes) / others,
+            pending: pending::Pool::new(candidate_bytes, count_limit),
+            pending_file_budget: (candidate_bytes - selected_bytes) / others,
             selected_file_budget: selected_bytes / selected_count.max(1),
             pending_file_count: (count_limit - selected_relations) / others,
             selected_file_count: selected_relations / selected_count.max(1),
@@ -378,13 +405,12 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
 
     fn next_pass(&mut self, pass: Pass) {
         self.pass = pass;
+        self.structural_queue.clear();
         self.linked.clear();
         self.visited.clear();
         self.symbols.clear();
         self.imports.clear();
         self.pending.clear();
-        self.pending_count = 0;
-        self.pending_file_bytes.clear();
         self.counts.clear();
     }
 
@@ -397,6 +423,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             return true;
         };
         match self.pass {
+            Pass::Skeleton => plan.skeleton.contains(id),
             Pass::Required => plan.required.contains(id),
             Pass::Nearby | Pass::FocusRelations => {
                 plan.required.contains(id) || plan.nearby.contains(id)
@@ -415,6 +442,13 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             }
             return Some(node.id);
         }
+        if self.pass == Pass::Structure
+            && !self.engine.node_ids.contains(&node.id)
+            && (self.engine.graph.nodes.len() >= self.engine.input.config.max_nodes / 2
+                || self.engine.node_bytes >= self.engine.input.config.max_node_bytes / 2)
+        {
+            return None;
+        }
         self.allowed(&node.id)
             .then(|| self.engine.add_node(node))
             .flatten()
@@ -428,6 +462,31 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
         if plan.selected_paths.contains(path) {
             plan.required.extend(context.lineage.iter().cloned());
             plan.required.insert(id.into());
+            if !plan.strict && name.is_empty() {
+                let relative = if plan.path.is_empty() {
+                    path
+                } else {
+                    path.strip_prefix(&format!("{}/", plan.path))
+                        .unwrap_or(path)
+                };
+                let branch = relative.split('/').next().unwrap_or(relative).to_owned();
+                let priority = |candidate: &str| {
+                    (
+                        !super::schedule::is_entry(candidate),
+                        candidate.matches('/').count(),
+                        candidate.to_owned(),
+                    )
+                };
+                let replace = plan
+                    .branch_entries
+                    .get(&branch)
+                    .is_none_or(|(previous, _)| priority(path) < priority(previous));
+                if replace {
+                    let mut lineage: BTreeSet<_> = context.lineage.iter().cloned().collect();
+                    lineage.insert(id.into());
+                    plan.branch_entries.insert(branch, (path.into(), lineage));
+                }
+            }
         } else if plan.terms.contains(name) {
             let bound = self
                 .engine
@@ -519,6 +578,9 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             for target in &package.targets {
                 self.target(package, target);
             }
+        }
+        while let Some((context, mut stack)) = self.structural_queue.pop_front() {
+            self.file(context, &mut stack);
         }
         let unlinked: Vec<String> = if self.pass != Pass::Discover
             && let Some(plan) = &self.focus
@@ -680,6 +742,12 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
     }
 
     fn file(&mut self, mut context: Context, stack: &mut Vec<String>) {
+        if self.pass == Pass::Structure
+            && (self.engine.graph.nodes.len() >= self.engine.input.config.max_nodes / 2
+                || self.engine.node_bytes >= self.engine.input.config.max_node_bytes / 2)
+        {
+            return;
+        }
         if stack.len() >= 128 {
             self.engine.graph.coverage.truncated = true;
             self.engine
@@ -745,7 +813,9 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             }
         };
         if let Some(ast) = &ast {
-            context.comments = Some(Rc::new(comments::CommentIndex::new(&file, ast)));
+            if self.pass != Pass::Discover {
+                context.comments = Some(Rc::new(comments::CommentIndex::new(&file, ast)));
+            }
             context
                 .conditions
                 .extend(self.attribute_conditions(&ast.attrs));
@@ -911,10 +981,20 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
         stack: &mut Vec<String>,
     ) {
         for item in items {
+            if matches!(self.pass, Pass::Structure | Pass::Skeleton)
+                && !matches!(item, Item::Mod(_))
+            {
+                continue;
+            }
             if self.focus.is_none()
                 && self.engine.graph.nodes.len() >= self.engine.input.config.max_nodes
             {
-                self.engine.limited_nodes = true;
+                self.engine.graph.coverage.record_budget(
+                    "maxNodes",
+                    self.engine.input.config.max_nodes,
+                    self.engine.graph.nodes.len() + 1,
+                    "nodes",
+                );
                 return;
             }
             match item {
@@ -994,7 +1074,11 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
                             } else {
                                 child.file.trim_end_matches(".rs").into()
                             };
-                        self.file(child, stack);
+                        if self.pass == Pass::Structure {
+                            self.structural_queue.push_back((child, stack.clone()));
+                        } else {
+                            self.file(child, stack);
+                        }
                     }
                 }
                 Item::Fn(function) => {
@@ -1691,6 +1775,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
         // 祖先链只用于结构规划，不随每条待解析关系复制，维持候选内存预算。
         let mut relation_context = context.clone();
         relation_context.lineage.clear();
+        relation_context.comments = None;
         let pending = Pending {
             from: from.into(),
             kind,
@@ -1702,73 +1787,18 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             evidence,
             estimated_bytes,
         };
-        let rows = self.pending.entry(file.path.clone()).or_default();
-        let bytes = self
-            .pending_file_bytes
-            .entry(file.path.clone())
-            .or_default();
-        if bytes.saturating_add(estimated_bytes) <= file_budget && rows.len() < file_count {
-            *bytes += estimated_bytes;
-            self.pending_count += 1;
-            rows.push(pending);
-            return;
+        if self.pending.push(pending, file_budget, file_count) != 0 {
+            self.engine.graph.coverage.truncated = true;
+            self.count("pending-relation-byte-limit");
         }
-
-        // 每个文件有独立配额；超额时让高优先级调用及尚无证据的来源节点替换低价值重复。
-        // 被替换的关系同样算作截断，不把预算筛选说成“没有调用”。
-        let mut owners = BTreeMap::<(&str, u8), usize>::new();
-        let mut category_bytes = [0usize; 4];
-        for row in rows.iter() {
-            let rank = relation_priority(row.kind);
-            *owners.entry((&row.from, rank)).or_default() += 1;
-            category_bytes[rank as usize] += row.estimated_bytes;
-        }
-        let priority = relation_priority(kind);
-        let incoming_count = owners.get(&(from, priority)).copied().unwrap_or(0);
-        // 调用可借用空闲类别的额度；但类型/引用/实现一旦出现，就必须能收回保底。
-        let reserved = |rank: u8| file_budget * [60, 10, 15, 15][rank as usize] / 100;
-        let incoming_under_share = category_bytes[priority as usize] < reserved(priority)
-            || category_bytes[priority as usize] == 0;
-        let victim = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                let rank = relation_priority(row.kind);
-                let count = owners.get(&(row.from.as_str(), rank)).copied().unwrap_or(0);
-                let category_can_yield = category_bytes[rank as usize]
-                    .saturating_sub(row.estimated_bytes)
-                    >= reserved(rank);
-                let different_category = rank != priority
-                    && category_can_yield
-                    && (rank > priority || incoming_under_share);
-                let same_category = rank == priority && count > incoming_count + 1;
-                (different_category || same_category)
-                    && bytes
-                        .saturating_sub(row.estimated_bytes)
-                        .saturating_add(estimated_bytes)
-                        <= file_budget
-            })
-            .max_by_key(|(_, row)| {
-                let rank = relation_priority(row.kind);
-                (
-                    rank,
-                    owners.get(&(row.from.as_str(), rank)).copied().unwrap_or(0),
-                )
-            })
-            .map(|(index, _)| index);
-        if let Some(index) = victim {
-            *bytes = bytes.saturating_sub(rows[index].estimated_bytes) + estimated_bytes;
-            rows[index] = pending;
-        }
-        self.engine.limited_bytes = true;
-        self.count("pending-relation-byte-limit");
     }
 
-    /// 依次发出各文件、各来源节点的候选；最后阶段仍服从图的 1 MiB 关系预算。
+    /// 依次发出各文件、各来源节点的候选；最后阶段仍服从配置的关系预算。
     fn fair_pending(&mut self) -> Vec<Pending> {
         let mut buckets =
             BTreeMap::<u8, BTreeMap<String, BTreeMap<String, VecDeque<Pending>>>>::new();
-        for (file, rows) in std::mem::take(&mut self.pending) {
+        let pending_count = self.pending.len();
+        for (file, rows) in self.pending.take() {
             for row in rows {
                 buckets
                     .entry(relation_priority(row.kind))
@@ -1801,7 +1831,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
                 }
             }
         }
-        let mut ordered = Vec::with_capacity(self.pending_count);
+        let mut ordered = Vec::with_capacity(pending_count);
         // calls 加权而不独占：若先耗尽整个 calls 桶，1 MiB 图预算会吃掉所有类型与引用。
         while categories.values().any(|rows| !rows.is_empty()) {
             for rank in [0, 0, 0, 1, 2, 3] {
@@ -2433,5 +2463,17 @@ fn flatten_use(tree: &syn::UseTree, prefix: Vec<String>, output: &mut Vec<(Strin
                 flatten_use(tree, prefix.clone(), output);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::budget_share;
+    #[test]
+    fn budget_proportions_preserve_wasm32_large_directory_share() {
+        assert!((4 * 1024 * 1024_u32).checked_mul(1024).is_none());
+        assert_eq!(budget_share(4 * 1024 * 1024, 1024, 1024), 4 * 1024 * 1024);
+        assert_eq!(budget_share(16 * 1024 * 1024, 256, 512), 8 * 1024 * 1024);
+        assert_eq!(budget_share(250_000, 5000, 5000), 250_000);
     }
 }

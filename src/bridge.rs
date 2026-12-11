@@ -19,7 +19,6 @@ fn refresh_timer(project_id: &str) -> String {
 }
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_EXTERNAL_LINK_BYTES: usize = 8192;
-const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 mod agent_results;
 mod analysis_notes;
 mod analysis_scope;
@@ -27,17 +26,23 @@ mod api_authorization;
 mod overview;
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BridgeError {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub budget_exceeded: Vec<BudgetExceeded>,
 }
 type Result<T> = std::result::Result<T, BridgeError>;
 
 impl BridgeError {
     fn new(code: &str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let budget_exceeded = budget_evidence(std::slice::from_ref(&message));
         Self {
             code: code.into(),
-            message: message.into(),
+            message,
+            budget_exceeded,
         }
     }
 }
@@ -336,6 +341,7 @@ impl AtlasBridge {
         }
         json!({
             "graph":session.graph,"workspace":workspace,"projectRoot":session.root,
+            "analysisBudgetDefaults":AnalysisConfig::default(),
             "projectId":session.workspace.config.project_id,"status":session.status,"warnings":session.warnings,
             "hostReceivers":self.host_result_state(session),
             "overview":self.overview_state(session),
@@ -379,9 +385,9 @@ impl AtlasBridge {
             return host::post_view_message(VIEW_ID, &message);
         }
         // SDK 单条上限 8 MiB。大状态通过透明分片传输，业务层仍收到完整原始 envelope。
-        if message.len() > 20 * 1024 * 1024 {
+        if message.len() > 32 * 1024 * 1024 {
             return Err(Error::Invalid(
-                "MESSAGE_LIMIT: 完整视图数据超过 20 MiB，请缩小分析范围或导出归档部分成果".into(),
+                "MESSAGE_LIMIT: 完整视图数据超过 32 MiB，请缩小分析范围或导出归档部分成果".into(),
             ));
         }
         let mut chunks = Vec::new();
@@ -394,9 +400,9 @@ impl AtlasBridge {
             chunks.push(&message[start..end]);
             start = end;
         }
-        if chunks.len() > 80 {
+        if chunks.len() > 129 {
             return Err(Error::Invalid(
-                "MESSAGE_LIMIT: 视图传输超过 80 个片段".into(),
+                "MESSAGE_LIMIT: 视图传输超过 129 个片段".into(),
             ));
         }
         let transfer_id = stable_id("transfer", &message);
@@ -654,6 +660,27 @@ impl AtlasBridge {
             // 该公开 API 必须在所有 AST/Span 失效后调用，成功与失败路径都清理，避免反复刷新累积。
             proc_macro2::extra::invalidate_current_thread_spans();
             let mut graph = analyzed.map_err(|error| {
+                let diagnostics = warnings
+                    .iter()
+                    .filter(|line| {
+                        !budget_evidence(std::slice::from_ref(line)).is_empty()
+                            && (!error.contains("no supplied eligible")
+                                && !error.contains("not supplied or is excluded")
+                                || focused_file.as_ref().is_some_and(|selection| {
+                                    warning_concerns_scope(line, selection)
+                                }))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let error = if (error.starts_with("file-focus-")
+                    || error.starts_with("scope-focus-"))
+                    && !diagnostics.is_empty()
+                {
+                    format!("{error}; {diagnostics}")
+                } else {
+                    error
+                };
                 if error.starts_with("file-focus-") || error.starts_with("scope-focus-") {
                     BridgeError::new(
                         "FILE_ANALYSIS_LIMIT",
@@ -664,12 +691,12 @@ impl AtlasBridge {
                 }
             })?;
             graph.coverage.files_discovered = graph.coverage.files_discovered.max(discovered);
-            graph.coverage.truncated |= warnings.iter().any(|w| w.starts_with("LIMIT:"));
-            graph.coverage.limitations.extend(warnings.clone());
+
             Ok((graph, warnings))
         });
         match result {
             Ok((graph, warnings)) => {
+                self.file_analysis_errors.remove(&session.root);
                 session.warnings = warnings;
                 session.status = if graph.nodes.is_empty() {
                     "empty"
@@ -1154,7 +1181,9 @@ impl AtlasBridge {
             }
         };
         let truncated = locations.len() >= 200;
-        let graph = session.graph.as_mut().expect("verified graph");
+        let mut merged = session.graph.as_ref().expect("verified graph").clone();
+        let graph = &mut merged;
+        let original_edges: BTreeSet<_> = graph.edges.iter().map(|edge| edge.id.clone()).collect();
         let mut added = 0;
         let mut unresolved = 0;
         for location in locations.iter().take(200) {
@@ -1255,6 +1284,15 @@ impl AtlasBridge {
                 ),
             );
         }
+        let before_budget = graph.edges.len();
+        analysis::enforce_graph_budget(graph)
+            .map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
+        let budget_clipped = graph.edges.len() < before_budget;
+        added = graph
+            .edges
+            .iter()
+            .filter(|edge| !original_edges.contains(&edge.id))
+            .count();
         if truncated {
             session
                 .warnings
@@ -1270,9 +1308,10 @@ impl AtlasBridge {
         {
             session.warnings.push(format!("语义图缓存未保存：{error}"));
         }
+        session.graph = Some(merged);
         self.post(None, "state", self.state(session))?;
         Ok(
-            json!({"added":added,"unresolved":unresolved,"truncated":truncated,
+            json!({"added":added,"unresolved":unresolved,"truncated":truncated || budget_clipped,
             "projectId":session.workspace.config.project_id,"snapshotId":session.graph.as_ref().map(|g| &g.snapshot_id)}),
         )
     }
@@ -1304,17 +1343,14 @@ impl AtlasBridge {
         let analyzed = analysis::analyze_external(&input, &package);
         proc_macro2::extra::invalidate_current_thread_spans();
         let fragment = analyzed.map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
-        let graph = session.graph.as_mut().expect("verified graph");
-        let mut count = 0;
+        let mut merged = session.graph.as_ref().expect("verified graph").clone();
+        let graph = &mut merged;
+        let previous_ids: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.clone()).collect();
         for node in fragment.nodes {
             if let Some(index) = graph.nodes.iter().position(|old| old.id == node.id) {
                 graph.nodes[index] = node;
-            } else if graph.nodes.len() < graph.config.max_nodes {
-                graph.nodes.push(node);
-                count += 1;
             } else {
-                graph.coverage.truncated = true;
-                break;
+                graph.nodes.push(node);
             }
         }
         let node_ids: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
@@ -1329,7 +1365,13 @@ impl AtlasBridge {
         graph.coverage.files_discovered += fragment.coverage.files_discovered;
         graph.coverage.files_analyzed += fragment.coverage.files_analyzed;
         graph.coverage.truncated |= fragment.coverage.truncated
-            || warnings.iter().any(|warning| warning.starts_with("LIMIT:"));
+            || warnings.iter().any(|warning| truncation_warning(warning));
+        for item in fragment.coverage.budget_exceeded {
+            graph
+                .coverage
+                .record_budget(&item.code, item.limit, item.observed, &item.unit);
+        }
+        apply_budget_evidence(&mut graph.coverage, &warnings);
         graph.coverage.errors.extend(fragment.coverage.errors);
         graph
             .coverage
@@ -1340,6 +1382,13 @@ impl AtlasBridge {
             "snapshot",
             &format!("{}:{}", graph.snapshot_id, fragment.snapshot_id),
         );
+        analysis::enforce_graph_budget(graph)
+            .map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
+        let count = graph
+            .nodes
+            .iter()
+            .filter(|node| !previous_ids.contains(&node.id))
+            .count();
         session.warnings.extend(warnings);
         session
             .warnings
@@ -1351,6 +1400,7 @@ impl AtlasBridge {
                 .warnings
                 .push(format!("外部源码图缓存未保存：{error}"));
         }
+        session.graph = Some(merged);
         self.post(None, "state", self.state(session))?;
         Ok(
             json!({"added":count,"packageId":package_id,"projectId":session.workspace.config.project_id,
@@ -2467,11 +2517,110 @@ fn excluded(path: &str, config: &AnalysisConfig) -> bool {
         })
 }
 
+fn warning_concerns_scope(line: &str, selection: &AnalysisSelection) -> bool {
+    line.contains(&format!("selectedScope={};", selection.path))
+        || line
+            .rsplit_once('：')
+            .map(|(_, path)| path)
+            .or_else(|| line.rsplit_once("跳过 ").map(|(_, path)| path))
+            .is_some_and(|path| selection.contains_path(path))
+}
+
+fn truncation_warning(line: &str) -> bool {
+    [
+        "LIMIT:",
+        "external-directory-limit:",
+        "discovery-branch-limit:",
+        "discovery-page-limit:",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
+fn collection_coverage(warnings: &[String], discovered: usize) -> Coverage {
+    let mut coverage = Coverage {
+        files_discovered: discovered,
+        truncated: warnings.iter().any(|line| truncation_warning(line)),
+        limitations: warnings.to_vec(),
+        ..Default::default()
+    };
+    apply_budget_evidence(&mut coverage, warnings);
+    coverage
+}
+
+fn budget_warning(code: &str, limit: usize, observed: usize, detail: &str) -> String {
+    let prefix = if code == "maxFileBytes" {
+        "file-size-limit"
+    } else {
+        "input-limit"
+    };
+    format!("LIMIT: {prefix}: {code}={limit}; observed>={observed}; {detail}")
+}
+
+// 仅解析我们生成的明确预算字段/数字；普通 partial、解析失败或目录不存在不构成预算证据。
+fn budget_evidence(messages: &[String]) -> Vec<BudgetExceeded> {
+    let mut evidence = BTreeMap::<String, BudgetExceeded>::new();
+    for (code, unit) in [
+        ("maxFiles", "files"),
+        ("maxNodes", "nodes"),
+        ("maxEdges", "edges"),
+        ("maxFileBytes", "bytes"),
+        ("maxTotalBytes", "bytes"),
+        ("maxNodeBytes", "bytes"),
+        ("maxEdgeBytes", "bytes"),
+        ("maxGraphBytes", "bytes"),
+    ] {
+        let marker = format!("{code}=");
+        for tail in messages
+            .iter()
+            .flat_map(|message| message.split(&marker).skip(1))
+        {
+            let Some((limit, rest)) = tail.split_once(';') else {
+                continue;
+            };
+            let Some(observed) = rest
+                .trim_start()
+                .strip_prefix("observed>=")
+                .or_else(|| rest.trim_start().strip_prefix("observed="))
+            else {
+                continue;
+            };
+            let observed = observed
+                .split(|character: char| !character.is_ascii_digit())
+                .next()
+                .unwrap_or_default();
+            let (Ok(limit), Ok(observed)) = (limit.parse::<usize>(), observed.parse::<usize>())
+            else {
+                continue;
+            };
+            if observed <= limit {
+                continue;
+            }
+            let item = evidence
+                .entry(code.into())
+                .or_insert_with(|| BudgetExceeded {
+                    code: code.into(),
+                    limit,
+                    observed,
+                    unit: unit.into(),
+                });
+            item.observed = item.observed.max(observed);
+        }
+    }
+    evidence.into_values().collect()
+}
+
+fn apply_budget_evidence(coverage: &mut Coverage, messages: &[String]) {
+    for item in budget_evidence(messages) {
+        coverage.record_budget(&item.code, item.limit, item.observed, &item.unit);
+    }
+}
+
 fn validate_analysis_config(config: &AnalysisConfig) -> Result<()> {
-    if !(1..=4000).contains(&config.max_files)
-        || !(1024..=2 * 1024 * 1024).contains(&config.max_file_bytes)
-        || !(10..=20_000).contains(&config.max_nodes)
-        || config.features.len() > 128
+    config
+        .validate_budgets()
+        .map_err(|error| BridgeError::new("INVALID_CONFIG", error))?;
+    if config.features.len() > 128
         || config
             .features
             .iter()
@@ -2499,10 +2648,19 @@ fn collect_project(
     let limit = config.analysis.max_files;
     let mut paths = BTreeSet::new();
     let mut warnings = Vec::new();
-    for glob in ["**/Cargo.toml", "**/Cargo.lock", "**/*.rs"] {
+    for glob in [
+        "**/Cargo.toml",
+        "**/Cargo.lock",
+        "**/mod.rs",
+        "**/lib.rs",
+        "**/main.rs",
+        "**/*.rs",
+    ] {
         let found = project.find_files(glob, (limit + 1) as u32)?;
         if found.len() > limit {
-            warnings.push(format!("LIMIT: {glob} 文件发现达到上限，结构图不完整。"));
+            warnings.push(format!(
+                "discovery-page-limit: {glob} 原始查询达到分页上限；排除规则过滤后的文件总量未知"
+            ));
         }
         for path in found {
             if let Some(relative) = relative_path(root, &path)
@@ -2541,13 +2699,18 @@ fn collect_project(
             } else {
                 format!("{}/", focus.path)
             };
-            for suffix in ["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"] {
+            for suffix in [
+                "**/mod.rs",
+                "**/lib.rs",
+                "**/main.rs",
+                "*.rs",
+                "**/*.rs",
+                "**/Cargo.toml",
+                "**/Cargo.lock",
+            ] {
                 let found = project.find_files(&format!("{prefix}{suffix}"), (limit + 1) as u32)?;
                 if found.len() > limit {
-                    warnings.push(format!(
-                        "LIMIT: 当前范围 {} 的文件发现达到上限。",
-                        focus.label
-                    ));
+                    warnings.push(format!("discovery-page-limit: 当前范围 {} 的原始查询达到分页上限；排除规则过滤后的文件总量未知", focus.label));
                 }
                 for path in found {
                     if let Some(relative) = relative_path(root, &path)
@@ -2558,6 +2721,40 @@ fn collect_project(
                         paths.insert(relative);
                     }
                 }
+            }
+        }
+        if !focus.is_file() {
+            // 从独立发现的模块入口得知兄弟分支，再给各分支一个有界发现配额。
+            // 大分支的字典序首页不能挡住稍后分支的源码。
+            let prefix = if focus.path.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", focus.path)
+            };
+            let branches: BTreeSet<_> = focus_paths
+                .iter()
+                .filter_map(|path| path.strip_prefix(&prefix))
+                .filter_map(|tail| tail.split_once('/').map(|(branch, _)| branch.to_owned()))
+                .collect();
+            let quota = (limit / branches.len().max(1)).max(1) + 1;
+            for branch in branches.iter().take(256) {
+                for found in
+                    project.find_files(&format!("{prefix}{branch}/**/*.rs"), quota as u32)?
+                {
+                    if let Some(relative) = relative_path(root, &found)
+                        && focus.contains_path(&relative)
+                        && !excluded(&relative, &config.analysis)
+                    {
+                        focus_paths.insert(relative.clone());
+                        paths.insert(relative);
+                    }
+                }
+            }
+            if branches.len() > 256 {
+                warnings.push(
+                    "discovery-branch-limit: 额外分支发现最多覆盖 256 个同层目录；其余入口仍保留"
+                        .into(),
+                );
             }
         }
         let mut directory = if focus.is_file() {
@@ -2596,9 +2793,8 @@ fn collect_project(
         }
     }
     let discovered = paths.len();
-    let mut ordered: Vec<_> = paths.into_iter().collect();
-    ordered.sort_by_key(|path| {
-        let priority = if focused_file.is_some_and(|f| f.is_file() && f.path == *path) {
+    let mut ordered = analysis::schedule::ordered_paths(paths, |path| {
+        if focused_file.is_some_and(|f| f.is_file() && f.path == path) {
             0
         } else if context_paths.contains(path) && path.ends_with("Cargo.toml") {
             1
@@ -2606,20 +2802,43 @@ fn collect_project(
             2
         } else if focus_paths.contains(path) && path.ends_with("Cargo.toml") {
             3
-        } else if focus_paths.contains(path) && path.ends_with(".rs") {
+        } else if focus_paths.contains(path) && analysis::schedule::is_entry(path) {
             4
-        } else if path.ends_with("Cargo.toml") {
+        } else if focus_paths.contains(path) && path.ends_with(".rs") {
             5
-        } else if path.ends_with("Cargo.lock") {
+        } else if path.ends_with("Cargo.toml") {
             6
-        } else {
+        } else if analysis::schedule::is_entry(path) {
             7
-        };
-        (priority, path.clone())
+        } else if path.ends_with("Cargo.lock") {
+            8
+        } else {
+            9
+        }
     });
     if ordered.len() > limit {
+        warnings.push(budget_warning(
+            "maxFiles",
+            limit,
+            ordered.len(),
+            "其余文件尚未准入；可在分析设置中增加文件预算",
+        ));
+        if let Some(selection) = focused_file
+            && !ordered[..limit]
+                .iter()
+                .any(|path| path.ends_with(".rs") && selection.contains_path(path))
+            && ordered[limit..]
+                .iter()
+                .any(|path| path.ends_with(".rs") && selection.contains_path(path))
+        {
+            warnings.push(budget_warning(
+                "maxFiles",
+                limit,
+                ordered.len(),
+                &format!("selectedScope={}; 所选范围未能准入", selection.path),
+            ));
+        }
         ordered.truncate(limit);
-        warnings.push(format!("LIMIT: 仅读取前 {limit} 个文件，剩余文件未分析。"));
     }
     let mut files = Vec::new();
     let mut total = 0;
@@ -2634,7 +2853,12 @@ fn collect_project(
                 continue;
             }
             if stat.size > config.analysis.max_file_bytes as u64 {
-                warnings.push(format!("LIMIT: 文件超过大小上限：{path}"));
+                warnings.push(budget_warning(
+                    "maxFileBytes",
+                    config.analysis.max_file_bytes,
+                    stat.size as usize,
+                    &format!("跳过大文件：{path}"),
+                ));
                 continue;
             }
         }
@@ -2646,14 +2870,24 @@ fn collect_project(
             }
         };
         if text.len() > config.analysis.max_file_bytes {
-            warnings.push(format!("LIMIT: 编辑器内容超过大小上限：{path}"));
+            warnings.push(budget_warning(
+                "maxFileBytes",
+                config.analysis.max_file_bytes,
+                text.len(),
+                &format!("编辑器内容超过大小上限：{path}"),
+            ));
+            continue;
+        }
+        if total + text.len() > config.analysis.max_total_bytes {
+            warnings.push(budget_warning(
+                "maxTotalBytes",
+                config.analysis.max_total_bytes,
+                total + text.len(),
+                &format!("源码总量达到上限，跳过 {path}"),
+            ));
             continue;
         }
         total += text.len();
-        if total > MAX_TOTAL_SOURCE_BYTES {
-            warnings.push("LIMIT: 源码总量达到 32 MiB 上限。".into());
-            break;
-        }
         // read_file 优先未保存编辑，read_bytes 返回磁盘；二者不同就保留 unsaved 标记。
         let unsaved = open_paths.contains(path)
             && project.read_bytes(path).map_or(true, |bytes| {
@@ -2699,6 +2933,7 @@ fn collect_project(
             cargo_metadata,
             git_commit,
             config: config.analysis.clone(),
+            initial_coverage: collection_coverage(&warnings, discovered),
         },
         warnings,
         discovered,
@@ -2851,21 +3086,36 @@ fn collect_external(
     config: &AtlasConfig,
     task: &host::Task,
 ) -> Result<(ProjectInput, Vec<String>)> {
-    let mut pending = vec![(root.to_string(), 0usize)];
+    let mut pending = std::collections::VecDeque::from([(root.to_string(), 0usize)]);
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     let mut visited = 0usize;
     let mut bytes = 0usize;
-    while let Some((directory, depth)) = pending.pop() {
+    while let Some((directory, depth)) = pending.pop_front() {
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
         visited += 1;
-        if visited > 512 || files.len() >= config.analysis.max_files {
-            warnings.push("LIMIT: 外部库目录或文件数量达到上限。".into());
+        if visited
+            > config
+                .analysis
+                .max_files
+                .saturating_mul(4)
+                .clamp(512, 20000)
+        {
+            warnings.push("external-directory-limit: 外部库目录发现达到有界遍历上限".into());
             break;
         }
-        let entries = host::fs::read_dir(&directory)?;
+        let mut entries = host::fs::read_dir(&directory)?;
+        entries.sort_by_key(|entry| {
+            (
+                !matches!(
+                    entry.name.as_str(),
+                    "Cargo.toml" | "lib.rs" | "main.rs" | "mod.rs"
+                ),
+                entry.name.clone(),
+            )
+        });
         if entries.len() >= 4096 {
             warnings.push(format!("LIMIT: 目录列表可能截断：{directory}"));
         }
@@ -2884,10 +3134,17 @@ fn collect_external(
                 continue;
             }
             match entry.kind {
-                FileKind::Directory if depth < 12 => pending.push((path, depth + 1)),
+                FileKind::Directory if depth < 12 => pending.push_back((path, depth + 1)),
                 FileKind::Directory => warnings.push(format!("LIMIT: 跳过过深目录：{relative}")),
                 FileKind::File if source_file(&relative) => {
                     if files.len() >= config.analysis.max_files {
+                        warnings.push(budget_warning(
+                            "maxFiles",
+                            config.analysis.max_files,
+                            files.len() + 1,
+                            "外部源码文件数量达到上限",
+                        ));
+                        pending.clear();
                         break;
                     }
                     let anchor = SourceAnchor {
@@ -2897,19 +3154,34 @@ fn collect_external(
                     };
                     let stat = host::fs::stat(&path)?;
                     if stat.size > config.analysis.max_file_bytes as u64 {
-                        warnings.push(format!("LIMIT: 跳过大文件：{relative}"));
+                        warnings.push(budget_warning(
+                            "maxFileBytes",
+                            config.analysis.max_file_bytes,
+                            stat.size as usize,
+                            &format!("跳过外部大文件：{relative}"),
+                        ));
                         continue;
                     }
                     let text = host::fs::read_file(&anchor.path)?;
                     if text.len() > config.analysis.max_file_bytes {
+                        warnings.push(budget_warning(
+                            "maxFileBytes",
+                            config.analysis.max_file_bytes,
+                            text.len(),
+                            &format!("跳过外部大文件：{relative}"),
+                        ));
+                        continue;
+                    }
+                    if bytes + text.len() > config.analysis.max_total_bytes {
+                        warnings.push(budget_warning(
+                            "maxTotalBytes",
+                            config.analysis.max_total_bytes,
+                            bytes + text.len(),
+                            &format!("外部源码总量达到上限：{relative}"),
+                        ));
                         continue;
                     }
                     bytes += text.len();
-                    if bytes > MAX_TOTAL_SOURCE_BYTES {
-                        warnings.push("LIMIT: 外部源码总量达到 32 MiB。".into());
-                        pending.clear();
-                        break;
-                    }
                     files.push(InputFile {
                         path: relative,
                         text,
@@ -2920,12 +3192,14 @@ fn collect_external(
             }
         }
     }
+    let discovered = files.len();
     Ok((
         ProjectInput {
             root: root.into(),
             project_id: config.project_id.clone(),
             files,
             config: config.analysis.clone(),
+            initial_coverage: collection_coverage(&warnings, discovered),
             ..Default::default()
         },
         warnings,
@@ -3303,6 +3577,131 @@ mod host_boundary_tests {
             "registry-dep"
         );
     }
+    #[test]
+    fn budget_external_collection_merge_and_failure_are_bounded() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "editor.read",
+            "events",
+            "fs.read:/cargo/registry/src",
+        ]);
+        let root = "/cargo/registry/src/index/dep-1.2.3";
+        mock.add_external_file(
+            &format!("{root}/Cargo.toml"),
+            "[package]\nname=\"dep\"\nversion=\"1.2.3\"\n",
+        );
+        let padding = " ".repeat(600_000);
+        mock.add_external_file(
+            &format!("{root}/src/lib.rs"),
+            &format!("//{padding}\npub fn dependency_entry() {{}}"),
+        );
+        mock.add_external_file(
+            &format!("{root}/src/aaa.rs"),
+            &format!("//{padding}\npub fn another() {{}}"),
+        );
+        let project = mock.invocation().project().unwrap();
+        let mut workspace = AtlasStore::new(&HostFiles { project: &project }, "/project")
+            .load()
+            .unwrap();
+        workspace.config.analysis.max_total_bytes = 1024 * 1024;
+        let package = PackageIdentity {
+            id: "registry-dep".into(),
+            name: "dep".into(),
+            version: "1.2.3".into(),
+            source: "registry+https://github.com/rust-lang/crates.io-index".into(),
+            manifest_path: format!("{root}/Cargo.toml"),
+            resolved: true,
+            ..Default::default()
+        };
+        let graph = Graph {
+            schema_version: SCHEMA_VERSION,
+            snapshot_id: "before-merge".into(),
+            project: ProjectInfo {
+                id: workspace.config.project_id.clone(),
+                root: "/project".into(),
+                name: "h".repeat(2 * 1024 * 1024),
+                language: "rust".into(),
+            },
+            packages: vec![package],
+            config: AnalysisConfig {
+                max_node_bytes: 512 * 1024,
+                max_edge_bytes: 256 * 1024,
+                max_graph_bytes: 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let before = serde_json::to_vec(&graph).unwrap();
+        let mut bridge = AtlasBridge::default();
+        bridge.sessions.insert(
+            "/project".into(),
+            Session {
+                root: "/project".into(),
+                workspace,
+                graph: Some(graph),
+                warnings: vec![],
+                status: "ready".into(),
+                dirty: false,
+            },
+        );
+        let failed = reply(
+            &mut bridge,
+            &mock,
+            "expand-dependency",
+            json!({"packageId":"registry-dep"}),
+        );
+        assert_eq!(failed["ok"], false);
+        assert!(
+            failed["error"]["budgetExceeded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["code"] == "maxGraphBytes")
+        );
+        assert_eq!(
+            serde_json::to_vec(bridge.sessions["/project"].graph.as_ref().unwrap()).unwrap(),
+            before,
+            "failed merge must not mutate prior snapshot"
+        );
+        let session = bridge.sessions.get_mut("/project").unwrap();
+        session.graph.as_mut().unwrap().project.name = "app".into();
+        session.graph.as_mut().unwrap().config = session.workspace.config.analysis.clone();
+        let expanded = reply(
+            &mut bridge,
+            &mock,
+            "expand-dependency",
+            json!({"packageId":"registry-dep"}),
+        );
+        assert_eq!(expanded["ok"], true, "{expanded}");
+        let graph = bridge.sessions["/project"].graph.as_ref().unwrap();
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.name == "dependency_entry")
+        );
+        assert!(
+            graph
+                .coverage
+                .budget_exceeded
+                .iter()
+                .any(|item| item.code == "maxTotalBytes"
+                    && item.limit == 1024 * 1024
+                    && item.observed > item.limit)
+        );
+        assert!(serde_json::to_vec(graph).unwrap().len() <= graph.config.max_graph_bytes);
+    }
+
+    #[test]
+    fn budget_independent_discovery_limits_mark_partial_without_budget_popup() {
+        for code in ["external-directory-limit:", "discovery-branch-limit:"] {
+            let coverage = collection_coverage(&[format!("{code} test")], 1);
+            assert!(coverage.truncated);
+            assert!(coverage.budget_exceeded.is_empty());
+        }
+    }
+
     #[test]
     fn inbound_chunks_reject_conflicts_expiry_limits_and_project_changes() {
         let host = MockHost::install().with_capabilities(&[

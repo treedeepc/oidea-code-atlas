@@ -131,6 +131,49 @@ pub struct Coverage {
     pub limitations: Vec<String>,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// 已知的预算触发证据；observed 是实际发现/尝试数量，分页发现时为下界。
+    #[serde(default)]
+    pub budget_exceeded: Vec<BudgetExceeded>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetExceeded {
+    pub code: String,
+    pub limit: usize,
+    pub observed: usize,
+    pub unit: String,
+}
+impl Coverage {
+    pub fn record_budget(&mut self, code: &str, limit: usize, observed: usize, unit: &str) {
+        self.truncated = true;
+        let prefix = match code {
+            "maxFiles" | "maxTotalBytes" => "input-limit",
+            "maxFileBytes" => "file-size-limit",
+            "maxNodes" => "node-limit",
+            "maxEdges" => "edge-limit",
+            "maxNodeBytes" | "maxEdgeBytes" => "graph-byte-limit",
+            _ => "graph-json-limit",
+        };
+        let marker = format!("{prefix}: {code}=");
+        self.limitations.retain(|line| !line.starts_with(&marker));
+        self.limitations.push(format!(
+            "{marker}{limit}; observed>={observed}; budget exceeded ({unit})"
+        ));
+        if let Some(item) = self
+            .budget_exceeded
+            .iter_mut()
+            .find(|item| item.code == code)
+        {
+            item.observed = item.observed.max(observed);
+        } else {
+            self.budget_exceeded.push(BudgetExceeded {
+                code: code.into(),
+                limit,
+                observed,
+                unit: unit.into(),
+            });
+        }
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,7 +188,12 @@ pub struct ProjectInfo {
 pub struct AnalysisConfig {
     pub max_files: usize,
     pub max_file_bytes: usize,
+    pub max_total_bytes: usize,
     pub max_nodes: usize,
+    pub max_edges: usize,
+    pub max_node_bytes: usize,
+    pub max_edge_bytes: usize,
+    pub max_graph_bytes: usize,
     pub features: Vec<String>,
     pub target: String,
     pub exclude: Vec<String>,
@@ -154,9 +202,14 @@ pub struct AnalysisConfig {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
-            max_files: 800,
-            max_file_bytes: 512 * 1024,
-            max_nodes: 6000,
+            max_files: 2000,
+            max_file_bytes: 1024 * 1024,
+            max_total_bytes: 32 * 1024 * 1024,
+            max_nodes: 12000,
+            max_edges: 60000,
+            max_node_bytes: 5 * 1024 * 1024,
+            max_edge_bytes: 2 * 1024 * 1024,
+            max_graph_bytes: 8 * 1024 * 1024,
             features: vec![],
             target: String::new(),
             exclude: vec![
@@ -169,6 +222,50 @@ impl Default for AnalysisConfig {
         }
     }
 }
+impl AnalysisConfig {
+    /// 数量与 UTF-8 字节预算共用一个契约；不修改旧配置的显式取值。
+    pub fn validate_budgets(&self) -> Result<(), String> {
+        for (name, value, min, max) in [
+            ("maxFiles", self.max_files, 1, 5000),
+            ("maxFileBytes", self.max_file_bytes, 1024, 2 * 1024 * 1024),
+            (
+                "maxTotalBytes",
+                self.max_total_bytes,
+                1024 * 1024,
+                64 * 1024 * 1024,
+            ),
+            ("maxNodes", self.max_nodes, 10, 20_000),
+            ("maxEdges", self.max_edges, 1, 250_000),
+            (
+                "maxNodeBytes",
+                self.max_node_bytes,
+                512 * 1024,
+                12 * 1024 * 1024,
+            ),
+            (
+                "maxEdgeBytes",
+                self.max_edge_bytes,
+                256 * 1024,
+                8 * 1024 * 1024,
+            ),
+            (
+                "maxGraphBytes",
+                self.max_graph_bytes,
+                1024 * 1024,
+                16 * 1024 * 1024,
+            ),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(format!("分析预算 {name}={value} 超出支持范围 {min}–{max}"));
+            }
+        }
+        if self.max_node_bytes.saturating_add(self.max_edge_bytes) > self.max_graph_bytes {
+            return Err("结构与关系字节预算之和不能超过地图 JSON 字节预算".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Graph {
@@ -195,6 +292,8 @@ pub struct ProjectInput {
     pub cargo_metadata: Option<String>,
     pub git_commit: Option<String>,
     pub config: AnalysisConfig,
+    /// 采集阶段的有界诊断在最终序列化前合入图；纯分析调用方可使用默认空值。
+    pub initial_coverage: Coverage,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

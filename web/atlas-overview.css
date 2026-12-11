@@ -13,6 +13,9 @@
 .architecture-muted { color: var(--muted); font-size: 12px; line-height: 1.6; }
 .architecture-notice { margin: 0; padding: 11px 20px; border-bottom: 1px solid var(--border); color: var(--muted); background: var(--subtle-fill); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .architecture-error { color: var(--danger); }
+.architecture-failure { display: flex; align-items: flex-start; gap: 12px; }
+.architecture-failure-message { flex: 1; min-width: 0; margin: 0; }
+.architecture-dismiss { flex: 0 0 auto; width: 28px; min-height: 28px; padding: 0; border: 0; background: transparent; color: inherit; font-size: 20px; line-height: 1; }
 .architecture-task { padding: 16px 20px; border-bottom: 1px solid var(--border); }
 .architecture-task strong { font-weight: 600; font-size: 13px; }
 .architecture-task p { margin: 5px 0 10px; }

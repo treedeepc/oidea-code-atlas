@@ -1972,9 +1972,15 @@ fn file_analysis_command_reserves_requested_file_beyond_limits() {
             json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
         );
         let bounded = success(&mut plugin, &host, "refresh", json!({}));
-        assert!(bounded["graph"]["nodes"].as_array().unwrap().iter().all(|node|
-            node["kind"] != "file" || node["source"]["path"] != "src/z_selected.rs"
-        ), "夹具必须先复现全项目预算遗漏右键目标");
+        assert!(
+            bounded["graph"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node["kind"] != "function"
+                    || node["source"]["path"] != "src/z_selected.rs"),
+            "夹具必须先复现预算遗漏目标详情；入口骨架现在可能已保留目标文件"
+        );
         host.select_paths(&["/project/src/z_selected.rs"]);
         plugin
             .run_command("analyze-file", &host.invocation(), None)
@@ -2198,6 +2204,7 @@ fn real_project_menu_commands_read_only() {
     let mut pending = vec![root.clone()];
     let mut read_count = 0usize;
     let mut total_bytes = 0usize;
+    let mut supplied_rust = Vec::<String>::new();
     let skipped = [
         ".git",
         ".atlas",
@@ -2247,19 +2254,18 @@ fn real_project_menu_commands_read_only() {
                     read_count <= 20000 && total_bytes <= 128 * 1024 * 1024,
                     "只读复现输入上限"
                 );
+                if relative.ends_with(".rs") {
+                    supplied_rust.push(relative.clone());
+                }
                 host.add_file(&relative, &text);
             }
         }
     }
     let mut plugin = Main::default();
     plugin.activate(&host.context("treedeep.atlas")).unwrap();
-    let initial = success(&mut plugin, &host, "ready", json!({}));
-    let mut reports = vec![
-        json!({"kind":"initial", "suppliedFiles":read_count,"suppliedBytes":total_bytes,
-        "nodes":initial["graph"]["nodes"].as_array().unwrap().len(),
-        "edges":initial["graph"]["edges"].as_array().unwrap().len(),
-        "coverage":initial["graph"]["coverage"]}),
-    ];
+    // 直接从真实菜单入口开始；不用先做一轮与目标无关的全项目分析。
+    let mut reports =
+        vec![json!({"kind":"input", "suppliedFiles":read_count,"suppliedBytes":total_bytes})];
     for relative in targets {
         assert!(!relative.starts_with('/') && !relative.split('/').any(|p| p == ".."));
         let target_path = root.join(&relative);
@@ -2269,10 +2275,7 @@ fn real_project_menu_commands_read_only() {
             .run_command("analyze-current", &host.invocation(), None)
             .unwrap();
         let state = success(&mut plugin, &host, "ready", json!({}));
-        assert_eq!(
-            state["workspace"]["revision"],
-            initial["workspace"]["revision"]
-        );
+        assert_eq!(state["workspace"]["revision"], 0, "分析不应改变成果修订");
         let nodes = state["graph"]["nodes"].as_array().unwrap();
         let scope = &state["pendingFileFocus"]["analysisScope"];
         let scope_path = scope["path"].as_str().unwrap();
@@ -2310,7 +2313,45 @@ fn real_project_menu_commands_read_only() {
         assert!(!ids.is_empty(), "所选源码未进入图：{relative}");
         assert!(contains > 0, "所选源码结构边丢失：{relative}");
         assert!(calls > 0, "该验证目标应存在调用边：{relative}");
+        let prefix = if scope_path.is_empty() {
+            String::new()
+        } else {
+            format!("{scope_path}/")
+        };
+        let expected_branches: BTreeSet<_> = supplied_rust
+            .iter()
+            .filter_map(|path| path.strip_prefix(&prefix))
+            .filter_map(|path| path.split_once('/').map(|(branch, _)| branch.to_string()))
+            .collect();
+        let scope_files: Vec<_> = nodes
+            .iter()
+            .filter(|node| node["kind"] == "file")
+            .filter_map(|node| node["source"]["path"].as_str())
+            .filter(|path| {
+                if is_file {
+                    *path == scope_path
+                } else {
+                    path.starts_with(&prefix)
+                }
+            })
+            .collect();
+        let represented_branches: BTreeSet<_> = scope_files
+            .iter()
+            .filter_map(|path| path.strip_prefix(&prefix))
+            .filter_map(|path| path.split_once('/').map(|(branch, _)| branch.to_string()))
+            .collect();
+        if !is_file {
+            assert!(
+                expected_branches.is_subset(&represented_branches),
+                "late branch missing: {:?}",
+                expected_branches
+                    .difference(&represented_branches)
+                    .collect::<Vec<_>>()
+            );
+        }
         let report = json!({"target":relative,"scope":scope,"scopeNodes":ids.len(),
+            "scopeFiles":scope_files.len(),"expectedBranches":expected_branches,"representedBranches":represented_branches,
+            "budgetExceeded":state["graph"]["coverage"]["budgetExceeded"],
             "touchingEdges":touching.len(),"contains":contains,"calls":calls,
             "nodes":nodes.len(),"edges":edges.len(),"snapshotId":state["graph"]["snapshotId"],
             "truncated":state["graph"]["coverage"]["truncated"],
@@ -3303,5 +3344,237 @@ fn analysis_note_save_conflicts_preserve_existing_records_and_retry_creates_new_
     assert_eq!(
         again["workspace"]["analyses"],
         state["workspace"]["analyses"]
+    );
+}
+
+#[test]
+fn budget_failures_replay_identical_structured_evidence() {
+    for (field, limit, code) in [
+        ("maxFileBytes", 1024, "maxFileBytes"),
+        ("maxNodes", 10, "maxNodes"),
+    ] {
+        let (host, mut plugin, state) = setup();
+        host.add_file("src/lib.rs", "pub mod large;");
+        host.add_file(
+            "src/large.rs",
+            &(0..100)
+                .map(|i| format!("pub fn large_{i}() {{}}\n"))
+                .collect::<String>(),
+        );
+        let mut config = state["workspace"]["config"].clone();
+        config["analysis"][field] = json!(limit);
+        success(
+            &mut plugin,
+            &host,
+            "save-config",
+            json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+        );
+        host.select_paths(&["/project/src/large.rs"]);
+        let error = plugin
+            .run_command("analyze-file", &host.invocation(), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("FILE_ANALYSIS_LIMIT"), "{error}");
+        let immediate = host
+            .view_messages()
+            .iter()
+            .rev()
+            .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+            .find(|reply| reply["ok"] == false && reply["error"]["code"] == "FILE_ANALYSIS_LIMIT")
+            .unwrap();
+        let ready = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(
+            ready["fileAnalysisError"]["budgetExceeded"],
+            immediate["error"]["budgetExceeded"]
+        );
+        let evidence = ready["fileAnalysisError"]["budgetExceeded"]
+            .as_array()
+            .unwrap();
+        let evidence = evidence.iter().find(|item| item["code"] == code).unwrap();
+        assert_eq!(evidence["limit"], limit);
+        assert!(evidence["observed"].as_u64().unwrap() > limit);
+        assert!(ready["pendingFileFocus"].is_null());
+        let mut config = ready["workspace"]["config"].clone();
+        config["analysis"][field] = ready["analysisBudgetDefaults"][field].clone();
+        success(
+            &mut plugin,
+            &host,
+            "save-config",
+            json!({"config":config,"expectedRevision":ready["workspace"]["revision"]}),
+        );
+        let recovered = success(&mut plugin, &host, "refresh", json!({}));
+        assert!(
+            recovered["fileAnalysisError"].is_null(),
+            "successful analysis must clear previous budget failure"
+        );
+    }
+}
+
+#[test]
+fn budget_discovery_reserves_module_entries_beyond_first_file_page() {
+    let (host, mut plugin, state) = setup();
+    host.add_file("src/lib.rs", "pub mod alpha; pub mod zulu;");
+    host.add_file("src/alpha/mod.rs", "pub fn alpha() {}");
+    host.add_file("src/zulu/mod.rs", "pub fn zulu() {}");
+    for i in 0..50 {
+        host.add_file(&format!("src/alpha/a{i:02}.rs"), "pub fn unused() {}");
+    }
+    let mut config = state["workspace"]["config"].clone();
+    config["analysis"]["maxFiles"] = json!(8);
+    success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    let graph = success(&mut plugin, &host, "refresh", json!({}));
+    assert_eq!(graph["analysisBudgetDefaults"]["maxFiles"], 2000);
+    for path in ["src/alpha/mod.rs", "src/zulu/mod.rs"] {
+        let file = graph["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["kind"] == "file" && node["source"]["path"] == path)
+            .unwrap();
+        assert!(
+            graph["graph"]["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["kind"] == "contains" && edge["to"] == file["id"])
+        );
+        assert!(
+            !file["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "module-linkage=unknown")
+        );
+    }
+    assert!(
+        graph["graph"]["coverage"]["budgetExceeded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "maxFiles" && item["limit"] == 8)
+    );
+}
+
+#[test]
+fn budget_total_source_setting_reaches_collector_and_engine() {
+    let (host, mut plugin, state) = setup();
+    host.add_file("src/lib.rs", "pub mod a; pub mod b;");
+    let padding = " ".repeat(600_000);
+    host.add_file("src/a.rs", &format!("//{padding}\npub fn a() {{}}"));
+    host.add_file("src/b.rs", &format!("//{padding}\npub fn b() {{}}"));
+    let mut config = state["workspace"]["config"].clone();
+    config["analysis"]["maxTotalBytes"] = json!(1024 * 1024);
+    let saved = success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    let bounded = success(&mut plugin, &host, "refresh", json!({}));
+    assert!(
+        bounded["graph"]["coverage"]["budgetExceeded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "maxTotalBytes")
+    );
+    let mut config = saved["workspace"]["config"].clone();
+    config["analysis"]["maxTotalBytes"] = json!(2 * 1024 * 1024);
+    success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":saved["workspace"]["revision"]}),
+    );
+    let expanded = success(&mut plugin, &host, "refresh", json!({}));
+    assert!(
+        expanded["graph"]["coverage"]["budgetExceeded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["code"] != "maxTotalBytes")
+    );
+    for name in ["a", "b"] {
+        assert!(
+            expanded["graph"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["kind"] == "function" && node["name"] == name)
+        );
+    }
+}
+
+#[test]
+fn budget_discovery_exclusions_and_empty_scope_do_not_invent_evidence() {
+    let (host, mut plugin, state) = setup();
+    for i in 0..12 {
+        host.add_file(&format!("generated/g{i:02}.rs"), "fn generated() {}");
+    }
+    host.add_dir("empty");
+    let mut config = state["workspace"]["config"].clone();
+    config["analysis"]["maxFiles"] = json!(10);
+    config["analysis"]["exclude"] = json!(["generated"]);
+    let saved = success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    let partial = success(&mut plugin, &host, "refresh", json!({}));
+    assert_eq!(partial["graph"]["coverage"]["truncated"], true);
+    assert!(
+        partial["graph"]["coverage"]["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().starts_with("discovery-page-limit:"))
+    );
+    assert!(
+        partial["graph"]["coverage"]["budgetExceeded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["code"] != "maxFiles"),
+        "excluded raw discovery entries are not eligible budget evidence"
+    );
+    let mut config = saved["workspace"]["config"].clone();
+    config["analysis"]["maxFiles"] = json!(1);
+    success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":saved["workspace"]["revision"]}),
+    );
+    let limited = success(&mut plugin, &host, "refresh", json!({}));
+    assert!(
+        limited["graph"]["coverage"]["budgetExceeded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "maxFiles")
+    );
+    host.select_paths(&["/project/empty"]);
+    assert!(
+        plugin
+            .run_command("analyze-current", &host.invocation(), None)
+            .is_err()
+    );
+    let ready = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        ready["fileAnalysisError"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("scope-focus-empty")
+    );
+    assert!(
+        ready["fileAnalysisError"]["budgetExceeded"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "empty selected scope must not inherit unrelated project budget evidence"
     );
 }

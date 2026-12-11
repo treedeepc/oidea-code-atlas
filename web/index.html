@@ -4,17 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>TreeDeep Atlas · 源码阅读工作区</title>
+  <title>Code Atlas · 源码阅读工作区</title>
   <link rel="stylesheet" href="./atlas.css">
   <link rel="stylesheet" href="./atlas-overview.css">
+  <link rel="stylesheet" href="./atlas-budgets.css">
   <script type="module" src="./atlas.js"></script>
 </head>
 <body>
   <div class="app-shell">
     <header class="app-header">
-      <div class="brand" aria-label="TreeDeep Atlas">
+      <div class="brand" aria-label="Code Atlas">
         <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 29 26H3Z" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m16 10 8 14H8Zm0 0v14M8 24l12-7" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
-        <div><strong>ATLAS</strong><span class="brand-caption">TreeDeep</span></div>
+        <div><strong>ATLAS</strong><span class="brand-caption" id="brand-language" title="尚未分析项目">代码地图</span></div>
       </div>
       <div class="project-ident"><strong id="project-name">源码阅读工作区</strong><span id="project-path">等待项目上下文</span></div>
       <div class="header-actions">
@@ -189,20 +190,49 @@
   <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
       <div class="dialog-heading"><div><h2 id="settings-title">分析与 AI</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭设置">×</button></div>
-      <p class="help-text">配置属于当前项目。IDE Agent 使用 IDE 中的配置；独立 API 的密钥由宿主秘密服务保存。</p>
-      <div class="settings-permissions"><span class="help-text">授权范围由 IDE 管理。</span><button class="text-button" id="plugin-permissions" type="button">插件权限</button></div>
-      <label class="field"><span>模型后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
-      <div id="host-config">
-        <label class="field"><span>宿主提供方 ID</span><input id="config-provider" list="builtin-agent-providers" placeholder="选择内置 Agent 或填写自定义 provider ID" aria-describedby="provider-help" autocomplete="off"></label>
-        <datalist id="builtin-agent-providers"><option value="claude" label="Claude Code"></option><option value="codex" label="Codex"></option><option value="deepseek-harness" label="DeepSeek Harness"></option><option value="opencode" label="OpenCode"></option><option value="hermes" label="Hermes Agent"></option></datalist>
-        <p id="provider-help" class="help-text">内置选项；自定义 Agent 可填写 ID。此列表不表示 Agent 已安装或已登录。</p>
-        <p class="inline-notice">使用 IDE 已配置的 Agent，无需另填 API key。将所选代码和问题带入新任务，请在 IDE 中确认后发送；分析结果回写后会显示在 Atlas。</p>
+      <div id="settings-body" class="settings-body" tabindex="0" role="region" aria-label="分析与 AI 设置内容">
+        <p class="help-text">配置属于当前项目。IDE Agent 使用 IDE 中的配置；独立 API 的密钥由宿主秘密服务保存。</p>
+        <div class="settings-permissions"><span class="help-text">授权范围由 IDE 管理。</span><button class="text-button" id="plugin-permissions" type="button">插件权限</button></div>
+        <label class="field"><span>模型后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
+        <div id="host-config">
+          <label class="field"><span>宿主提供方 ID</span><input id="config-provider" list="builtin-agent-providers" placeholder="选择内置 Agent 或填写自定义 provider ID" aria-describedby="provider-help" autocomplete="off"></label>
+          <datalist id="builtin-agent-providers"><option value="claude" label="Claude Code"></option><option value="codex" label="Codex"></option><option value="deepseek-harness" label="DeepSeek Harness"></option><option value="opencode" label="OpenCode"></option><option value="hermes" label="Hermes Agent"></option></datalist>
+          <p id="provider-help" class="help-text">内置选项；自定义 Agent 可填写 ID。此列表不表示 Agent 已安装或已登录。</p>
+          <p class="inline-notice">使用 IDE 已配置的 Agent，无需另填 API key。将所选代码和问题带入新任务，请在 IDE 中确认后发送；分析结果回写后会显示在 Atlas。</p>
+        </div>
+        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><div class="secret-row"><label class="field"><span>设置 / 更新密钥</span><input type="password" id="config-secret-value" placeholder="密钥不会写入项目文件" autocomplete="new-password"></label><button type="button" id="set-secret" class="button small">存入宿主</button></div><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。先保存 API 地址和模型配置，再单独存入密钥。</p></div>
+        <div id="disabled-config" class="inline-notice" hidden>本项目关闭 AI。源码地图、笔记与阅读记录仍可使用。</div>
+        <details class="analysis-config" id="analysis-budget-settings">
+          <summary>分析范围与预算</summary>
+          <label class="check"><input type="checkbox" id="config-metadata"><span>显式启用 Cargo metadata</span></label>
+          <p class="help-text">启用后，宿主可在项目内运行离线、锁定依赖的 Cargo metadata。缺少工具链或权限时保留清单模式。</p>
+          <div class="analysis-budget-header"><p class="help-text">已有预算保持原值。调整后保存配置，再重新分析。</p><button type="button" class="text-button" id="restore-analysis-budgets">恢复推荐预算</button></div>
+          <div class="analysis-budget-fields" aria-describedby="analysis-budget-help">
+            <label class="field"><span>最多读取文件</span><input id="config-max-files" data-analysis-budget="maxFiles" type="number" min="1" max="5000" step="1"><small>1–5,000 个文件</small></label>
+            <label class="field"><span>单文件大小（KiB）</span><input id="config-max-file-kib" data-analysis-budget="maxFileBytes" type="number" min="1" max="2048" step="any"><small>1–2,048 KiB</small></label>
+            <label class="field"><span>源码总量（MiB）</span><input id="config-max-total-mib" data-analysis-budget="maxTotalBytes" type="number" min="1" max="64" step="any"><small>1–64 MiB</small></label>
+            <label class="field"><span>最多图节点</span><input id="config-max-nodes" data-analysis-budget="maxNodes" type="number" min="10" max="20000" step="1"><small>10–20,000 个节点</small></label>
+            <label class="field"><span>最多关系</span><input id="config-max-edges" data-analysis-budget="maxEdges" type="number" min="1" max="250000" step="1"><small>1–250,000 条关系</small></label>
+            <label class="field"><span>节点数据（MiB）</span><input id="config-max-node-mib" data-analysis-budget="maxNodeBytes" type="number" min="0.5" max="12" step="any"><small>0.5–12 MiB</small></label>
+            <label class="field"><span>关系数据（MiB）</span><input id="config-max-edge-mib" data-analysis-budget="maxEdgeBytes" type="number" min="0.25" max="8" step="any"><small>0.25–8 MiB</small></label>
+            <label class="field"><span>关系图总量（MiB）</span><input id="config-max-graph-mib" data-analysis-budget="maxGraphBytes" type="number" min="1" max="16" step="any"><small>1–16 MiB</small></label>
+          </div>
+          <p class="help-text analysis-budget-note" id="analysis-budget-help">提高预算会增加分析耗时与内存占用。节点数据与关系数据的预算之和不能超过关系图总量；保存前会检查这项约束。</p>
+        </details>
       </div>
-      <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><div class="secret-row"><label class="field"><span>设置 / 更新密钥</span><input type="password" id="config-secret-value" placeholder="密钥不会写入项目文件" autocomplete="new-password"></label><button type="button" id="set-secret" class="button small">存入宿主</button></div><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。先保存 API 地址和模型配置，再单独存入密钥。</p></div>
-      <div id="disabled-config" class="inline-notice" hidden>本项目关闭 AI。源码地图、笔记与阅读记录仍可使用。</div>
-      <details class="analysis-config"><summary>分析范围</summary><label class="check"><input type="checkbox" id="config-metadata"><span>显式启用 Cargo metadata</span></label><p class="help-text">启用后，宿主可在项目内运行离线、锁定依赖的 Cargo metadata。缺少工具链或权限时保留清单模式。</p><div class="two-fields"><label class="field"><span>最多分析文件</span><input id="config-max-files" type="number" min="1" max="4000"></label><label class="field"><span>最多图节点</span><input id="config-max-nodes" type="number" min="10" max="20000"></label></div></details>
       <div class="form-actions"><span class="help-text" id="settings-status">不会自动调用模型</span><button type="submit" class="button primary" id="save-config">保存配置</button></div>
     </form>
+  </dialog>
+
+  <dialog id="analysis-budget-dialog" class="analysis-budget-dialog" aria-labelledby="analysis-budget-title" aria-describedby="analysis-budget-summary">
+    <div class="dialog-heading"><h2 id="analysis-budget-title">分析达到预算上限</h2><button class="icon-button" id="close-analysis-budget" type="button" aria-label="关闭预算提示">×</button></div>
+    <p id="analysis-budget-summary"></p>
+    <ul id="analysis-budget-reasons" class="analysis-budget-reasons"></ul>
+    <h3 id="analysis-budget-limits-title">本次分析预算</h3>
+    <dl id="analysis-budget-current" class="analysis-budget-current"></dl>
+    <details id="analysis-budget-details" class="analysis-budget-details"><summary>查看实际限制信息</summary><pre id="analysis-budget-raw"></pre></details>
+    <p class="help-text">可适当增加触发限制的预算，再重新分析；也可以聚焦较小的文件或目录继续阅读。预算调整不会自动保存。</p>
+    <div class="form-actions"><button type="button" class="button" id="analysis-budget-continue">继续查看部分结果</button><button type="button" class="button primary" id="analysis-budget-adjust">调整预算</button></div>
   </dialog>
 
   <dialog id="migration-dialog" class="migration-dialog" aria-labelledby="migration-title"><div class="dialog-heading"><div><h2 id="migration-title">将笔记关联到当前版本？</h2></div><button class="icon-button" data-close-dialog aria-label="关闭版本关联">×</button></div><p>旧版本绑定与正文修订会保留。请先核对包来源、源码哈希和内容，确认当前版本仍适用。</p><div class="migration-comparison"><section><span class="eyebrow">已有绑定</span><p id="migration-from"></p></section><section><span class="eyebrow">新增绑定</span><p id="migration-to"></p></section></div><p class="inline-notice">此操作只新增版本关联。编辑正文后，请另行保存修订。</p><div class="form-actions"><button class="button" data-close-dialog>返回核对</button><button class="button primary" id="confirm-migration">确认新增关联</button></div></dialog>

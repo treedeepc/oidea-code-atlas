@@ -7,6 +7,8 @@ use std::collections::HashSet;
 const MANIFEST: &str = ".atlas/manifest.json";
 const CONFIG: &str = ".atlas/config.toml";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+// 宿主单文件读写上限为 16 MiB；地图单列预算，不扩大成果记录预算。
+const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RECORDS: usize = 10_000;
 const DEFAULT_IGNORE: &str =
     "# Atlas 的项目阅读数据默认不纳入 Git；按团队约定显式选择共享内容。\n*\n";
@@ -348,7 +350,14 @@ impl<'a> AtlasStore<'a> {
         if graph.project.id.is_empty() || graph.snapshot_id.is_empty() {
             return Err("地图缺少项目或快照身份".into());
         }
-        let text = json(graph)?;
+        let text = serde_json::to_string(graph).map_err(|error| error.to_string())?;
+        if text.len() > graph.config.max_graph_bytes.min(MAX_CACHE_BYTES) {
+            return Err(format!(
+                "graph-json-limit: maxGraphBytes={}; observed={}; 地图缓存超过字节预算",
+                graph.config.max_graph_bytes.min(MAX_CACHE_BYTES),
+                text.len()
+            ));
+        }
         // 首次只有地图缓存时也应忽略生成物，不能等到用户写第一条笔记。
         if self.read_bounded(".atlas/.gitignore")?.is_none() {
             self.files.write(".atlas/.gitignore", DEFAULT_IGNORE)?;
@@ -358,9 +367,12 @@ impl<'a> AtlasStore<'a> {
     }
 
     pub fn load_cached_graph(&self) -> Result<Option<Graph>, String> {
-        let Some(text) = self.read_bounded(".atlas/cache/graph.json")? else {
+        let Some(text) = self.files.read(".atlas/cache/graph.json")? else {
             return Ok(None);
         };
+        if text.len() > MAX_CACHE_BYTES {
+            return Err("地图缓存超过 16 MiB 安全读取上限，原文件已保留".into());
+        }
         let graph: Graph = parse(&text, ".atlas/cache/graph.json")?;
         schema(graph.schema_version)?;
         Ok(Some(graph))
@@ -496,16 +508,9 @@ pub fn validate_config(config: &AtlasConfig) -> Result<(), String> {
     if config.project_id.is_empty() || config.project_id.len() > 256 {
         return Err("Atlas 项目身份无效".into());
     }
-    if config.analysis.max_files == 0
-        || config.analysis.max_files > 5000
-        || config.analysis.max_file_bytes < 1024
-        || config.analysis.max_file_bytes > 2 * 1024 * 1024
-        || config.analysis.max_nodes == 0
-        || config.analysis.max_nodes > 20_000
-        || config.analysis.features.len() > 128
-        || config.analysis.exclude.len() > 128
-    {
-        return Err("分析上限超出支持范围：文件 1–5000、单文件 1 KiB–2 MiB、节点 1–20000".into());
+    config.analysis.validate_budgets()?;
+    if config.analysis.features.len() > 128 || config.analysis.exclude.len() > 128 {
+        return Err("分析配置 features/exclude 超过 128 项上限".into());
     }
     if !matches!(
         config.ai.mode.as_str(),

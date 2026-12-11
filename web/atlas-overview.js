@@ -208,6 +208,7 @@ function focusKey(node, recordId) {
     source.dataset.architectureSource, node.dataset.overviewAction || "summary"]);
   if (node.dataset.architectureModule) return JSON.stringify(["module", recordId, node.dataset.architectureModule]);
   if (node.matches(".architecture-explanation > summary")) return JSON.stringify(["explanation", recordId]);
+  if (node.dataset.overviewDismissKey) return JSON.stringify(["failure", node.dataset.overviewDismissKey]);
   if (node.dataset.overviewAction) return JSON.stringify(["action",
     node.closest("[data-overview-request]")?.dataset.overviewRequest || "", node.dataset.overviewAction]);
   return null;
@@ -240,7 +241,7 @@ export function renderProjectOverview(container, options = {}) {
   const configured = meta.configReady === true;
   const busy = Boolean(options.busy || pending);
   let local = memory.get(container);
-  if (!local) { local = {}; memory.set(container, local); }
+  if (!local) { local = { dismissedFailures: new Set() }; memory.set(container, local); }
   const restoreFocus = preserveFocus(container, local, projectId, record?.id);
   local.projectId = projectId;
   if (local.recordId !== record?.id) {
@@ -293,10 +294,34 @@ export function renderProjectOverview(container, options = {}) {
     actions.append(action("cancel", "取消生成", () => options.onCancel?.(request.id), !options.connected));
     task.append(actions); container.append(task);
   } else if (request && ["failed", "cancelled"].includes(request.status)) {
-    const message = element("p", "architecture-notice" + (request.status === "failed" ? " architecture-error" : ""),
-      (request.status === "cancelled" ? "本次生成已取消。" : text(request.error) || "本次架构生成失败。") +
-      (usable ? " 上次保存的架构图已保留。" : ""));
-    message.dataset.overviewFailure = ""; container.append(message);
+    // 失败记录仍持久保存；只在当前页面记住这条真实任务/错误的关闭状态。
+    // 使用请求自己的快照，避免重新分析源码后又弹出同一个旧失败。
+    const failureKey = JSON.stringify([text(projectId), text(state.projectRoot || state.graph?.project?.root),
+      text(request.id), text(request.createdAt), text(request.graphSnapshotId), request.status, text(request.error)]);
+    if (!local.dismissedFailures.has(failureKey)) {
+      const failed = request.status === "failed";
+      const message = element("div", "architecture-notice architecture-failure" + (failed ? " architecture-error" : ""));
+      message.dataset.overviewFailure = "";
+      message.append(element("p", "architecture-failure-message",
+        (failed ? text(request.error) || "本次架构生成失败。" : "本次生成已取消。") +
+        (usable ? " 上次保存的架构图已保留。" : "")));
+      const dismiss = action("dismiss-failure", "×", () => {
+        local.dismissedFailures.add(failureKey);
+        const focused = container.ownerDocument.activeElement === dismiss;
+        message.remove();
+        if (focused) {
+          const next = container.querySelector(".architecture-controls button:not(:disabled)") ||
+            container.querySelector('[data-architecture-module][aria-pressed="true"]') || title.querySelector("h2");
+          if (next?.tagName === "H2") next.tabIndex = -1;
+          next?.focus({ preventScroll: true });
+        }
+      });
+      dismiss.classList.add("architecture-dismiss");
+      dismiss.dataset.overviewDismissKey = failureKey;
+      dismiss.setAttribute("aria-label", failed ? "关闭架构生成错误提示" : "关闭架构生成取消提示");
+      dismiss.title = "关闭此提示";
+      message.append(dismiss); container.append(message);
+    }
   }
 
   if (!usable) {
