@@ -192,3 +192,41 @@ RequestGate 关联发送时项目、根路径、快照、所选节点与最新�
 - 安装包 SHA-256：aed02e38fcd30fc27da51778dae8507809a832333c28e1cab1158d2fe4a65833。
 - Wasm 2,175,764 字节，SHA-256：320113517feb8aa2b0fe2009f17ca22b0ec8bd37083b039df0d64fd19f4c764b。
 - 本机插件链接核对为 treedeep.atlas → /Volumes/T-DATA/RustProjects/openide_plugins/treedeep-atlas。验证使用隔离浏览器和内存宿主；未重启用户 IDE，未调用真实模型或修改 OpenIDEA 宿主源码。
+
+## 文件右键仍显示全图：本地链接升级修复（0.1.1）
+
+用户反馈 runlume 中任意 Rust 文件执行“分析此文件”后仍打开全图。上一轮验证只加载新的前端页面，漏掉了“旧页面已经打开，再更新本地链接”的升级场景。
+
+### 原因与修复范围
+
+已对照本机 OpenIDEA 0.1.59 对应的宿主提交 d63a0b9 核实：
+
+- Linked 插件没有安装包 digest，crates/ide-host/src/plugins/web.rs 的 web_revision 回退到 manifest.version；页面路径包含 treedeep.atlas/v0.1.0/web/index.html。
+- WebView.tsx 的 usePageUrl 在新旧 URL 一致时保留原页面。重编译 Wasm 会重新装载后端，但仍使用同一版本号时，已打开的 iframe 不会导航到新的前端代码。
+- src-tauri/src/plugin_web.rs 对 JS/CSS 返回 public, max-age=31536000, immutable，相同地址重新导航仍可能复用旧资源。
+- commandsChanged 会刷新插件 store。WebView 自己订阅新的 PluginInfo，即使工具窗口贡献组件被复用，也会重新取页面地址；版本改变后 iframe 与所有相对资源地址一起更新。
+
+Atlas 的旧前端只把 select-node 当作选中节点，不识别 file-relations 文件范围。新后端与旧页面混用能够复现本次现象。本次同步将 plugin.toml、Cargo.toml 及锁文件中 Atlas 自身的版本升为 0.1.1，更新安装包名称、版本说明及本地链接交付说明。插件 ID 与入口保持一致，分析逻辑、保存视图及笔记来源绑定没有改动。Manifest 中增加了版本与页面缓存关系的中文注释。
+
+### 有缓存升级的红绿回归
+
+使用真实旧提交 662b694 的网页资产和当前网页资产，在隔离 Chrome 中按宿主版本路径、消息契约与 immutable 缓存头进行实验，没有通过 page.route 拦截请求（该方式会禁用浏览器缓存）。
+
+| 场景 | 观察结果 |
+| --- | --- |
+| 旧 v0.1.0 页面保留原 URL，新后端发送文件命令 | 红灯复现：只选中 center.rs，9 个全局节点仍含项目根与无关文件，没有聚焦确认 |
+| 服务端替换为新资产，重新导航同一 v0.1.0 URL | 红灯复现：atlas.js 请求次数仍为 1，CDP 标记 disk-cache，继续显示全图 |
+| 新 v0.1.1 URL，首次 ready 带 pendingFileFocus | 绿灯：中心文件、2 个内部函数、上下游文件与外包共 6 个节点，正确确认命令 |
+| v0.1.1 页面已打开，再收到另一文件的 select-node → state | 绿灯：起点切换到 caller.rs，仅保留 3 个相关节点，正确确认新命令 |
+
+四阶段均符合预期，进程退出码 0，无未捕获 JavaScript 错误。已直接查看红绿截图。旧 atlas.js SHA-256 为 d1d3fae46f56ae9e6cf12b2db1a8518960d70e860b1947f6acb2af35229d9d32，当前为 075e9e561252f2ef40d6530db0081e8cb966eb4c87ba529c036a4aad7268c357。完整实验、网络证据与截图位于本机 /tmp/atlas-web-cache-repro/，未打入安装包。
+
+这是隔离浏览器中的升级复现与宿主源码核验；没有直接操纵用户正在运行的 OpenIDEA 页面，不将模拟宿主验证表述为原生 IDE 全链路验收。用户无需删除 .atlas 数据或重新创建笔记。
+
+### 交付核验
+
+- Wasm release 构建、0.1.1 插件包检查与 git diff --check 通过；本轮只有版本与文档变更，没有重复执行无关分析/AI测试。
+- dist/treedeep.atlas-0.1.1.oiplugin 为 773,741 字节（约 755.6 KiB），17 个文件均与工作区逐字节一致，测试、夹具、示例、构建目录及 .atlas 数据均未打包。
+- 安装包 SHA-256：98b09a0b4ca6e47e05044be130ec2bfb4aa65b0a8338a35a019986e8c393709e。
+- Wasm 为 2,175,778 字节，SHA-256：cf65696dedc07a6e953e0f2cb330971c09d3322fee4d57c0e8c4b4a12b98b5a8。
+- 本机链接仍为 treedeep.atlas → /Volumes/T-DATA/RustProjects/openide_plugins/treedeep-atlas，新版本页面路径为 treedeep.atlas/v0.1.1/web/index.html。
