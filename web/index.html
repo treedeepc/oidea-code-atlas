@@ -191,7 +191,7 @@
     <form id="settings-form">
       <div class="dialog-heading"><div><h2 id="settings-title">分析与 AI</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭设置">×</button></div>
       <div id="settings-body" class="settings-body" tabindex="0" role="region" aria-label="分析与 AI 设置内容">
-        <p class="help-text">模型后端在所有项目间通用；分析预算仅属于当前项目。IDE Agent 使用宿主配置，独立 API 密钥保存在宿主秘密服务中。</p>
+        <p class="help-text">模型后端在所有项目间通用；分析预算仅属于当前项目。IDE Agent 使用宿主配置，独立 API 密钥由 OpenIDEA 安全保存，所有项目通用。</p>
         <div class="settings-permissions"><span class="help-text">授权范围由 IDE 管理。</span><button class="text-button" id="plugin-permissions" type="button">插件权限</button></div>
         <label class="field"><span>模型后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
         <div id="host-config">
@@ -200,7 +200,7 @@
           <p id="provider-help" class="help-text">内置选项；自定义 Agent 可填写 ID。此列表不表示 Agent 已安装或已登录。</p>
           <p class="inline-notice">使用 IDE 已配置的 Agent，无需另填 API key。将所选代码和问题带入新任务，请在 IDE 中确认后发送；分析结果回写后会显示在 Atlas。</p>
         </div>
-        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><div class="secret-row"><label class="field"><span>设置 / 更新密钥</span><input type="password" id="config-secret-value" placeholder="密钥不会写入项目文件" autocomplete="new-password"></label><button type="button" id="set-secret" class="button small">存入宿主</button></div><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。先保存 API 地址和模型配置，再单独存入密钥。</p></div>
+        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><div class="secret-row"><label class="field"><span>API 密钥</span><input type="password" id="config-secret-value" placeholder="密钥由 OpenIDEA 安全保存，不写入项目文件" autocomplete="new-password"></label><button type="button" id="set-secret" class="button small">保存密钥</button></div><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。先保存 API 地址和模型名称，再点击「保存密钥」。密钥由 OpenIDEA 安全管理，切换项目无需重复填写。</p></div>
         <div id="disabled-config" class="inline-notice" hidden>本项目关闭 AI。源码地图、笔记与阅读记录仍可使用。</div>
         <details class="analysis-config" id="analysis-budget-settings">
           <summary>分析范围与预算</summary>

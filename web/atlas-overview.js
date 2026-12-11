@@ -58,12 +58,12 @@ function validDiagram(value) {
   return value.dependencies.every(edge => edge && ids.has(edge.from) && ids.has(edge.to) &&
     edge.from !== edge.to && typeof edge.label === "string" && Array.isArray(edge.sourceIds));
 }
-function progressLength(progress, requestId) {
+function progressText(progress, requestId) {
   const current = progress instanceof Map ? progress.get(requestId) : progress;
-  if (typeof current === "string") return current.length;
-  if (!current) return 0;
+  if (typeof current === "string") return current;
+  if (!current) return "";
   const value = current[requestId] || current;
-  return text(value.text ?? value.raw ?? value.delta ?? value.content ?? value.stream).length;
+  return text(value.text ?? value.raw ?? value.delta ?? value.content ?? value.stream);
 }
 function trimmedTip(route, distance = 5) {
   const parts = [...route.matchAll(/([MLCQ])([^MLCQ]*)/g)];
@@ -244,6 +244,7 @@ export function renderProjectOverview(container, options = {}) {
   if (!local) { local = { dismissedFailures: new Set() }; memory.set(container, local); }
   const restoreFocus = preserveFocus(container, local, projectId, record?.id);
   local.projectId = projectId;
+  if (local.streamRequestId !== request?.id) { local.streamRequestId = request?.id; local.streamOpen = true; }
   if (local.recordId !== record?.id) {
     local.recordId = record?.id; local.selected = null;
     local.scroll = { left: 0, top: 0 }; local.openEvidence = new Set(); local.explanationOpen = false;
@@ -255,6 +256,8 @@ export function renderProjectOverview(container, options = {}) {
       .map(node => node.dataset.architectureSource));
     const previousExplanation = container.querySelector(".architecture-explanation");
     if (previousExplanation) local.explanationOpen = previousExplanation.open;
+    const previousStream = container.querySelector("[data-overview-stream]");
+    if (previousStream) local.streamOpen = previousStream.open;
   }
   container.classList.add("atlas-overview"); container.replaceChildren();
 
@@ -278,12 +281,21 @@ export function renderProjectOverview(container, options = {}) {
   if (pending) {
     const task = element("div", "architecture-task"); task.dataset.overviewRequest = request.id;
     task.setAttribute("role", "status");
-    const received = progressLength(options.progress, request.id);
-    task.append(element("strong", "", permission ? "等待网络授权" : "正在生成项目架构"),
+    const streamed = progressText(options.progress, request.id);
+    const received = streamed.length;
+    task.append(element("strong", "", permission ? "等待网络授权" : "正在流式生成项目架构"),
       element("p", "architecture-muted", permission ?
         "请求尚未发送。请在 IDE 通知中选择“授权并继续”。" :
-        received ? "已接收 " + received.toLocaleString("zh-CN") + " 个字符，完成结构校验后更新图表。" :
-          "正在整理项目模块与依赖，已保存的架构图仍可查看。"));
+        received ? "已流式接收 " + received.toLocaleString("zh-CN") + " 个字符。实时输出仅供预览，完成校验后再生成架构图。" :
+          "已请求模型流式输出，正在等待首段内容；已有架构图仍可查看。"));
+    if (!permission) {
+      const live = element("details", "architecture-live"), summary = element("summary", "", "Agent 实时输出");
+      live.dataset.overviewStream = "";
+      live.open = local.streamOpen !== false;
+      const preview = element("pre", "architecture-live-text", received ? streamed.slice(-24000) : "等待模型返回内容…");
+      preview.dataset.overviewStreamText = "";
+      live.append(summary, preview); task.append(live);
+    }
     const actions = element("div", "architecture-task-actions");
     if (permission) {
       actions.append(action("authorize", "通知中心", () => options.onAuthorize?.(request.id), !options.connected),

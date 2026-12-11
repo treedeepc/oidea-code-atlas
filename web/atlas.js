@@ -330,8 +330,8 @@ async function receive(raw) {
     case "set-secret":
       if (data.overview) state.overview = data.overview;
       $("config-secret-value").value = "";
-      $("settings-status").textContent = "密钥已存入宿主秘密服务。";
-      toast("密钥已保存到宿主秘密服务。"); break;
+      $("settings-status").textContent = "API 密钥已安全保存，可在所有项目中使用。";
+      toast("API 密钥保存成功。"); break;
     case "semantic": toast(data.message || "语义关系已请求。"); break;
     default: break;
   }
@@ -2068,7 +2068,7 @@ function saveConfig(event) {
     let url;
     try { url = new URL(config.ai.endpoint); } catch { $("settings-status").textContent = "请输入完整的模型 API 地址（Chat Completions 或 Responses）。"; return; }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !config.ai.model) {
-      $("settings-status").textContent = "请输入 HTTP(S) 地址和明确模型名称；密钥请通过宿主秘密服务设置。"; return;
+      $("settings-status").textContent = "请输入 HTTP(S) 地址和明确模型名称；密钥请点击「保存密钥」单独设置。"; return;
     }
   }
   const budgetError = validateAnalysisBudgetFields(config.analysis);
@@ -2077,12 +2077,12 @@ function saveConfig(event) {
 }
 function setSecret() {
   const value = $("config-secret-value").value;
-  if (!value.trim()) { $("settings-status").textContent = "请输入要存入宿主的密钥。"; return; }
+  if (!value.trim()) { $("settings-status").textContent = "请输入 API 密钥。"; return; }
   const draft = readConfigForm();
   const saved = state.workspace.config.ai;
   if (!saved.endpoint?.trim() || !saved.model?.trim() || saved.endpoint !== draft.ai.endpoint ||
     saved.model !== draft.ai.model || (saved.secretName || "atlas-model-key") !== draft.ai.secretName || ui.settingsDirty) {
-    $("settings-status").textContent = "请先保存 API 地址和模型配置，再存入密钥。"; return;
+    $("settings-status").textContent = "请先保存 API 地址和模型名称，再保存密钥。"; return;
   }
   // 密钥只发送给宿主秘密服务，不进入配置 JSON、笔记、日志或前端持久存储。
   send("set-secret", { value });

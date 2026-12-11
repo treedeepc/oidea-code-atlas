@@ -1217,6 +1217,9 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await page.locator("#config-provider").inputValue() === "fixture-agent" &&
       await page.locator("#config-secret-name").count() === 0,
       "总览显示独立API字段并移除密钥名称，保留节点host-agent方式和提供方");
+    check((await page.locator("#set-secret").textContent()).trim() === "保存密钥" &&
+      (await page.locator("#api-endpoint-help").textContent()).includes("OpenIDEA 安全管理"),
+      "密钥按钮与帮助文案改为直观的保存操作，并说明由 OpenIDEA 安全管理");
     await page.locator("#config-endpoint").fill("ftp://fixture.invalid");
     await page.locator("#config-model").fill("fixture-overview-model");
     await page.locator("#save-config").click();
@@ -1236,7 +1239,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       memory.state.workspace.config.ai.secretName = ""; memory.pushState();
     });
     await action("configure").click(); await page.locator("#config-secret-value").fill("fixture-not-a-real-secret");
-    await page.locator("#set-secret").click(); await includes(page, "settings-status", "密钥已存入");
+    await page.locator("#set-secret").click(); await includes(page, "settings-status", "API 密钥已安全保存");
     check(await page.evaluate(() => window.__ATLAS_TEST__.secretSet &&
       window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent") &&
       await page.locator("#config-secret-value").inputValue() === "" && await action("generate").isEnabled() &&
@@ -1319,9 +1322,10 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       memory.emit({ type: "progress", data: { projectId: memory.state.projectId, snapshotId: memory.state.graph.snapshotId,
         request: structuredClone(request), delta: '{"title":"总览生成","modules":[' } });
     });
-    check((await root.textContent()).includes("已接收") && !(await root.textContent()).includes('{"title"') &&
+    check((await root.textContent()).includes("已流式接收") &&
+      (await root.locator("[data-overview-stream-text]").textContent()).includes('{"title"') &&
       await root.locator("[data-overview-diagram]").count() === 0,
-      "结构未完成时只显示实际接收进度，不执行或提前绘制模型JSON");
+      "结构未完成时实时显示增量文本，但不执行或提前绘制模型JSON");
     const cached = makeOverviewFixture(true).workspace.analyses[0];
     await page.evaluate(template => {
       const memory = window.__ATLAS_TEST__, request = memory.state.workspace.requests.at(-1);
@@ -1497,6 +1501,10 @@ async function verifyOverviewProgressState(page) {
     memory.emit({ type: "progress", data: { projectId: memory.state.projectId, snapshotId: memory.state.graph.snapshotId,
       request: structuredClone(request), delta: '{"title":"新的架构正在生成",' } });
   });
+  check(await root.locator("[data-overview-stream]").isVisible() &&
+    (await root.locator("[data-overview-stream-text]").textContent()).includes("新的架构正在生成") &&
+    (await root.locator("[data-overview-stream]").textContent()).includes("Agent 实时输出"),
+    "流式架构生成在页面实时显示收到的安全文本，旧缓存仍可阅读");
   const after = await viewport.evaluate(view => ({ left: view.scrollLeft, top: view.scrollTop }));
   check(Math.abs(after.left - before.left) < 1 && Math.abs(after.top - before.top) < 1 &&
     await details.evaluate(node => node.open) &&
@@ -4281,7 +4289,7 @@ try {
   await page.locator("#settings-open").click();
   await page.locator("#config-secret-value").fill("test-not-real-key");
   await page.locator("#set-secret").click();
-  await includes(page, "settings-status", "密钥已存入");
+  await includes(page, "settings-status", "API 密钥已安全保存");
   check((await page.locator("#config-secret-value").inputValue()) === "", "密钥成功提交后清空输入");
   check(await page.evaluate(() => !JSON.stringify(window.__ATLAS_TEST__.state.workspace.config).includes("test-not-real-key")), "密钥不进入项目配置");
   await page.locator("#settings-dialog [data-close-dialog]").click();

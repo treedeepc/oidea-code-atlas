@@ -594,8 +594,16 @@ impl StreamJob {
                     .to_ascii_lowercase()
             })
             .unwrap_or_default();
+        let architecture = context.get("kind").and_then(Value::as_str) == Some(overview::KIND);
         let json_body = if content_type == "text/event-stream" {
             None
+        } else if architecture {
+            // 架构图必须是真正的 SSE：兼容服务即使忽略 stream=true 并返回
+            // JSON，也不改用非流式缓冲或把一次性响应误报为流式。
+            stream.close();
+            return Err(Error::Invalid(
+                "AI_STREAM_REQUIRED: 架构图需要模型服务提供流式 SSE（text/event-stream），当前接口未返回流式数据；请确认模型 API 支持 stream=true".into(),
+            ));
         } else if content_type == "application/json" || content_type.ends_with("+json") {
             Some(Vec::new())
         } else {

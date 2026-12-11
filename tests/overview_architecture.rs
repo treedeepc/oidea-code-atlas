@@ -136,6 +136,8 @@ fn mock_result(host: &MockHost, change: impl Fn(&mut Value) + 'static) {
         assert!(request.headers.iter().any(|(name, value)| {
             name == "Authorization" && value == &format!("Bearer {MOCK_SECRET}")
         }));
+        let request_body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(request_body["stream"], true, "架构图必须主动请求流式响应");
         let context = request_context(request.body.as_deref().unwrap());
         assert_eq!(context["kind"], "project-architecture");
         let sources: Vec<_> = context["sources"]
@@ -163,13 +165,17 @@ fn mock_result(host: &MockHost, change: impl Fn(&mut Value) + 'static) {
             }
         });
         change(&mut result);
+        let text = result.to_string();
+        let middle = text.char_indices().map(|(pos, _)| pos).find(|pos| *pos >= text.len() / 2).unwrap_or(text.len());
+        let wire = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":&text[..middle]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":&text[middle..]},"finish_reason":"stop"}]}),
+        );
         Ok(HttpResponse {
             status: 200,
-            headers: vec![("content-type".into(), "application/json".into())],
-            body: json!({"choices":[{"message":{"role":"assistant","content":result.to_string()},
-                "finish_reason":"stop"}]})
-            .to_string()
-            .into_bytes(),
+            headers: vec![("content-type".into(), "text/event-stream; charset=utf-8".into())],
+            body: wire.into_bytes(),
         })
     });
 }
@@ -258,6 +264,46 @@ fn overview_requires_saved_api_configuration_and_secret_without_http_or_agent() 
     );
     assert!(host.requests().is_empty());
     assert!(host.agent_tasks().is_empty());
+}
+
+#[test]
+fn overview_rejects_non_streamed_json_even_when_server_ignores_stream_true() {
+    let (host, mut plugin, initial) = setup();
+    add_mock_secret(&host);
+    let _ = configure(&mut plugin, &host, &initial, "compatible-api");
+    host.on_fetch(|request| {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["stream"], true);
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: b"{\"choices\":[]}".to_vec(),
+        })
+    });
+    let error = send(
+        &mut plugin,
+        &host,
+        "overview-request",
+        json!({
+            "createdAt": "2026-12-11T03:00:00Z"
+        }),
+    );
+    assert_eq!(error["error"]["code"], "AI_STREAM_REQUIRED", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("流式 SSE")
+    );
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        state["workspace"]["analyses"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state["workspace"]["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(state["workspace"]["requests"][0]["status"], "failed");
 }
 
 #[test]

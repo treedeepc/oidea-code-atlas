@@ -19,6 +19,9 @@
 .architecture-task { padding: 16px 20px; border-bottom: 1px solid var(--border); }
 .architecture-task strong { font-weight: 600; font-size: 13px; }
 .architecture-task p { margin: 5px 0 10px; }
+.architecture-live { margin: 12px 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.architecture-live summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 8px 12px; }
+.architecture-live-text { margin: 0; padding: 12px; border-top: 1px solid var(--border); font: 11px/1.7 var(--mono); max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .architecture-empty { min-height: 300px; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 12px; padding: 40px max(24px,6%); }
 .architecture-empty h3 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.3px; }
 .architecture-empty p { max-width: 100%; margin: 0; color: var(--muted); line-height: 1.85; white-space: nowrap; overflow-x: auto; }
