@@ -25,9 +25,9 @@ impl Plugin for Main {
         &mut self,
         id: &str,
         ctx: &Invocation,
-        _arg: Option<&str>,
+        arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
-        self.bridge.command(id, ctx)
+        self.bridge.command_with_argument(id, ctx, arg)
     }
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         self.bridge.events(events, ctx);

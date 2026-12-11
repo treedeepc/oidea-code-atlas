@@ -1905,3 +1905,838 @@ fn host_result_timer_recovers_after_idle_instance_reclaim_without_ui_ready() {
     assert_eq!(state["workspace"]["analyses"].as_array().unwrap().len(), 1);
     assert_eq!(host.agent_tasks().len(), 1);
 }
+
+#[test]
+fn file_analysis_command_editor_body_uses_editor_invocation() {
+    let (host, mut plugin, state) = setup();
+    host.add_file("src/editor.rs", "pub fn from_disk() {}\n");
+    host.add_file("src/other.rs", "pub fn other() {}\n");
+    let unsaved = "pub fn from_editor() { helper(); }\nfn helper() {}\n";
+    host.open_editor("/project/src/editor.rs", "rust", unsaved, &[(0, 0, 0, 0)]);
+    // 正文菜单不提供 selected_paths；只能使用这次 invocation 的编辑器快照。
+    host.select_paths(&[]);
+    plugin
+        .run_command("analyze-editor-file", &host.invocation(), None)
+        .unwrap();
+    let selected = latest_file_focus(&host);
+    assert_eq!(selected["node"]["source"]["path"], "src/editor.rs");
+    assert_eq!(selected["source"]["text"], unsaved);
+    assert_eq!(selected["source"]["historical"], false);
+    let ready = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(ready["workspace"]["view"], state["workspace"]["view"]);
+    assert_eq!(
+        ready["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+
+    host.open_editor(
+        "/project/README.md",
+        "markdown",
+        "# readme",
+        &[(0, 0, 0, 0)],
+    );
+    host.select_paths(&["/project/src/other.rs"]);
+    let error = plugin
+        .run_command("analyze-editor-file", &host.invocation(), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("INVALID_FILE_SELECTION"));
+}
+
+#[test]
+fn file_analysis_command_reserves_requested_file_beyond_limits() {
+    for (max_files, max_nodes) in [(800, 12), (3, 1000)] {
+        let (host, mut plugin, state) = setup();
+        let mut source = (0..80)
+            .map(|n| format!("fn early_{n}() {{}}\n"))
+            .collect::<String>();
+        source.push_str("mod z_selected;\n");
+        host.add_file("src/lib.rs", &source);
+        host.add_file(
+            "src/z_selected.rs",
+            "pub fn selected() { helper(); }\nfn helper() {}\n",
+        );
+        for n in 0..20 {
+            host.add_file(
+                &format!("src/a{n:02}.rs"),
+                &format!("pub fn unrelated_{n}() {{}}\n"),
+            );
+        }
+        let mut config = state["workspace"]["config"].clone();
+        config["analysis"]["maxFiles"] = json!(max_files);
+        config["analysis"]["maxNodes"] = json!(max_nodes);
+        success(
+            &mut plugin,
+            &host,
+            "save-config",
+            json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+        );
+        let bounded = success(&mut plugin, &host, "refresh", json!({}));
+        assert!(bounded["graph"]["nodes"].as_array().unwrap().iter().all(|node|
+            node["kind"] != "file" || node["source"]["path"] != "src/z_selected.rs"
+        ), "夹具必须先复现全项目预算遗漏右键目标");
+        host.select_paths(&["/project/src/z_selected.rs"]);
+        plugin
+            .run_command("analyze-file", &host.invocation(), None)
+            .unwrap();
+        let selected = latest_file_focus(&host);
+        assert_eq!(selected["node"]["source"]["path"], "src/z_selected.rs");
+        let focused = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(focused["workspace"]["view"], bounded["workspace"]["view"]);
+        assert_eq!(
+            focused["workspace"]["revision"],
+            bounded["workspace"]["revision"]
+        );
+        assert!(focused["graph"]["nodes"].as_array().unwrap().len() <= max_nodes);
+        let file_id = selected["node"]["id"].as_str().unwrap();
+        assert!(
+            focused["graph"]["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["kind"] == "contains" && edge["from"] == file_id),
+            "目标文件的真实内部结构必须有连线"
+        );
+        assert!(
+            focused["graph"]["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["kind"] == "calls"),
+            "目标文件内部调用不能被其它文件抢完预算"
+        );
+    }
+}
+
+#[test]
+fn file_analysis_command_replays_failure_in_atlas_ready() {
+    let (host, mut plugin, state) = setup();
+    host.add_file("ignored.rs", "pub fn ignored() {}\n");
+    let mut config = state["workspace"]["config"].clone();
+    config["analysis"]["exclude"] = json!(["ignored.rs"]);
+    let saved = success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    host.select_paths(&["/project/ignored.rs"]);
+    let error = plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("FILE_EXCLUDED"));
+    let messages = host.view_messages();
+    assert!(
+        messages.iter().any(|(_, raw)| {
+            let message: Value = serde_json::from_str(raw).unwrap();
+            message["ok"] == false && message["error"]["code"] == "FILE_EXCLUDED"
+        }),
+        "命令错误必须同步通知 Atlas，不能只进入宿主通知列表"
+    );
+    // 首开 iframe 可能错过即时错误，ready 必须仍携带它。
+    let ready = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(ready["fileAnalysisError"]["code"], "FILE_EXCLUDED");
+    assert!(ready["pendingFileFocus"].is_null());
+    assert_eq!(ready["workspace"]["view"], saved["workspace"]["view"]);
+    assert_eq!(
+        ready["workspace"]["revision"],
+        saved["workspace"]["revision"]
+    );
+    host.select_paths(&["/project/src/lib.rs"]);
+    plugin
+        .run_command("analyze-file", &host.invocation(), None)
+        .unwrap();
+    let next = success(&mut plugin, &host, "ready", json!({}));
+    assert!(
+        next["fileAnalysisError"].is_null(),
+        "新的有效文件命令清除旧失败"
+    );
+}
+
+#[test]
+fn current_scope_command_accepts_directory_package_manifest_and_project_root() {
+    let (host, mut plugin, initial) = setup();
+    host.add_dir("/project");
+    host.add_dir("src/feature");
+    host.add_dir("src/feature/sub");
+    host.add_file(
+        "src/feature/a.rs",
+        "pub fn feature_a() { crate::feature_b(); }",
+    );
+    host.add_file("src/feature/sub/b.rs", "pub fn feature_b() {}");
+    host.add_file(
+        "src/lib.rs",
+        "pub mod feature { pub mod a; pub mod sub { pub mod b; } }
+pub use feature::sub::b::feature_b;",
+    );
+    host.open_editor(
+        "/project/src/lib.rs",
+        "rust",
+        "pub fn unrelated_editor() {}",
+        &[],
+    );
+    for (path, kind, relative) in [
+        ("/project/src/feature", "directory", "src/feature"),
+        ("/project/Cargo.toml", "package", ""),
+        ("/project", "package", ""),
+    ] {
+        host.select_paths(&[path]);
+        plugin
+            .run_command("analyze-current", &host.invocation(), None)
+            .unwrap();
+        let state = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(state["pendingFileFocus"]["focusMode"], "path-relations");
+        assert_eq!(state["pendingFileFocus"]["analysisScope"]["kind"], kind);
+        assert_eq!(state["pendingFileFocus"]["analysisScope"]["path"], relative);
+        let node_id = state["pendingFileFocus"]["nodeId"].as_str().unwrap();
+        let selected = state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == node_id)
+            .unwrap();
+        assert_eq!(selected["kind"], "file");
+        if !relative.is_empty() {
+            assert!(
+                selected["source"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(relative)
+            );
+        }
+        assert_eq!(state["workspace"]["view"], initial["workspace"]["view"]);
+        assert_eq!(
+            state["workspace"]["revision"],
+            initial["workspace"]["revision"]
+        );
+    }
+}
+
+#[test]
+fn current_scope_command_reserves_directory_beyond_global_budget_and_rejects_empty_scope() {
+    let (host, mut plugin, initial) = setup();
+    host.add_dir("z_group");
+    host.add_dir("empty");
+    host.add_file(
+        "z_group/one.rs",
+        "pub fn center_one() { center_helper(); } fn center_helper() {}",
+    );
+    host.add_file("z_group/two.rs", "pub fn center_two() {}");
+    host.add_file(
+        "a_noise.rs",
+        &(0..100)
+            .map(|i| {
+                format!(
+                    "pub fn unrelated_{i}() {{}}
+"
+                )
+            })
+            .collect::<String>(),
+    );
+    let mut config = initial["workspace"]["config"].clone();
+    config["analysis"]["maxNodes"] = json!(40);
+    let saved = success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({
+            "config":config, "expectedRevision":initial["workspace"]["revision"]
+        }),
+    );
+    host.select_paths(&["/project/z_group"]);
+    plugin
+        .run_command("analyze-current", &host.invocation(), None)
+        .unwrap();
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    let nodes = state["graph"]["nodes"].as_array().unwrap();
+    for path in ["z_group/one.rs", "z_group/two.rs"] {
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n["kind"] == "file" && n["source"]["path"] == path),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        state["workspace"]["revision"],
+        saved["workspace"]["revision"]
+    );
+    host.select_paths(&["/project/empty"]);
+    let error = plugin
+        .run_command("analyze-current", &host.invocation(), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("FILE_ANALYSIS_LIMIT"), "{error}");
+    let last = host.view_messages();
+    assert!(
+        last.iter()
+            .rev()
+            .take(3)
+            .any(|(_, raw)| raw.contains("scope-focus-empty"))
+    );
+}
+
+/// 仅由显式环境变量启用：读取真实项目源码，所有 Atlas 写入留在 SDK MockHost 内存中。
+/// 用真实 Main::run_command 链路验证大项目预算，禁止向被测项目写缓存或成果。
+#[test]
+#[ignore = "需要 ATLAS_REAL_PROJECT 与 ATLAS_REAL_TARGETS，默认测试不会扫描用户项目"]
+fn real_project_menu_commands_read_only() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    let root = PathBuf::from(std::env::var("ATLAS_REAL_PROJECT").expect("ATLAS_REAL_PROJECT"));
+    assert!(root.is_absolute() && root.is_dir());
+    let targets: Vec<String> = std::env::var("ATLAS_REAL_TARGETS")
+        .expect("ATLAS_REAL_TARGETS")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(!targets.is_empty());
+    let root_text = root.to_str().unwrap();
+    let host = MockHost::install().with_capabilities(CAPS);
+    host.set_project_root(Some(root_text));
+    host.add_dir(root_text);
+    let mut pending = vec![root.clone()];
+    let mut read_count = 0usize;
+    let mut total_bytes = 0usize;
+    let skipped = [
+        ".git",
+        ".atlas",
+        ".openidea",
+        "target",
+        "node_modules",
+        ".idea",
+        "dist",
+        "build",
+    ];
+    while let Some(directory) = pending.pop() {
+        let mut entries = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            if kind.is_dir() {
+                if !skipped.contains(&name.as_ref()) {
+                    assert!(relative.matches('/').count() < 32, "目录过深");
+                    host.add_dir(&relative);
+                    pending.push(path);
+                }
+            } else if kind.is_file()
+                && (name.ends_with(".rs") || name == "Cargo.toml" || name == "Cargo.lock")
+            {
+                if entry.metadata().unwrap().len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                total_bytes += text.len();
+                read_count += 1;
+                assert!(
+                    read_count <= 20000 && total_bytes <= 128 * 1024 * 1024,
+                    "只读复现输入上限"
+                );
+                host.add_file(&relative, &text);
+            }
+        }
+    }
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    let initial = success(&mut plugin, &host, "ready", json!({}));
+    let mut reports = vec![
+        json!({"kind":"initial", "suppliedFiles":read_count,"suppliedBytes":total_bytes,
+        "nodes":initial["graph"]["nodes"].as_array().unwrap().len(),
+        "edges":initial["graph"]["edges"].as_array().unwrap().len(),
+        "coverage":initial["graph"]["coverage"]}),
+    ];
+    for relative in targets {
+        assert!(!relative.starts_with('/') && !relative.split('/').any(|p| p == ".."));
+        let target_path = root.join(&relative);
+        let selected_path = target_path.to_str().unwrap();
+        host.select_paths(&[selected_path]);
+        plugin
+            .run_command("analyze-current", &host.invocation(), None)
+            .unwrap();
+        let state = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(
+            state["workspace"]["revision"],
+            initial["workspace"]["revision"]
+        );
+        let nodes = state["graph"]["nodes"].as_array().unwrap();
+        let scope = &state["pendingFileFocus"]["analysisScope"];
+        let scope_path = scope["path"].as_str().unwrap();
+        let is_file = scope["kind"] == "file";
+        let ids = nodes
+            .iter()
+            .filter(|node| {
+                !node["external"].as_bool().unwrap_or(false)
+                    && node["source"]["path"].as_str().is_some_and(|path| {
+                        if is_file {
+                            path == scope_path
+                        } else {
+                            scope_path.is_empty() || path.starts_with(&format!("{scope_path}/"))
+                        }
+                    })
+            })
+            .map(|node| node["id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        let edges = state["graph"]["edges"].as_array().unwrap();
+        let touching: Vec<_> = edges
+            .iter()
+            .filter(|edge| {
+                ids.contains(edge["from"].as_str().unwrap())
+                    || ids.contains(edge["to"].as_str().unwrap())
+            })
+            .collect();
+        let contains = touching
+            .iter()
+            .filter(|edge| edge["kind"] == "contains")
+            .count();
+        let calls = touching
+            .iter()
+            .filter(|edge| edge["kind"] == "calls")
+            .count();
+        assert!(!ids.is_empty(), "所选源码未进入图：{relative}");
+        assert!(contains > 0, "所选源码结构边丢失：{relative}");
+        assert!(calls > 0, "该验证目标应存在调用边：{relative}");
+        let report = json!({"target":relative,"scope":scope,"scopeNodes":ids.len(),
+            "touchingEdges":touching.len(),"contains":contains,"calls":calls,
+            "nodes":nodes.len(),"edges":edges.len(),"snapshotId":state["graph"]["snapshotId"],
+            "truncated":state["graph"]["coverage"]["truncated"],
+            "pendingNode":state["pendingFileFocus"]["nodeId"]});
+        println!("{}", serde_json::to_string(&report).unwrap());
+        reports.push(report);
+        if let Ok(output) = std::env::var("ATLAS_REAL_OUTPUT") {
+            let output = PathBuf::from(output);
+            assert!(output.starts_with("/tmp/") && !output.starts_with(&root));
+            std::fs::create_dir_all(&output).unwrap();
+            let name = relative.replace(['/', '.'], "_");
+            std::fs::write(
+                output.join(format!("{name}.json")),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+        }
+        success(
+            &mut plugin,
+            &host,
+            "file-focus-applied",
+            json!({"commandId":state["pendingFileFocus"]["commandId"]}),
+        );
+    }
+    if let Ok(output) = std::env::var("ATLAS_REAL_OUTPUT") {
+        std::fs::write(
+            PathBuf::from(output).join("report.json"),
+            serde_json::to_vec_pretty(&reports).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// MockHost 只模拟已经授予的域名；原生 net:ask 对话框的来源语义由宿主 run_command 契约保证。
+fn api_pending_fixture() -> (MockHost, Main, Value, Value) {
+    let (host, mut plugin, state) = setup();
+    let (host, state) = compatible(host, &mut plugin, &state, sse_result);
+    let host = api_network_capabilities(host, false);
+    let started = start_ai(&mut plugin, &host, &state);
+    assert_eq!(started["delivery"], "permission-required");
+    assert_eq!(started["request"]["status"], "pending");
+    assert!(started["request"]["apiAuthorization"]["configFingerprint"].is_string());
+    assert!(host.requests().is_empty());
+    (host, plugin, state, started["request"].clone())
+}
+
+fn api_network_capabilities(host: MockHost, allow_origin: bool) -> MockHost {
+    let mut capabilities = CAPS.to_vec();
+    capabilities.extend(["net:ask", "secrets"]);
+    if allow_origin {
+        capabilities.push("net:model.example");
+    }
+    host.with_capabilities(&capabilities)
+}
+
+#[test]
+fn api_authorization_waits_without_http_and_only_native_action_can_resume() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    let notices = host.project_notifications();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, ROOT);
+    let notice = &notices[0].1;
+    assert!(notice.notification.body.contains("尚未发送"));
+    assert!(notice.notification.body.contains("model.example"));
+    assert!(!notice.notification.body.contains(SOURCE));
+    assert_eq!(notice.actions.len(), 2);
+    assert_eq!(notice.actions[0].command, "continue-api-request");
+    assert_eq!(notice.actions[0].label, "授权并继续");
+    assert_eq!(
+        notice.actions[0].argument.as_deref(),
+        request["id"].as_str()
+    );
+    assert_eq!(notice.actions[1].command, "open-plugin-permissions");
+    assert!(notice.actions[1].argument.is_none());
+    assert_eq!(host.opened_permissions(), 0);
+    assert!(
+        !request
+            .to_string()
+            .contains("test-only-not-a-real-credential")
+    );
+
+    // 网页即使伪造相同消息名也不能直接走原生命令；显示通知本身不能发送请求。
+    let rejected = send(
+        &mut plugin,
+        &host,
+        "continue-api-request",
+        json!({"requestId":request["id"]}),
+    );
+    assert_eq!(rejected["error"]["code"], "UNKNOWN_OPERATION");
+    let shown = success(
+        &mut plugin,
+        &host,
+        "show-api-authorization-notice",
+        json!({"requestId":request["id"]}),
+    );
+    assert_eq!(shown["shown"], true);
+    assert_eq!(host.project_notifications().len(), 2);
+    assert!(host.requests().is_empty());
+    success(&mut plugin, &host, "open-plugin-permissions", json!({}));
+    assert_eq!(host.opened_permissions(), 1);
+
+    let host = api_network_capabilities(host, true);
+    plugin
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap();
+    assert_eq!(host.requests().len(), 1);
+    assert_eq!(
+        host.requests()[0].url,
+        "https://model.example/v1/chat/completions"
+    );
+    let streaming = success(&mut plugin, &host, "ready", json!({}));
+    let streaming_request = request_from_state(&streaming, &request["id"]);
+    assert_eq!(streaming_request["status"], "streaming");
+    assert!(streaming_request.get("apiAuthorization").is_none());
+    let duplicate = plugin
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("REQUEST_NOT_ACTIVE"));
+    assert_eq!(host.requests().len(), 1);
+
+    let timer = host.fire_timer(&current_stream_timer(&host)).unwrap();
+    plugin.handle_events(&[timer], &host.invocation());
+    let completed = success(&mut plugin, &host, "ready", json!({}));
+    let finished = request_from_state(&completed, &request["id"]);
+    assert_eq!(finished["status"], "completed");
+    assert!(finished["resultId"].is_string());
+    assert!(
+        plugin
+            .run_command(
+                "continue-api-request",
+                &host.invocation(),
+                request["id"].as_str()
+            )
+            .is_err()
+    );
+    assert_eq!(host.requests().len(), 1);
+    let after = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(request_from_state(&after, &request["id"]), finished);
+}
+
+#[test]
+fn api_authorization_denial_stays_pending_then_cancel_blocks_late_actions() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    // net:ask 本身也可能尚未启用；拒绝后不自动重放，也不循环弹出通知。
+    let mut caps = CAPS.to_vec();
+    caps.push("secrets");
+    let host = host.with_capabilities(&caps);
+    plugin
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap();
+    let waiting = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&waiting, &request["id"])["status"],
+        "pending"
+    );
+    assert!(request_from_state(&waiting, &request["id"])["apiAuthorization"].is_object());
+    assert_eq!(host.project_notifications().len(), 1);
+    assert!(host.requests().is_empty());
+
+    let cancelled = success(
+        &mut plugin,
+        &host,
+        "ai-cancel",
+        json!({"requestId":request["id"]}),
+    );
+    assert_eq!(cancelled["request"]["status"], "cancelled");
+    assert!(cancelled["request"].get("apiAuthorization").is_none());
+    assert!(
+        cancelled["request"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("尚未发送")
+    );
+    let host = api_network_capabilities(host, true);
+    let error = plugin
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("REQUEST_CANCELLED"));
+    let shown = send(
+        &mut plugin,
+        &host,
+        "show-api-authorization-notice",
+        json!({"requestId":request["id"]}),
+    );
+    assert_eq!(shown["error"]["code"], "REQUEST_CANCELLED");
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn api_authorization_rechecks_source_snapshot_and_configuration_before_http() {
+    for change in ["live-hash", "new-snapshot", "saved-config"] {
+        let (host, mut plugin, _, request) = api_pending_fixture();
+        let host = api_network_capabilities(host, true);
+        let code = match change {
+            "live-hash" => {
+                host.add_file("src/lib.rs", "pub fn greet() { /* changed */ }\n");
+                "STALE_SOURCE"
+            }
+            "new-snapshot" => {
+                host.add_file("src/lib.rs", "pub fn greet() { /* changed */ }\n");
+                success(&mut plugin, &host, "refresh", json!({}));
+                "STALE_SOURCE"
+            }
+            "saved-config" => {
+                let state = success(&mut plugin, &host, "ready", json!({}));
+                let mut config = state["workspace"]["config"].clone();
+                config["ai"]["model"] = json!("another-mock-model");
+                success(
+                    &mut plugin,
+                    &host,
+                    "save-config",
+                    json!({
+                        "config":config, "expectedRevision":state["workspace"]["revision"]
+                    }),
+                );
+                "REQUEST_CANCELLED"
+            }
+            _ => unreachable!(),
+        };
+        let error = plugin
+            .run_command(
+                "continue-api-request",
+                &host.invocation(),
+                request["id"].as_str(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(code), "{change}: {error}");
+        assert!(host.requests().is_empty(), "{change}");
+    }
+}
+
+#[test]
+fn api_authorization_is_bound_to_invocation_project_and_opaque_request_id() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    let host = api_network_capabilities(host, true);
+    for argument in [
+        None,
+        Some("{\"requestId\":\"other\"}"),
+        Some("request-short"),
+    ] {
+        let error = plugin
+            .run_command("continue-api-request", &host.invocation(), argument)
+            .unwrap_err();
+        assert!(error.to_string().contains("INVALID_REQUEST"));
+    }
+    // SDK Mock 的相对文件键不按项目隔离；换一个真实独立存储 fixture，保留同一插件实例，
+    // 才能证明它不会从内存中的原项目会话回退取出请求。
+    let other = api_network_capabilities(MockHost::install(), true);
+    other.set_project_root(Some("/other-project"));
+    other.add_project(ROOT);
+    other.declare_secret(ai::SECRET_NAME);
+    other.set_secret(ai::SECRET_NAME, "test-only-not-a-real-credential");
+    let error = plugin
+        .run_command(
+            "continue-api-request",
+            &other.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("REQUEST_NOT_FOUND"), "{error}");
+    other.set_project_root(None);
+    let error = plugin
+        .run_command(
+            "continue-api-request",
+            &other.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("NO_PROJECT"));
+    // 权限设置本身不需要借用其它项目或授权网络。
+    plugin
+        .run_command("open-plugin-permissions", &other.invocation(), None)
+        .unwrap();
+    assert_eq!(other.opened_permissions(), 1);
+    assert!(host.requests().is_empty());
+    assert!(other.requests().is_empty());
+}
+
+#[test]
+fn api_authorization_pending_ticket_survives_reload_without_sending() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    plugin.deactivate();
+    let mut reloaded = Main::default();
+    reloaded.activate(&host.context("treedeep.atlas")).unwrap();
+    let state = success(&mut reloaded, &host, "ready", json!({}));
+    let restored = request_from_state(&state, &request["id"]);
+    assert_eq!(restored["status"], "pending");
+    assert_eq!(restored["apiAuthorization"], request["apiAuthorization"]);
+    assert!(host.requests().is_empty());
+    assert_eq!(host.project_notifications().len(), 1);
+    let host = api_network_capabilities(host, true);
+    reloaded
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap();
+    assert_eq!(host.requests().len(), 1);
+}
+
+#[test]
+fn api_authorization_fingerprint_rejects_external_config_change_after_reload() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    plugin.deactivate();
+    let project = host.invocation().project().unwrap();
+    let path = "/project/.atlas/config.toml";
+    let saved = project.read_file(path).unwrap();
+    assert!(saved.contains("mock-only-model"));
+    project
+        .write_file(
+            path,
+            &saved.replace("mock-only-model", "changed-after-reload"),
+        )
+        .unwrap();
+    let host = api_network_capabilities(host, true);
+    let mut reloaded = Main::default();
+    reloaded.activate(&host.context("treedeep.atlas")).unwrap();
+    let error = reloaded
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("AI_CONFIG_CHANGED"), "{error}");
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn api_authorization_must_persist_ticket_consumption_before_http() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    let mut caps: Vec<&str> = CAPS
+        .iter()
+        .copied()
+        .filter(|cap| *cap != "project.write")
+        .collect();
+    caps.extend(["secrets", "net:model.example", "net:ask"]);
+    let host = host.with_capabilities(&caps);
+    let error = plugin
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("permission") || error.to_string().contains("只读"),
+        "{error}"
+    );
+    assert!(
+        host.requests().is_empty(),
+        "无法保存消费标记时不能先发 HTTP"
+    );
+    let host = api_network_capabilities(host, true);
+    plugin
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap();
+    assert_eq!(host.requests().len(), 1);
+}
+
+#[test]
+fn api_authorization_redirect_denial_after_initial_send_is_terminal_and_not_replayed() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    let host = api_network_capabilities(host, true);
+    // SDK Mock 在进入处理器前记录首跳 HTTP；模拟宿主随后拒绝另一个重定向主机。
+    host.on_fetch(|_| {
+        Err(openidea_plugin::Error::Denied(
+            "net:redirect.example".into(),
+        ))
+    });
+    let error = plugin
+        .run_command(
+            "continue-api-request",
+            &host.invocation(),
+            request["id"].as_str(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("PERMISSION_DENIED"), "{error}");
+    assert!(!error.to_string().contains("AI_NETWORK_PERMISSION"));
+    assert_eq!(host.requests().len(), 1);
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    let failed = request_from_state(&state, &request["id"]);
+    assert_eq!(failed["status"], "failed");
+    assert!(failed.get("apiAuthorization").is_none());
+    assert_eq!(host.project_notifications().len(), 1);
+    assert!(
+        plugin
+            .run_command(
+                "continue-api-request",
+                &host.invocation(),
+                request["id"].as_str()
+            )
+            .is_err()
+    );
+    assert_eq!(host.requests().len(), 1);
+    plugin.deactivate();
+    let mut reloaded = Main::default();
+    reloaded.activate(&host.context("treedeep.atlas")).unwrap();
+    assert!(
+        reloaded
+            .run_command(
+                "continue-api-request",
+                &host.invocation(),
+                request["id"].as_str()
+            )
+            .is_err()
+    );
+    assert_eq!(host.requests().len(), 1);
+}

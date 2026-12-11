@@ -302,6 +302,12 @@ pub struct HostAgentDelivery {
     pub mcp_available: bool,
     pub context_received: bool,
 }
+/// 尚未发送的兼容 API 请求只保存配置指纹；它不是权限授予，也不包含密钥。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiAuthorization {
+    pub config_fingerprint: String,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiRequest {
@@ -316,6 +322,9 @@ pub struct AiRequest {
     /// 只记录公开宿主交接和实际 MCP 握手，不将其冒充为 Agent 执行状态。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_agent: Option<HostAgentDelivery>,
+    /// 仅 pending 状态携带；发送前先持久化消耗，防止重复通知或重启造成二次发送。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_authorization: Option<ApiAuthorization>,
     pub created_at: String,
     #[serde(default)]
     pub result_id: Option<String>,

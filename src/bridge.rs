@@ -21,8 +21,10 @@ const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_EXTERNAL_LINK_BYTES: usize = 8192;
 const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 mod agent_results;
+mod analysis_scope;
+mod api_authorization;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BridgeError {
     pub code: String,
     pub message: String,
@@ -134,11 +136,47 @@ struct Session {
     dirty: bool,
 }
 
+// 范围是阅读意图，源码节点仍使用原有包、目标和模块身份，不能伪造目录节点。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalysisSelection {
+    kind: String,
+    path: String,
+    label: String,
+}
+impl AnalysisSelection {
+    fn file(path: String) -> Self {
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        Self {
+            kind: "file".into(),
+            path,
+            label,
+        }
+    }
+    fn is_file(&self) -> bool {
+        self.kind == "file"
+    }
+    fn focus_mode(&self) -> &'static str {
+        if self.is_file() {
+            "file-relations"
+        } else {
+            "path-relations"
+        }
+    }
+    fn contains_path(&self, path: &str) -> bool {
+        if self.is_file() {
+            path == self.path
+        } else {
+            self.path.is_empty() || path.starts_with(&format!("{}/", self.path))
+        }
+    }
+}
+
 // 仅在本次宿主会话暂存；页面确认后删除，不写入项目成果或覆盖持久化视图。
 struct PendingFileFocus {
     command_id: String,
     project_id: String,
-    relative_path: String,
+    selection: AnalysisSelection,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +207,10 @@ pub struct AtlasBridge {
     incoming: BTreeMap<String, IncomingTransfer>,
     host_receivers: BTreeMap<(String, String), agent_results::HostReceiver>,
     pending_file_focus: BTreeMap<String, PendingFileFocus>,
+    // 当前阅读文件参与后续刷新调度；不是成果配置，也不改写保存的视图。
+    file_analysis_roots: BTreeMap<String, AnalysisSelection>,
+    // 首次打开可能错过即时通知，ready 必须仍能显示文件命令失败原因。
+    file_analysis_errors: BTreeMap<String, BridgeError>,
     file_focus_sequence: u64,
 }
 
@@ -201,6 +243,8 @@ impl AtlasBridge {
         self.incoming.clear();
         self.host_receivers.clear();
         self.pending_file_focus.clear();
+        self.file_analysis_roots.clear();
+        self.file_analysis_errors.clear();
         for session in self.sessions.values() {
             host::cancel_schedule(&ai::stream_timer(&session.workspace.config.project_id));
             host::cancel_schedule(&refresh_timer(&session.workspace.config.project_id));
@@ -234,10 +278,18 @@ impl AtlasBridge {
                 None
             }
         };
+        // 恢复保存视图的分析范围，避免重载后的首次刷新又用全图预算挤掉所选文件。
+        if let Some(selection) =
+            analysis_scope::saved_analysis_selection(&workspace, graph.as_ref())
+        {
+            self.file_analysis_roots.insert(root.clone(), selection);
+        }
         // Wasm 实例可能被回收。流连接不能恢复，不能将磁盘上的 streaming 伪装成仍在运行。
         let mut interrupted = false;
         for request in &mut workspace.requests {
-            if request.status == "streaming" || request.status == "pending" {
+            if request.status == "streaming"
+                || (request.status == "pending" && request.api_authorization.is_none())
+            {
                 request.status = "failed".into();
                 request.error = Some("Atlas 实例已重新加载，原流连接已结束；请重新请求。".into());
                 interrupted = true;
@@ -284,12 +336,14 @@ impl AtlasBridge {
             "graph":session.graph,"workspace":workspace,"projectRoot":session.root,
             "projectId":session.workspace.config.project_id,"status":session.status,"warnings":session.warnings,
             "hostReceivers":self.host_result_state(session),
+            "fileAnalysisError":self.file_analysis_errors.get(&session.root),
             "pendingFileFocus":self.pending_file_focus.get(&session.root).and_then(|pending| {
                 if pending.project_id != session.workspace.config.project_id {
                     return None;
                 }
-                let node = file_node_for_path(session, &pending.relative_path)?;
-                Some(json!({"commandId":pending.command_id,"nodeId":node.id,"focusMode":"file-relations",
+                let node = selection_file_node(session, &pending.selection)?;
+                Some(json!({"commandId":pending.command_id,"nodeId":node.id,"focusMode":pending.selection.focus_mode(),
+                    "analysisScope":pending.selection,
                     "projectId":session.workspace.config.project_id,
                     "snapshotId":session.graph.as_ref().map(|graph| &graph.snapshot_id)}))
             }),
@@ -577,19 +631,40 @@ impl AtlasBridge {
         session.status = "loading".into();
         self.post(None, "state", self.state(session))?;
         let task = host::begin_task("Atlas：分析 Rust 项目", true);
-        let result = collect_project(project, &session.root, &session.workspace.config, &task)
-            .and_then(|(input, warnings, discovered)| {
-                let analyzed = analysis::analyze(&input);
-                // 串行 SDK actor 中解析已结束，Graph 仅持有字符串/数值；释放 syn 的线程源码映射。
-                // 该公开 API 必须在所有 AST/Span 失效后调用，成功与失败路径都清理，避免反复刷新累积。
-                proc_macro2::extra::invalidate_current_thread_spans();
-                let mut graph =
-                    analyzed.map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
-                graph.coverage.files_discovered = graph.coverage.files_discovered.max(discovered);
-                graph.coverage.truncated |= warnings.iter().any(|w| w.starts_with("LIMIT:"));
-                graph.coverage.limitations.extend(warnings.clone());
-                Ok((graph, warnings))
-            });
+        let focused_file = self.file_analysis_roots.get(&session.root).cloned();
+        let result = collect_project(
+            project,
+            &session.root,
+            &session.workspace.config,
+            &task,
+            focused_file.as_ref(),
+        )
+        .and_then(|(input, warnings, discovered)| {
+            let analyzed = match focused_file.as_ref() {
+                Some(selection) if selection.is_file() => {
+                    analysis::analyze_file(&input, &selection.path)
+                }
+                Some(selection) => analysis::analyze_directory(&input, &selection.path),
+                None => analysis::analyze(&input),
+            };
+            // 串行 SDK actor 中解析已结束，Graph 仅持有字符串/数值；释放 syn 的线程源码映射。
+            // 该公开 API 必须在所有 AST/Span 失效后调用，成功与失败路径都清理，避免反复刷新累积。
+            proc_macro2::extra::invalidate_current_thread_spans();
+            let mut graph = analyzed.map_err(|error| {
+                if error.starts_with("file-focus-") || error.starts_with("scope-focus-") {
+                    BridgeError::new(
+                        "FILE_ANALYSIS_LIMIT",
+                        format!("无法在当前分析限制内建立所选范围的关系图：{error}"),
+                    )
+                } else {
+                    BridgeError::new("ANALYSIS_ERROR", error)
+                }
+            })?;
+            graph.coverage.files_discovered = graph.coverage.files_discovered.max(discovered);
+            graph.coverage.truncated |= warnings.iter().any(|w| w.starts_with("LIMIT:"));
+            graph.coverage.limitations.extend(warnings.clone());
+            Ok((graph, warnings))
+        });
         match result {
             Ok((graph, warnings)) => {
                 session.warnings = warnings;
@@ -756,6 +831,8 @@ impl AtlasBridge {
                     if latest.config.project_id != session.workspace.config.project_id {
                         self.streams.cancel_project(&session.root);
                         self.pending_file_focus.remove(&session.root);
+                        self.file_analysis_roots.remove(&session.root);
+                        self.file_analysis_errors.remove(&session.root);
                         session.graph = None;
                     }
                     session.workspace = latest;
@@ -965,6 +1042,7 @@ impl AtlasBridge {
                             "pending" | "handed-off" | "streaming"
                         ) {
                             request.status = "cancelled".into();
+                            request.api_authorization = None;
                             request.error = Some("AI 配置已更改，旧请求停止接收。".into());
                         }
                     }
@@ -989,6 +1067,15 @@ impl AtlasBridge {
                 state["importReport"] = serde_json::to_value(report).unwrap_or(Value::Null);
                 Ok(state)
             }
+            "open-plugin-permissions" => {
+                host::open_permissions()?;
+                Ok(json!({"status":"requested","projectId":session.workspace.config.project_id}))
+            }
+            "show-api-authorization-notice" => self.show_api_authorization_notice(
+                session,
+                project,
+                required(payload, "requestId")?,
+            ),
             "ai-request" => self.ai_request(session, project, payload),
             "ai-cancel" => self.ai_cancel(session, project, required(payload, "requestId")?),
             "ai-import-result" => self.ai_import_result(session, project, payload),
@@ -1327,6 +1414,9 @@ impl AtlasBridge {
         };
         let task_id = match launch {
             Ok(task_id) => task_id,
+            Err(error) if mode == "compatible-api" && error.code == "AI_NETWORK_PERMISSION" => {
+                return self.await_api_permission(session, project, &request, &error.message, true);
+            }
             Err(error) => {
                 self.fail_request(session, project, &request.id, &error.message);
                 return Err(error);
@@ -1415,8 +1505,15 @@ impl AtlasBridge {
             .iter_mut()
             .find(|request| request.id == id)
             .expect("known request");
+        let waiting_for_permission =
+            request.api_authorization.is_some() && request.status == "pending";
         request.status = "cancelled".into();
-        request.error = Some("Atlas 已停止接收；宿主 Agent 任务需要在宿主中另行停止。".into());
+        request.api_authorization = None;
+        request.error = Some(if waiting_for_permission {
+            "已取消尚未发送的 API 解读。".into()
+        } else {
+            "Atlas 已停止接收；宿主 Agent 任务需要在宿主中另行停止。".into()
+        });
         let response = request.clone();
         self.commit(session, project, next, session.workspace.revision)?;
         if !self.streams.pending_for(&session.root) {
@@ -1430,6 +1527,7 @@ impl AtlasBridge {
         let mut next = session.workspace.clone();
         if let Some(request) = next.requests.iter_mut().find(|request| request.id == id) {
             request.status = "failed".into();
+            request.api_authorization = None;
             request.error = Some(message.into());
             let failed = request.clone();
             let (saved, detail) =
@@ -1556,6 +1654,7 @@ impl AtlasBridge {
             .find(|item| item.id == request.id)
             .expect("known request");
         item.status = "completed".into();
+        item.api_authorization = None;
         item.result_id = Some(record.id.clone());
         item.error = None;
         if let Err(error) = self.commit(session, project, next, session.workspace.revision) {
@@ -1756,6 +1855,8 @@ impl AtlasBridge {
                 | "refresh"
                 | "focus-current"
                 | "analyze-file"
+                | "analyze-current"
+                | "analyze-editor-file"
                 | "export"
                 | "open-window"
                 | "dock-window"
@@ -1763,7 +1864,7 @@ impl AtlasBridge {
             return Err(Error::NotFound(format!("command {id}")));
         }
         host::reveal_view(VIEW_ID)?;
-        self.with_session(ctx, |this, session, project| {
+        let result = self.with_session(ctx, |this, session, project| {
             if id == "open" {
                 return Ok(None);
             }
@@ -1786,55 +1887,17 @@ impl AtlasBridge {
                     exported["projectPath"].as_str().unwrap_or_default()
                 )));
             }
-            if id == "analyze-file" {
-                let relative = selected_rust_file(ctx, session, project)?;
-                // 有效且当前的图可以复用；新增文件、漏掉文件事件或旧源码缓存只重建一次。
-                let mut refreshed = false;
-                if session.dirty
-                    || session.graph.is_none()
-                    || file_node_for_path(session, &relative).is_none()
-                {
-                    this.refresh(session, project)?;
-                    refreshed = true;
-                }
-                let mut selected = this.file_focus_payload(session, project, &relative)?;
-                if selected["source"]["historical"] == true && !refreshed {
-                    this.refresh(session, project)?;
-                    selected = this.file_focus_payload(session, project, &relative)?;
-                }
-                if selected["source"]["available"] != true
-                    || selected["source"]["historical"] == true
-                {
-                    return Err(BridgeError::new(
-                        "STALE_SOURCE",
-                        "所选文件在分析期间发生变化或暂不可读，请重新分析此文件",
-                    ));
-                }
-                this.file_focus_sequence = this.file_focus_sequence.wrapping_add(1);
-                let command_id = format!(
-                    "file-focus-{}-{}",
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos(),
-                    this.file_focus_sequence
+            if matches!(
+                id,
+                "analyze-file" | "analyze-current" | "analyze-editor-file"
+            ) {
+                return this.analyze_file_command(
+                    ctx,
+                    session,
+                    project,
+                    id == "analyze-editor-file",
+                    id == "analyze-current",
                 );
-                selected["focusMode"] = json!("file-relations");
-                selected["commandId"] = json!(command_id);
-                // 文件起点是临时导航意图，不修改 workspace.view，避免被后续成果保存顺带持久化。
-                this.pending_file_focus.insert(
-                    session.root.clone(),
-                    PendingFileFocus {
-                        command_id,
-                        project_id: session.workspace.config.project_id.clone(),
-                        relative_path: relative,
-                    },
-                );
-                // reveal_view 可能刚创建 iframe。即时通知供已就绪页面使用；state 中的同一
-                // commandId 保留到明确确认，确保第一次 ready 也能恢复文件起点。
-                this.post(None, "select-node", selected)?;
-                this.post(None, "state", this.state(session))?;
-                return Ok(None);
             }
             if id == "refresh" || session.dirty || session.graph.is_none() {
                 this.refresh(session, project)?;
@@ -1885,20 +1948,112 @@ impl AtlasBridge {
             }
             this.post(None, "state", this.state(session))?;
             Ok(None)
-        })
-        .map_err(Error::from)
+        });
+        if matches!(
+            id,
+            "analyze-file" | "analyze-current" | "analyze-editor-file"
+        ) && let Err(error) = &result
+        {
+            // 宿主命令失败默认只进通知中心。这里同时回放到 Atlas，避免全图被误认为成功结果。
+            if let Some(project) = ctx.project()
+                && let Ok(root) = project.root()
+            {
+                let root = normalize_root(&root);
+                if let Some(session) = self.sessions.get(&root) {
+                    self.file_analysis_errors.insert(root, error.clone());
+                    let _ = self.post(None, "state", self.state(session));
+                }
+            }
+            let _ = self.post_error(None, id, error);
+        }
+        result.map_err(Error::from)
     }
 
-    fn file_focus_payload(
+    fn analyze_file_command(
+        &mut self,
+        ctx: &Invocation,
+        session: &mut Session,
+        project: &Project,
+        from_editor: bool,
+        allow_scope: bool,
+    ) -> Result<Option<String>> {
+        self.pending_file_focus.remove(&session.root);
+        self.file_analysis_errors.remove(&session.root);
+        let selection = if from_editor {
+            // 正文菜单不提供 selected_paths，使用本次 invocation 的编辑器，不能借用其它菜单目标。
+            let editor = ctx
+                .editor()
+                .ok_or_else(|| BridgeError::new("NO_EDITOR", "请在 Rust 源码编辑区中分析当前"))?;
+            AnalysisSelection::file(validate_rust_file_path(&editor.path(), session, project)?)
+        } else if allow_scope {
+            selected_analysis_scope(ctx, session, project)?
+        } else {
+            AnalysisSelection::file(selected_rust_file(ctx, session, project)?)
+        };
+        let previous_focus = self
+            .file_analysis_roots
+            .insert(session.root.clone(), selection.clone());
+        // 截断的全项目图即使有文件节点，也可能已丢失其内部结构或调用边，必须按该文件重建。
+        let mut refreshed = false;
+        if session.dirty
+            || session.graph.is_none()
+            || selection_file_node(session, &selection).is_none()
+            || session
+                .graph
+                .as_ref()
+                .is_some_and(|graph| graph.coverage.truncated)
+                && previous_focus.as_ref() != Some(&selection)
+        {
+            self.refresh(session, project)?;
+            refreshed = true;
+        }
+        let mut selected = self.selection_focus_payload(session, project, &selection)?;
+        if selected["source"]["historical"] == true && !refreshed {
+            self.refresh(session, project)?;
+            selected = self.selection_focus_payload(session, project, &selection)?;
+        }
+        if selected["source"]["available"] != true || selected["source"]["historical"] == true {
+            return Err(BridgeError::new(
+                "STALE_SOURCE",
+                "所选文件在分析期间发生变化或暂不可读，请重新分析此文件",
+            ));
+        }
+        self.file_focus_sequence = self.file_focus_sequence.wrapping_add(1);
+        let command_id = format!(
+            "file-focus-{}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            self.file_focus_sequence
+        );
+        selected["focusMode"] = json!(selection.focus_mode());
+        selected["analysisScope"] = json!(selection);
+        selected["commandId"] = json!(command_id);
+        self.pending_file_focus.insert(
+            session.root.clone(),
+            PendingFileFocus {
+                command_id,
+                project_id: session.workspace.config.project_id.clone(),
+                selection,
+            },
+        );
+        // 已打开页面用通知，首次 ready 用同一待办；确认只消耗该次命令，不修改保存视图。
+        self.post(None, "select-node", selected)?;
+        self.post(None, "state", self.state(session))?;
+        Ok(None)
+    }
+
+    fn selection_focus_payload(
         &self,
         session: &Session,
         project: &Project,
-        relative: &str,
+        selection: &AnalysisSelection,
     ) -> Result<Value> {
-        let node = file_node_for_path(session, relative).ok_or_else(|| {
+        let node = selection_file_node(session, selection).ok_or_else(|| {
             BridgeError::new(
                 "NODE_NOT_FOUND",
-                "所选文件尚未包含在有界结构图中，请检查文件排除规则和分析上限",
+                "所选范围没有可展示的 Rust 源码，请检查文件排除规则和分析上限",
             )
         })?;
         self.select_node(session, project, &node.id)
@@ -1910,6 +2065,8 @@ impl AtlasBridge {
                 let root = normalize_root(root);
                 self.streams.cancel_project(&root);
                 self.pending_file_focus.remove(&root);
+                self.file_analysis_roots.remove(&root);
+                self.file_analysis_errors.remove(&root);
                 self.host_receivers
                     .retain(|(receiver_root, _), _| receiver_root != &root);
                 if let Some(session) = self.sessions.remove(&root) {
@@ -2120,6 +2277,89 @@ fn absolute_path(root: &str, path: &str) -> Result<String> {
         .ok_or_else(|| BridgeError::new("INVALID_PATH", "路径不在当前项目中"))
 }
 
+fn selected_analysis_scope(
+    ctx: &Invocation,
+    session: &Session,
+    project: &Project,
+) -> Result<AnalysisSelection> {
+    let selected = ctx.selected_paths();
+    if selected.len() != 1 {
+        return Err(BridgeError::new(
+            "FILE_SELECTION_REQUIRED",
+            "请选择一个 Rust 文件、目录或 Cargo 包后分析当前",
+        ));
+    }
+    let path = &selected[0];
+    if !(path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')) {
+        return Err(BridgeError::new(
+            "INVALID_FILE_SELECTION",
+            "所选范围必须是宿主提供的绝对路径",
+        ));
+    }
+    let normalized = normalize_root(path);
+    let relative = if normalized == session.root {
+        String::new()
+    } else {
+        relative_path(&session.root, &normalized)
+            .ok_or_else(|| BridgeError::new("PROJECT_MISMATCH", "所选范围不在当前项目中"))?
+    };
+    if !relative.is_empty() && excluded(&relative, &session.workspace.config.analysis) {
+        return Err(BridgeError::new(
+            "FILE_EXCLUDED",
+            format!("所选范围已被项目分析规则排除：{relative}"),
+        ));
+    }
+    let stat = project.stat(&normalized)?;
+    if stat.kind == FileKind::File && relative.ends_with(".rs") {
+        return Ok(AnalysisSelection::file(validate_rust_file_path(
+            path, session, project,
+        )?));
+    }
+    let (directory, kind) = if stat.kind == FileKind::Directory {
+        let manifest = if relative.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{relative}/Cargo.toml")
+        };
+        let package = project
+            .stat(&manifest)
+            .is_ok_and(|s| s.kind == FileKind::File);
+        (relative, if package { "package" } else { "directory" })
+    } else if stat.kind == FileKind::File && relative.rsplit('/').next() == Some("Cargo.toml") {
+        (
+            relative
+                .rsplit_once('/')
+                .map_or("", |(parent, _)| parent)
+                .to_string(),
+            "package",
+        )
+    } else {
+        return Err(BridgeError::new(
+            "INVALID_FILE_SELECTION",
+            "请选择 Rust 文件、真实目录或 Cargo.toml；不支持符号链接",
+        ));
+    };
+    let label = if directory.is_empty() {
+        session
+            .root
+            .rsplit('/')
+            .next()
+            .unwrap_or("当前项目")
+            .to_string()
+    } else {
+        directory
+            .rsplit('/')
+            .next()
+            .unwrap_or(&directory)
+            .to_string()
+    };
+    Ok(AnalysisSelection {
+        kind: kind.into(),
+        path: directory,
+        label,
+    })
+}
+
 fn selected_rust_file(ctx: &Invocation, session: &Session, project: &Project) -> Result<String> {
     // selected_paths 是菜单触发时的真实目标集合；当前编辑器和命令字符串都不能替代它。
     let selected = ctx.selected_paths();
@@ -2129,7 +2369,10 @@ fn selected_rust_file(ctx: &Invocation, session: &Session, project: &Project) ->
             "请在项目树或文件标签页中选择一个 Rust 文件后分析",
         ));
     }
-    let path = &selected[0];
+    validate_rust_file_path(&selected[0], session, project)
+}
+
+fn validate_rust_file_path(path: &str, session: &Session, project: &Project) -> Result<String> {
     if !(path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')) {
         return Err(BridgeError::new(
             "INVALID_FILE_SELECTION",
@@ -2144,6 +2387,12 @@ fn selected_rust_file(ctx: &Invocation, session: &Session, project: &Project) ->
             "当前版本只支持分析 Rust 源码文件",
         ));
     }
+    if excluded(&relative, &session.workspace.config.analysis) {
+        return Err(BridgeError::new(
+            "FILE_EXCLUDED",
+            format!("所选文件已被项目分析规则排除：{relative}"),
+        ));
+    }
     let stat = project.stat(&absolute_path(&session.root, &relative)?)?;
     if stat.kind != FileKind::File {
         return Err(BridgeError::new(
@@ -2154,7 +2403,10 @@ fn selected_rust_file(ctx: &Invocation, session: &Session, project: &Project) ->
     Ok(relative)
 }
 
-fn file_node_for_path<'a>(session: &'a Session, relative: &str) -> Option<&'a GraphNode> {
+fn selection_file_node<'a>(
+    session: &'a Session,
+    selection: &AnalysisSelection,
+) -> Option<&'a GraphNode> {
     session
         .graph
         .as_ref()?
@@ -2164,7 +2416,8 @@ fn file_node_for_path<'a>(session: &'a Session, relative: &str) -> Option<&'a Gr
             node.kind == "file"
                 && !node.external
                 && node.source.as_ref().is_some_and(|anchor| {
-                    relative_path(&session.root, &anchor.path).as_deref() == Some(relative)
+                    relative_path(&session.root, &anchor.path)
+                        .is_some_and(|path| selection.contains_path(&path))
                 })
         })
         .min_by(|left, right| {
@@ -2222,6 +2475,7 @@ fn collect_project(
     root: &str,
     config: &AtlasConfig,
     task: &host::Task,
+    focused_file: Option<&AnalysisSelection>,
 ) -> Result<(ProjectInput, Vec<String>, usize)> {
     validate_analysis_config(&config.analysis)?;
     let limit = config.analysis.max_files;
@@ -2255,14 +2509,95 @@ fn collect_project(
             paths.insert(relative);
         }
     }
+    // 明确右键的文件不能依赖 find_files 的分页碰巧命中；其清单和模块入口也优先保留。
+    let mut context_paths = BTreeSet::new();
+    let mut focus_paths = BTreeSet::new();
+    if let Some(focus) = focused_file {
+        if focus.is_file() {
+            paths.insert(focus.path.clone());
+            focus_paths.insert(focus.path.clone());
+        } else {
+            // 目录发现独立于全项目第一页；结果再次按路径段校验，不能把同名前缀目录混入。
+            let prefix = if focus.path.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", focus.path)
+            };
+            for suffix in ["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"] {
+                let found = project.find_files(&format!("{prefix}{suffix}"), (limit + 1) as u32)?;
+                if found.len() > limit {
+                    warnings.push(format!(
+                        "LIMIT: 当前范围 {} 的文件发现达到上限。",
+                        focus.label
+                    ));
+                }
+                for path in found {
+                    if let Some(relative) = relative_path(root, &path)
+                        && focus.contains_path(&relative)
+                        && !excluded(&relative, &config.analysis)
+                    {
+                        focus_paths.insert(relative.clone());
+                        paths.insert(relative);
+                    }
+                }
+            }
+        }
+        let mut directory = if focus.is_file() {
+            focus
+                .path
+                .rsplit_once('/')
+                .map_or("", |(dir, _)| dir)
+                .to_string()
+        } else {
+            focus.path.clone()
+        };
+        loop {
+            for name in ["Cargo.toml", "Cargo.lock", "mod.rs", "lib.rs", "main.rs"] {
+                let candidate = if directory.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{directory}/{name}")
+                };
+                if !excluded(&candidate, &config.analysis) && project.exists(&candidate)? {
+                    context_paths.insert(candidate.clone());
+                    paths.insert(candidate);
+                }
+            }
+            if directory.is_empty() {
+                break;
+            }
+            let sibling_module = format!("{directory}.rs");
+            if !excluded(&sibling_module, &config.analysis) && project.exists(&sibling_module)? {
+                context_paths.insert(sibling_module.clone());
+                paths.insert(sibling_module);
+            }
+            directory = directory
+                .rsplit_once('/')
+                .map_or("", |(parent, _)| parent)
+                .to_string();
+        }
+    }
     let discovered = paths.len();
     let mut ordered: Vec<_> = paths.into_iter().collect();
     ordered.sort_by_key(|path| {
-        (
-            !path.ends_with("Cargo.toml"),
-            !path.ends_with("Cargo.lock"),
-            path.clone(),
-        )
+        let priority = if focused_file.is_some_and(|f| f.is_file() && f.path == *path) {
+            0
+        } else if context_paths.contains(path) && path.ends_with("Cargo.toml") {
+            1
+        } else if context_paths.contains(path) && path.ends_with(".rs") {
+            2
+        } else if focus_paths.contains(path) && path.ends_with("Cargo.toml") {
+            3
+        } else if focus_paths.contains(path) && path.ends_with(".rs") {
+            4
+        } else if path.ends_with("Cargo.toml") {
+            5
+        } else if path.ends_with("Cargo.lock") {
+            6
+        } else {
+            7
+        };
+        (priority, path.clone())
     });
     if ordered.len() > limit {
         ordered.truncate(limit);

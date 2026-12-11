@@ -98,8 +98,8 @@ fn endpoint_selects_actual_paths_and_keeps_existing_url_rules() {
         ai::validate_config(&config(route)).unwrap();
     }
     for url in [
-        "https://responses",
-        "https://model.example/v1/response",
+        "https://",
+        "https:///v1",
         "https://model.example/v1/responses?key=secret",
         "https://user:secret@model.example/v1/responses",
         "http://remote.example/v1/responses",
@@ -533,4 +533,179 @@ fn result_paths_never_interpolate_untrusted_request_text() {
         ai::host_result_timer("project-1"),
         ai::host_result_timer("project-2")
     );
+}
+
+#[test]
+fn api_base_url_uses_chat_and_retains_explicit_responses_without_probing() {
+    for (endpoint, expected, responses) in [
+        (
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/chat/completions",
+            false,
+        ),
+        (
+            "https://api.deepseek.com/",
+            "https://api.deepseek.com/chat/completions",
+            false,
+        ),
+        (
+            "https://api.deepseek.com/v1",
+            "https://api.deepseek.com/v1/chat/completions",
+            false,
+        ),
+        (
+            "https://api.deepseek.com/proxy/openai/v1/",
+            "https://api.deepseek.com/proxy/openai/v1/chat/completions",
+            false,
+        ),
+        (
+            "https://api.deepseek.com/chat/completions/",
+            "https://api.deepseek.com/chat/completions",
+            false,
+        ),
+        (
+            "https://api.deepseek.com/responses",
+            "https://api.deepseek.com/responses",
+            true,
+        ),
+        (
+            "https://api.deepseek.com/v1/responses/",
+            "https://api.deepseek.com/v1/responses",
+            true,
+        ),
+    ] {
+        let host = MockHost::install().with_capabilities(&["net:api.deepseek.com", "secrets"]);
+        host.declare_secret(ai::SECRET_NAME);
+        host.set_secret(ai::SECRET_NAME, CREDENTIAL);
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: b"{}".to_vec(),
+            })
+        });
+        let mut settings = config("responses");
+        settings.endpoint = endpoint.into();
+        ai::validate_config(&settings).unwrap();
+        let stream = StreamJob::open(ROOT, &settings, &context()).unwrap();
+        let requests = host.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url, expected);
+        let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body.get("input").is_some(), responses);
+        assert_eq!(body.get("messages").is_some(), !responses);
+        assert_eq!(
+            requests[0]
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Authorization")
+                .unwrap()
+                .1,
+            format!("Bearer {CREDENTIAL}")
+        );
+        drop(stream);
+        assert_eq!(host.requests().len(), 1, "不能探测接口或默默重试另一种协议");
+    }
+}
+
+#[test]
+fn api_network_permission_is_actionable_and_never_retries_or_self_grants() {
+    // SDK Mock 不模拟宿主 net:ask 对话框；无域名授权时必须停在首跳之前。
+    let host = MockHost::install().with_capabilities(&["net:ask", "secrets"]);
+    host.declare_secret(ai::SECRET_NAME);
+    host.set_secret(ai::SECRET_NAME, CREDENTIAL);
+    let mut settings = config("chat/completions");
+    settings.endpoint = "https://api.deepseek.com/chat/completions".into();
+    let error = StreamJob::open(ROOT, &settings, &context())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.starts_with("AI_NETWORK_PERMISSION:"), "{error}");
+    assert!(error.contains("api.deepseek.com"), "{error}");
+    assert!(error.contains("net:ask"), "{error}");
+    assert!(!error.contains(CREDENTIAL));
+    assert!(host.requests().is_empty());
+    assert_eq!(
+        host.opened_permissions(),
+        0,
+        "权限界面应由用户明确打开，不能偷偷授权"
+    );
+}
+
+#[test]
+fn api_base_url_validates_authority_and_selects_protocol_only_from_path() {
+    for (base, expected) in [
+        ("https://responses", "https://responses/chat/completions"),
+        (
+            "https://responses/proxy/v1",
+            "https://responses/proxy/v1/chat/completions",
+        ),
+        (
+            "http://localhost:8811",
+            "http://localhost:8811/chat/completions",
+        ),
+        (
+            "http://127.0.0.1:8811/v1",
+            "http://127.0.0.1:8811/v1/chat/completions",
+        ),
+        (
+            "http://[::1]:8811/v1/responses",
+            "http://[::1]:8811/v1/responses",
+        ),
+    ] {
+        assert_eq!(ai::normalize_endpoint(base).unwrap(), expected);
+    }
+    assert_eq!(
+        ai::endpoint_host("https://API.DeepSeek.COM.:443/v1").unwrap(),
+        "api.deepseek.com"
+    );
+    for invalid in [
+        "",
+        "https://",
+        "https:///v1",
+        "http://remote.example",
+        "https://user:key@model.example",
+        "https://model.example:invalid",
+        "https://model.example:",
+        "https://model.example:99999",
+        "https://[::1]suffix/v1",
+        "https://[bad-ip]/v1",
+        "https://model.example/v1?api_key=secret",
+        "https://model.example/v1#fragment",
+        "https://model.example/\nresponses",
+        "https://model.example/with space",
+        "https://model.example\\other.example",
+        "file:///tmp/model",
+    ] {
+        assert!(ai::normalize_endpoint(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn api_permission_classification_does_not_relabel_secret_or_redirect_failures() {
+    let mock = host("application/json", b"{}".to_vec()).with_capabilities(&["net:model.example"]);
+    let error = match StreamJob::open(ROOT, &config("responses"), &context()) {
+        Ok(_) => panic!("secrets permission must be checked"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, openidea_plugin::Error::Denied(ref cap) if cap == "secrets"));
+    assert!(!error.to_string().contains("AI_NETWORK_PERMISSION"));
+    assert!(mock.requests().is_empty());
+    drop(mock);
+
+    let mock = host("application/json", b"{}".to_vec());
+    mock.on_fetch(|_| {
+        Err(openidea_plugin::Error::Denied(
+            "net:redirect.example".into(),
+        ))
+    });
+    let error = match StreamJob::open(ROOT, &config("responses"), &context()) {
+        Ok(_) => panic!("redirect permission must be checked"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, openidea_plugin::Error::Denied(ref cap) if cap == "net:redirect.example")
+    );
+    assert!(!error.to_string().contains("AI_NETWORK_PERMISSION"));
+    assert_eq!(mock.requests().len(), 1, "首跳已经发出，不能标为尚未发送");
 }

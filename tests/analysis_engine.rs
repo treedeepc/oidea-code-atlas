@@ -1,5 +1,5 @@
 use openidea_plugin_treedeep_atlas::{
-    analysis::{analyze, analyze_external},
+    analysis::{analyze, analyze_directory, analyze_external, analyze_file},
     model::{
         AnalysisConfig, Graph, GraphNode, InputFile, PackageIdentity, ProjectInput, content_hash,
     },
@@ -806,8 +806,10 @@ mod shadow_import {
             .filter(|n| n.external && n.kind == "package")
             .all(|n| n.parent_id.is_none())
     );
-    assert!(!graph.edges.iter().any(|e| e.kind == "contains"
-        && graph.nodes.iter().any(|n| n.id == e.to && n.external)));
+    assert!(!graph
+        .edges
+        .iter()
+        .any(|e| e.kind == "contains" && graph.nodes.iter().any(|n| n.id == e.to && n.external)));
     let locked = edge_names(&graph, "locks-dependency");
     for (from, to) in [
         ("demo", "real-codec"),
@@ -1192,4 +1194,506 @@ source = "registry+https://unknown.invalid/index"
         5,
         "keeping unresolved declarations must not remove the recorded lock chain"
     );
+}
+
+// 文件分析必须先给选中文件及真实归属分配预算；前面的无关源码不能挤掉入口。
+fn file_priority_fixture(unlinked: bool, heavy: bool) -> ProjectInput {
+    let mut modules = String::new();
+    let mut files = vec![manifest()];
+    for number in 0..8 {
+        modules.push_str(&format!("mod bulk{number};\n"));
+        let body = if heavy {
+            (0..110)
+                .map(|index| {
+                    format!(
+                        "/// {}\npub fn filler_{number}_{index}() {{}}\n",
+                        "x".repeat(3000)
+                    )
+                })
+                .collect::<String>()
+        } else {
+            format!("pub fn filler_{number}_0() {{}}\n")
+        };
+        files.push(file(&format!("src/bulk{number}.rs"), &body));
+    }
+    if !unlinked {
+        modules.push_str("pub mod caller;\npub mod center;\npub mod callee;\n");
+    }
+    files.push(file("src/lib.rs", &modules));
+    files.push(file(
+        "src/caller.rs",
+        "pub fn begin() { crate::center::entry(); }\n",
+    ));
+    files.push(file("src/center.rs", "pub struct Center;\nimpl Center { pub fn local(&self) { local_helper(); } }\npub fn entry() { local_helper(); crate::callee::work(); }\nfn local_helper() {}\n"));
+    files.push(file("src/callee.rs", "pub fn work() {}\n"));
+    input(files)
+}
+
+fn assert_parent_edges(graph: &Graph, nodes: &[&GraphNode]) {
+    for node in nodes {
+        if let Some(parent) = &node.parent_id {
+            assert!(
+                graph.nodes.iter().any(|candidate| &candidate.id == parent),
+                "missing parent for {}",
+                node.name
+            );
+            assert!(
+                graph.edges.iter().any(|edge| edge.kind == "contains"
+                    && &edge.from == parent
+                    && edge.to == node.id),
+                "missing contains for {}",
+                node.name
+            );
+        }
+    }
+}
+
+#[test]
+fn file_priority_preserves_real_modules_symbols_and_direct_calls_under_node_bytes() {
+    let project = file_priority_fixture(false, true);
+    let ordinary = analyze(&project).unwrap();
+    assert!(ordinary.coverage.truncated);
+    assert!(!ordinary.nodes.iter().any(|node| {
+        node.kind == "file"
+            && node
+                .source
+                .as_ref()
+                .is_some_and(|source| source.path == "src/center.rs")
+    }));
+    let graph = analyze_file(&project, "src/center.rs").unwrap();
+    let baseline = analyze(&file_priority_fixture(false, false)).unwrap();
+    let center: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.source
+                .as_ref()
+                .is_some_and(|source| source.path == "src/center.rs")
+        })
+        .collect();
+    assert_eq!(center.len(), 6);
+    assert_parent_edges(&graph, &center);
+    for node in &center {
+        let expected = baseline
+            .nodes
+            .iter()
+            .find(|candidate| candidate.id == node.id)
+            .expect("focus changed target/module identity");
+        let source = node.source.as_ref().unwrap();
+        let expected_source = expected.source.as_ref().unwrap();
+        assert_eq!(source.package.id, expected_source.package.id);
+        assert_eq!(source.symbol, expected_source.symbol);
+        assert_eq!(source.range, expected_source.range);
+        assert_eq!(source.content_hash, expected_source.content_hash);
+        assert_eq!(source.analysis_config, expected_source.analysis_config);
+        assert_eq!(source.snapshot_id, graph.snapshot_id);
+    }
+    let calls = edge_names(&graph, "calls");
+    assert!(
+        calls.contains(&("begin".into(), "entry".into())),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&("entry".into(), "work".into())),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&("entry".into(), "local_helper".into())),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&("local".into(), "local_helper".into())),
+        "{calls:?}"
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls")
+            .all(|edge| edge.confidence == "candidate")
+    );
+    assert!(graph.coverage.truncated);
+    assert!(serde_json::to_vec(&graph).unwrap().len() <= 4 * 1024 * 1024);
+    assert!(serde_json::to_vec_pretty(&graph).unwrap().len() <= 8 * 1024 * 1024);
+}
+
+#[test]
+fn file_priority_preserves_unlinked_identity_and_all_real_target_contexts() {
+    let unlinked = analyze_file(&file_priority_fixture(true, true), "src/center.rs").unwrap();
+    let baseline = analyze(&file_priority_fixture(true, false)).unwrap();
+    let selected = node(&unlinked, "center.rs", "file");
+    assert!(
+        selected
+            .conditions
+            .contains(&"module-linkage=unknown".into())
+    );
+    assert!(baseline.nodes.iter().any(|node| node.id == selected.id));
+    assert_parent_edges(&unlinked, &[selected]);
+
+    let mut project = file_priority_fixture(false, true);
+    project.files.retain(|file| file.path != "Cargo.toml");
+    project.files.push(file("Cargo.toml", "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nautobins=false\n[[bin]]\nname=\"tool\"\npath=\"src/second.rs\"\n"));
+    project
+        .files
+        .push(file("src/second.rs", "pub mod center;\npub mod callee;\n"));
+    let graph = analyze_file(&project, "src/center.rs").unwrap();
+    let contexts: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.kind == "file"
+                && node
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.path == "src/center.rs")
+        })
+        .collect();
+    assert_eq!(contexts.len(), 2);
+    assert_ne!(contexts[0].id, contexts[1].id);
+    assert_parent_edges(&graph, &contexts);
+}
+
+#[test]
+fn file_priority_rejects_missing_excluded_oversized_or_unfittable_targets() {
+    let mut project = input(vec![manifest(), file("src/lib.rs", "pub fn wanted() {}\n")]);
+    assert!(analyze_file(&project, "src/missing.rs").is_err());
+    assert!(analyze_file(&project, "../elsewhere.rs").is_err());
+    project.config.exclude = vec!["src/lib.rs".into()];
+    assert!(analyze_file(&project, "src/lib.rs").is_err());
+    project.config.exclude.clear();
+    project.config.max_file_bytes = 4;
+    assert!(analyze_file(&project, "src/lib.rs").is_err());
+    project.config.max_file_bytes = 512 * 1024;
+    project.config.max_nodes = 3;
+    let error = analyze_file(&project, "src/lib.rs").unwrap_err();
+    assert!(error.starts_with("file-focus-limit:"), "{error}");
+}
+
+#[test]
+fn file_priority_source_edges_precede_large_manifest_dependency_graph() {
+    let dependencies = (0..1200)
+        .map(|index| format!("dep_{index}=\"1\"\n"))
+        .collect::<String>();
+    let project = input(vec![
+        file(
+            "Cargo.toml",
+            &format!("[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[dependencies]\n{dependencies}"),
+        ),
+        file(
+            "src/lib.rs",
+            "pub struct Center;\nimpl Center { pub fn begin(&self) { helper(); } }\nfn helper() {}\n",
+        ),
+    ]);
+    for graph in [
+        analyze(&project).unwrap(),
+        analyze_file(&project, "src/lib.rs").unwrap(),
+    ] {
+        let selected: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|source| source.path == "src/lib.rs")
+            })
+            .collect();
+        assert!(selected.len() >= 5);
+        assert_parent_edges(&graph, &selected);
+        assert!(edge_names(&graph, "calls").contains(&("begin".into(), "helper".into())));
+        assert!(graph.coverage.truncated);
+        assert!(
+            graph
+                .coverage
+                .limitations
+                .iter()
+                .any(|entry| entry.starts_with("graph-byte-limit:"))
+        );
+        assert!(serde_json::to_vec(&graph).unwrap().len() <= 4 * 1024 * 1024);
+    }
+}
+
+#[test]
+fn file_priority_reuses_explicit_inline_and_nested_function_module_routes() {
+    fn fixture(heavy: bool) -> ProjectInput {
+        let mut project = file_priority_fixture(false, heavy);
+        project
+            .files
+            .retain(|file| file.path != "src/lib.rs" && file.path != "Cargo.toml");
+        project.files.push(file(
+            "Cargo.toml",
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[dependencies]\ncodec=\"1\"\n",
+        ));
+        let modules = (0..8)
+            .map(|number| format!("mod bulk{number};\n"))
+            .collect::<String>();
+        project.files.push(file(
+            "src/lib.rs",
+            &format!(
+                r#"{modules}
+#[path="chosen.rs"] mod direct;
+mod container {{ #[path="../chosen.rs"] mod inner; }}
+fn harness() {{ #[path="chosen.rs"] mod local; }}
+"#
+            ),
+        ));
+        project.files.push(file(
+            "src/chosen.rs",
+            "pub fn visit() { helper(); codec::encode(); }\nfn helper() {}\n",
+        ));
+        project
+    }
+    let graph = analyze_file(&fixture(true), "src/chosen.rs").unwrap();
+    let baseline = analyze(&fixture(false)).unwrap();
+    let selected: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.source
+                .as_ref()
+                .is_some_and(|source| source.path == "src/chosen.rs")
+        })
+        .collect();
+    assert_eq!(
+        selected.iter().filter(|node| node.kind == "file").count(),
+        3
+    );
+    assert_eq!(selected.len(), 9);
+    assert_parent_edges(&graph, &selected);
+    for node in &selected {
+        assert!(
+            baseline.nodes.iter().any(|expected| expected.id == node.id),
+            "changed real module identity: {}",
+            node.qualified_name
+        );
+        assert!(!node.conditions.contains(&"module-linkage=unknown".into()));
+    }
+    assert_eq!(
+        edge_names(&graph, "calls")
+            .iter()
+            .filter(|(from, to)| from == "visit" && to == "helper")
+            .count(),
+        3
+    );
+    assert_eq!(
+        edge_names(&graph, "calls")
+            .iter()
+            .filter(|(from, to)| from == "visit" && to == "codec")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn file_priority_does_not_relabel_a_target_dropped_by_input_limits() {
+    let mut project = input(vec![
+        manifest(),
+        file("src/aaa.rs", "pub fn unrelated() {}"),
+        file("src/lib.rs", "mod selected;"),
+        file("src/selected.rs", "pub fn selected() {}"),
+    ]);
+    project.config.max_files = 2;
+    let error = analyze_file(&project, "src/selected.rs").unwrap_err();
+    assert!(error.starts_with("file-focus-limit:"), "{error}");
+}
+
+#[test]
+fn directory_priority_keeps_late_scope_real_context_and_local_calls() {
+    fn fixture(heavy: bool) -> ProjectInput {
+        let mut project = file_priority_fixture(false, heavy);
+        let root = project
+            .files
+            .iter_mut()
+            .find(|file| file.path == "src/lib.rs")
+            .unwrap();
+        root.text
+            .push_str("pub mod feature;\npub mod feature_extra;\n");
+        project.files.push(file(
+            "src/feature/mod.rs",
+            "pub mod entry;\npub mod worker;\n",
+        ));
+        project.files.push(file(
+            "src/feature/entry.rs",
+            "pub fn start() { super::worker::work(); }\n",
+        ));
+        project
+            .files
+            .push(file("src/feature/worker.rs", "pub fn work() {}\n"));
+        project
+            .files
+            .push(file("src/feature_extra.rs", "pub fn outside() {}\n"));
+        project
+    }
+    let project = fixture(true);
+    let graph = analyze_directory(&project, "src/feature").unwrap();
+    let baseline = analyze(&fixture(false)).unwrap();
+    let selected: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.source
+                .as_ref()
+                .is_some_and(|source| source.path.starts_with("src/feature/"))
+        })
+        .collect();
+    assert_eq!(
+        selected.iter().filter(|node| node.kind == "file").count(),
+        3
+    );
+    assert_parent_edges(&graph, &selected);
+    for node in &selected {
+        let expected = baseline
+            .nodes
+            .iter()
+            .find(|expected| expected.id == node.id)
+            .expect("directory changed source identity");
+        assert_eq!(
+            node.source.as_ref().unwrap().analysis_config,
+            expected.source.as_ref().unwrap().analysis_config
+        );
+        assert!(!node.conditions.contains(&"module-linkage=unknown".into()));
+    }
+    assert!(edge_names(&graph, "calls").contains(&("start".into(), "work".into())));
+    let summary = graph
+        .coverage
+        .limitations
+        .iter()
+        .find(|line| line.starts_with("directory-focus:"))
+        .unwrap();
+    assert!(summary.contains("3 of 3 admitted Rust files"), "{summary}");
+    assert!(summary.contains("partial=false"), "{summary}");
+    assert!(graph.nodes.len() <= project.config.max_nodes);
+}
+
+#[test]
+fn directory_priority_reports_bounded_partial_scope_but_file_mode_stays_strict() {
+    let mut project = file_priority_fixture(false, true);
+    project.config.max_nodes = 30;
+    let graph = analyze_directory(&project, "src").unwrap();
+    let selected: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.kind == "file"
+                && node
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.path.starts_with("src/"))
+        })
+        .collect();
+    assert!(!selected.is_empty());
+    assert_parent_edges(&graph, &selected);
+    assert!(graph.nodes.len() <= 30);
+    assert!(graph.coverage.truncated);
+    assert!(
+        graph
+            .coverage
+            .limitations
+            .iter()
+            .any(|line| line.starts_with("directory-focus:") && line.contains("partial=true"))
+    );
+    assert!(
+        analyze_file(&project, "src/bulk0.rs")
+            .unwrap_err()
+            .starts_with("file-focus-limit:")
+    );
+    assert!(serde_json::to_vec(&graph).unwrap().len() <= 4 * 1024 * 1024);
+}
+
+#[test]
+fn directory_priority_validates_empty_root_exclusions_and_input_limits() {
+    let mut project = input(vec![
+        manifest(),
+        file("src/lib.rs", "mod feature;\n"),
+        file("src/feature/mod.rs", "pub fn inside() {}\n"),
+        file("src/feature_extra.rs", "pub fn outside() {}\n"),
+    ]);
+    let root = analyze_directory(&project, "").unwrap();
+    assert_eq!(
+        root.nodes.iter().filter(|node| node.kind == "file").count(),
+        3
+    );
+    assert!(
+        root.coverage
+            .limitations
+            .iter()
+            .any(|line| line.starts_with("directory-focus:")
+                && line.contains("3 of 3 admitted Rust files"))
+    );
+    assert!(
+        analyze_directory(&project, "missing")
+            .unwrap_err()
+            .starts_with("scope-focus-empty:")
+    );
+    assert!(analyze_directory(&project, "/").is_err());
+    assert!(analyze_directory(&project, "../outside").is_err());
+    project.config.exclude = vec!["src/feature".into()];
+    assert!(
+        analyze_directory(&project, "src/feature")
+            .unwrap_err()
+            .starts_with("scope-focus-empty:")
+    );
+    project.config.exclude.clear();
+    project.config.max_files = 1;
+    assert!(
+        analyze_directory(&project, "src/feature")
+            .unwrap_err()
+            .starts_with("scope-focus-limit:")
+    );
+    project.config.max_files = 800;
+    project.config.max_nodes = 2;
+    assert!(
+        analyze_directory(&project, "src/feature")
+            .unwrap_err()
+            .starts_with("scope-focus-limit:")
+    );
+}
+
+// 聚焦只调整范围先后，不能把已做过的跨种类轮转重新排序成「全部调用在前」。
+#[test]
+fn focused_relation_categories_keep_space_after_dense_calls() {
+    let mut source = String::from("fn sink() {}\nfn noisy() {\n");
+    for _ in 0..1800 {
+        source.push_str("sink();\n");
+    }
+    source.push_str(
+        r#"}
+trait Bound {}
+struct Value;
+impl Bound for Value {}
+use self::sink as imported_sink;
+fn typed(_value: Value) { imported_sink(); }
+"#,
+    );
+    let project = input(vec![manifest(), file("src/lib.rs", &source)]);
+    for (mode, graph) in [
+        ("file", analyze_file(&project, "src/lib.rs").unwrap()),
+        ("directory", analyze_directory(&project, "").unwrap()),
+    ] {
+        for kind in ["calls", "implements", "uses-type", "references"] {
+            assert!(
+                graph.edges.iter().any(|edge| edge.kind == kind),
+                "{mode} focus lost {kind} after dense calls filled the edge budget"
+            );
+        }
+        assert!(
+            graph.coverage.truncated
+                && graph
+                    .coverage
+                    .limitations
+                    .iter()
+                    .any(|line| line.contains("graph-byte-limit")),
+            "fixture must exhaust the final edge budget: {mode}"
+        );
+        assert!(serde_json::to_vec(&graph).unwrap().len() <= 4 * 1024 * 1024);
+        let selected: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|source| source.path == "src/lib.rs")
+            })
+            .collect();
+        assert_parent_edges(&graph, &selected);
+    }
 }

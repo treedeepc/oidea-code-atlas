@@ -82,32 +82,102 @@ pub fn validate_config(config: &AiConfig) -> Result<(), String> {
 }
 
 fn validate_endpoint(endpoint: &str) -> Result<(), String> {
-    if endpoint.len() > 2048
-        || endpoint.chars().any(char::is_control)
-        || endpoint.contains(['{', '}', '#'])
-        || endpoint.contains('?')
-    {
-        return Err("AI_CONFIG: API 地址不合法，不能包含凭据、查询参数或片段".into());
+    normalize_endpoint(endpoint).map(|_| ())
+}
+
+/// 兼容基础地址与完整端点。基础地址固定使用 Chat Completions，绝不发探测请求猜协议。
+pub fn normalize_endpoint(endpoint: &str) -> Result<String, String> {
+    if endpoint.len() > 2048 || endpoint.chars().any(char::is_control) {
+        return Err("AI_CONFIG: API 地址为空、过长或包含控制字符".into());
     }
-    let secure = endpoint.strip_prefix("https://");
-    let local = endpoint.strip_prefix("http://");
-    let tail = secure
-        .or(local)
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    if endpoint.is_empty()
+        || endpoint.contains(['{', '}', '#', '?', '\\'])
+        || endpoint.chars().any(char::is_whitespace)
+    {
+        return Err("AI_CONFIG: API 地址不能包含凭据、空白、查询参数或片段".into());
+    }
+    let host = endpoint_host(endpoint)?;
+    if endpoint.starts_with("http://")
+        && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+    {
+        return Err("AI_CONFIG: 非本机 API 必须使用 HTTPS".into());
+    }
+    let normalized = if ApiProtocol::from_endpoint(endpoint).is_ok() {
+        endpoint.to_string()
+    } else {
+        format!("{endpoint}/chat/completions")
+    };
+    if normalized.len() > 2048 {
+        return Err("AI_CONFIG: 完整 API 地址超过 2048 字节".into());
+    }
+    Ok(normalized)
+}
+
+/// 仅用于显示与识别首跳权限拒绝，不代替宿主的 URL/逐域名权限检查。
+pub fn endpoint_host(endpoint: &str) -> Result<String, String> {
+    let tail = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
         .ok_or("AI_CONFIG: API 地址必须使用 HTTPS，或显式的本机 HTTP")?;
     let authority = tail.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') || authority.contains(char::is_whitespace) {
-        return Err("AI_CONFIG: API 地址不能包含用户信息".into());
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace)
+    {
+        return Err("AI_CONFIG: API 地址必须包含主机，不能包含用户信息".into());
     }
-    if secure.is_none() {
-        let host_name = authority.split(':').next().unwrap_or_default();
-        if !matches!(host_name, "localhost" | "127.0.0.1")
-            && authority != "[::1]"
-            && !authority.starts_with("[::1]:")
+    let invalid = || "AI_CONFIG: API 地址的主机或端口不合法".to_string();
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (address, suffix) = bracketed.split_once(']').ok_or_else(invalid)?;
+        let address = address
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| invalid())?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
+        };
+        (address.to_string(), port)
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|ch| !(ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_')))
         {
-            return Err("AI_CONFIG: 非本机 API 必须使用 HTTPS".into());
+            return Err(invalid());
         }
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(invalid());
+        }
+        (host, port)
+    };
+    if port.is_some_and(|port| port.is_empty() || port.parse::<u16>().is_err()) {
+        return Err(invalid());
     }
-    ApiProtocol::from_endpoint(endpoint).map(|_| ())
+    Ok(host)
+}
+
+/// 只绑定公开配置；API 密钥仍由宿主秘密服务注入，不进入成果文件或指纹输入。
+pub fn config_fingerprint(config: &AiConfig) -> String {
+    stable_id(
+        "api-config",
+        &serde_json::to_string(config).unwrap_or_default(),
+    )
+}
+
+fn transport_error(error: Error, origin: &str) -> Error {
+    // 异域重定向被拒时，首跳可能已经发出。只有原主机的前置拒绝才能等待授权后续发。
+    match error {
+        Error::Denied(capability) if capability == format!("net:{origin}") => {
+            Error::Failed(format!(
+                "AI_NETWORK_PERMISSION: 尚未允许 Atlas 连接 {origin}。请在插件权限中启用按域名询问网络访问（net:ask），再从 IDE 通知中授权并继续本次解读。"
+            ))
+        }
+        other => other,
+    }
 }
 
 pub fn request_context(graph: &Graph, request: &AiRequest) -> Result<Value, String> {
@@ -275,6 +345,7 @@ pub fn make_request(
         result_id: None,
         error: None,
         host_agent: None,
+        api_authorization: None,
     })
 }
 
@@ -467,20 +538,19 @@ pub struct StreamUpdate {
 
 impl StreamJob {
     pub fn open(project_root: &str, config: &AiConfig, context: &Value) -> Result<Self, Error> {
-        validate_endpoint(&config.endpoint).map_err(Error::Invalid)?;
-        let protocol = ApiProtocol::from_endpoint(&config.endpoint).map_err(Error::Invalid)?;
+        let endpoint = normalize_endpoint(&config.endpoint).map_err(Error::Invalid)?;
+        let origin = endpoint_host(&endpoint).map_err(Error::Invalid)?;
+        let protocol = ApiProtocol::from_endpoint(&endpoint).map_err(Error::Invalid)?;
         let body = protocol.request_body(config, context);
         let authorization = format!("Bearer {{{{secret:{SECRET_NAME}}}}}");
-        let mut request = HttpRequest::post(
-            config.endpoint.trim_end_matches('/'),
-            body.to_string().into_bytes(),
-        )
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream, application/json")
-        .header("Authorization", &authorization);
+        let mut request = HttpRequest::post(&endpoint, body.to_string().into_bytes())
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json")
+            .header("Authorization", &authorization);
         // 两种协议都优先请求流式；忽略 stream 的兼容服务可返回一次性 JSON，仍受同一预算和取消管理。
         request.timeout_ms = Some(8000);
-        let stream = host::fetch_stream(&request)?;
+        let stream =
+            host::fetch_stream(&request).map_err(|error| transport_error(error, &origin))?;
         if !(200..300).contains(&stream.status()) {
             let status = stream.status();
             stream.close();

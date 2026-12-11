@@ -21,7 +21,47 @@ const MAX_RELATION_EXCERPT_BYTES: usize = 256;
 
 /// 只分析调用方已经授权并提供的项目相对文件。
 pub fn analyze(input: &ProjectInput) -> Result<Graph, String> {
-    analyze_inner(input, None)
+    analyze_inner(input, None, None)
+}
+
+/// 按当前文件优先安排图预算，源码身份仍由原来的 Cargo/module 上下文确定。
+pub fn analyze_file(input: &ProjectInput, relative: &str) -> Result<Graph, String> {
+    let path = relative_path(relative)
+        .filter(|path| path.ends_with(".rs"))
+        .ok_or_else(|| {
+            "invalid-input: file analysis requires a project-relative Rust source path".to_owned()
+        })?;
+    analyze_inner(input, None, Some(Focus::File(&path)))
+}
+
+/// 优先分析目录内已准入的 Rust 源码；空路径代表项目根，超限时保留有界部分。
+pub fn analyze_directory(input: &ProjectInput, relative: &str) -> Result<Graph, String> {
+    let path = if relative.is_empty() {
+        String::new()
+    } else {
+        relative_path(relative).ok_or_else(|| {
+            "invalid-input: directory analysis requires a project-relative path".to_owned()
+        })?
+    };
+    analyze_inner(input, None, Some(Focus::Directory(&path)))
+}
+
+#[derive(Clone, Copy)]
+enum Focus<'a> {
+    File(&'a str),
+    Directory(&'a str),
+}
+
+impl Focus<'_> {
+    fn contains(self, path: &str) -> bool {
+        match self {
+            Self::File(selected) => path == selected,
+            Self::Directory(directory) => {
+                path.ends_with(".rs")
+                    && (directory.is_empty() || path.starts_with(&format!("{directory}/")))
+            }
+        }
+    }
 }
 
 /// 对单个已授权外部包建立图碎片；保留权威包身份并使用绝对源码锚点。
@@ -32,12 +72,13 @@ pub fn analyze_external(input: &ProjectInput, package: &PackageIdentity) -> Resu
             "invalid-package: external analysis requires a complete package identity".into(),
         );
     }
-    analyze_inner(input, Some(package))
+    analyze_inner(input, Some(package), None)
 }
 
 fn analyze_inner(
     input: &ProjectInput,
     external: Option<&PackageIdentity>,
+    focus: Option<Focus<'_>>,
 ) -> Result<Graph, String> {
     if input.root.trim().is_empty() {
         return Err("invalid-input: project root must not be empty".into());
@@ -67,6 +108,18 @@ fn analyze_inner(
         }
         eligible.insert(path, (file, file.unsaved));
     }
+    if let Some(focus) = focus
+        && !eligible.keys().any(|path| focus.contains(path))
+    {
+        return Err(match focus {
+            Focus::File(path) => {
+                format!("file-focus-limit: requested file {path} was not supplied or is excluded")
+            }
+            Focus::Directory(path) => {
+                format!("scope-focus-empty: directory {path:?} has no supplied eligible Rust files")
+            }
+        });
+    }
     coverage.files_discovered = eligible.len();
     let mut snapshot_parts = vec![
         input.root.clone(),
@@ -82,6 +135,12 @@ fn analyze_inner(
             .map(|p| serde_json::to_string(p).unwrap_or_default())
             .unwrap_or_default(),
     ];
+    if let Some(focus) = focus {
+        snapshot_parts.push(match focus {
+            Focus::File(path) => format!("file-focus-v1\0{path}"),
+            Focus::Directory(path) => format!("directory-focus-v1\0{path}"),
+        });
+    }
     for (path, (file, unsaved)) in &eligible {
         snapshot_parts.push(format!(
             "{}\0{}\0{}",
@@ -92,6 +151,8 @@ fn analyze_inner(
     }
     let snapshot_id = stable_id("snapshot", &snapshot_parts.join("\0"));
     let mut ordered: Vec<_> = eligible.into_iter().collect();
+    // 输入准入保持普通分析的规则；文件模式只调度已准入源码的图预算，
+    // 不能挤掉真实模块祖先后再把选中文件伪装成未链接来源。
     ordered.sort_by_key(|(path, _)| (path.ends_with(".rs"), path.clone()));
     let mut files = BTreeMap::new();
     let mut input_bytes = 0usize;
@@ -167,7 +228,13 @@ fn analyze_inner(
         config_id: stable_id("analysis-config", &config_json),
     };
     let catalog = cargo::build_catalog(&mut engine)?;
-    let root = if external.is_none() {
+    let focus = focus
+        .map(|focus| match focus {
+            Focus::File(path) => rust::plan_scope(&mut engine, &catalog, path, true),
+            Focus::Directory(path) => rust::plan_scope(&mut engine, &catalog, path, false),
+        })
+        .transpose()?;
+    if external.is_none() {
         let node = GraphNode {
             id: stable_id("project-node", &engine.graph.project.id),
             name: engine.graph.project.name.clone(),
@@ -176,51 +243,15 @@ fn analyze_inner(
             summary: "已提供文件的 Rust 结构；语法关系尚未经类型解析".into(),
             ..Default::default()
         };
-        engine.add_node(node)
-    } else {
-        None
-    };
-    for record in &catalog.packages {
-        let source = record
-            .manifest
-            .as_ref()
-            .and_then(|path| engine.files.get(path))
-            .map(|file| {
-                engine.anchor(
-                    file,
-                    &record.identity,
-                    &record.identity.name,
-                    "package",
-                    0..file.text.len(),
-                )
-            });
-        let node = GraphNode {
-            id: package_node_id(&record.identity.id),
-            name: record.identity.name.clone(),
-            qualified_name: format!("{}@{}", record.identity.name, record.identity.version),
-            kind: "package".into(),
-            // 外部包是独立的依赖边界，不能伪装成项目源码目录的结构子节点。
-            parent_id: if record.external || external.is_some() {
-                None
-            } else {
-                root.clone()
-            },
-            package_id: record.identity.id.clone(),
-            source,
-            external: external.is_some() || record.external,
-            summary: format!(
-                "{}; {}",
-                record.identity.source,
-                if record.identity.resolved {
-                    "Cargo metadata identity"
-                } else {
-                    "declared/lock identity; resolution incomplete"
-                }
-            ),
-            ..Default::default()
-        };
         engine.add_node(node);
     }
+    if focus.is_none() {
+        for record in &catalog.packages {
+            engine.add_package(record);
+        }
+    }
+    let focus = rust::analyze_sources(&mut engine, &catalog, focus)?;
+    // 代码阅读优先：结构与源码调用先获得预算，Cargo 声明/锁依赖最后补入。
     for dependency in &catalog.dependencies {
         engine.add_edge(GraphEdge {
             id: String::new(),
@@ -257,7 +288,6 @@ fn analyze_inner(
         .filter(|p| engine.node_ids.contains(&package_node_id(&p.identity.id)))
         .map(|p| p.identity.clone())
         .collect();
-    rust::analyze_sources(&mut engine, &catalog);
     engine.graph.coverage.files_analyzed = engine.analyzed.len();
     if engine.limited_nodes {
         engine.graph.coverage.truncated = true;
@@ -280,7 +310,31 @@ fn analyze_inner(
         engine.graph.coverage.truncated = true;
         engine.limitation("graph-byte-limit: bounded graph construction; structure has a 2.5 MiB budget and relationships a 1 MiB budget");
     }
-    bound_graph(&mut engine.graph)?;
+    let mut protected_nodes = focus
+        .as_ref()
+        .map_or_else(BTreeSet::new, |plan| plan.protected_nodes.clone());
+    let protected_edges = focus
+        .as_ref()
+        .map_or_else(BTreeSet::new, |plan| plan.protected_edges.clone());
+    for edge in &engine.graph.edges {
+        if protected_edges.contains(&edge.id) {
+            protected_nodes.insert(edge.from.clone());
+            protected_nodes.insert(edge.to.clone());
+        }
+    }
+    bound_graph(
+        &mut engine.graph,
+        &protected_nodes,
+        &protected_edges,
+        focus.as_ref(),
+    )
+    .map_err(|error| {
+        if let Some(plan) = &focus {
+            format!("{}: {error}", plan.limit_code())
+        } else {
+            error
+        }
+    })?;
     engine.graph.coverage.limitations.sort();
     engine.graph.coverage.limitations.dedup();
     engine.graph.coverage.errors.sort();
@@ -317,6 +371,48 @@ pub(super) struct Engine<'a> {
 }
 
 impl Engine<'_> {
+    fn add_package(&mut self, record: &cargo::Package) {
+        let source = record
+            .manifest
+            .as_ref()
+            .and_then(|path| self.files.get(path))
+            .map(|file| {
+                self.anchor(
+                    file,
+                    &record.identity,
+                    &record.identity.name,
+                    "package",
+                    0..file.text.len(),
+                )
+            });
+        let node = GraphNode {
+            id: package_node_id(&record.identity.id),
+            name: record.identity.name.clone(),
+            qualified_name: format!("{}@{}", record.identity.name, record.identity.version),
+            kind: "package".into(),
+            // 外部包是独立的依赖边界，不能伪装成项目源码目录的结构子节点。
+            parent_id: if record.external || self.external.is_some() {
+                None
+            } else {
+                Some(stable_id("project-node", &self.graph.project.id))
+            },
+            package_id: record.identity.id.clone(),
+            source,
+            external: self.external.is_some() || record.external,
+            summary: format!(
+                "{}; {}",
+                record.identity.source,
+                if record.identity.resolved {
+                    "Cargo metadata identity"
+                } else {
+                    "declared/lock identity; resolution incomplete"
+                }
+            ),
+            ..Default::default()
+        };
+        self.add_node(node);
+    }
+
     fn anchor(
         &self,
         file: &SourceFile,
@@ -394,8 +490,8 @@ impl Engine<'_> {
         let conditions = node.conditions.clone();
         self.node_ids.insert(id.clone());
         self.graph.nodes.push(node);
-        if let Some(parent) = parent {
-            self.add_edge(GraphEdge {
+        if let Some(parent) = parent
+            && !self.add_edge(GraphEdge {
                 from: parent,
                 to: id.clone(),
                 kind: "contains".into(),
@@ -403,14 +499,19 @@ impl Engine<'_> {
                 evidence: "source/manifest structural containment".into(),
                 conditions,
                 ..Default::default()
-            });
+            })
+        {
+            self.graph.nodes.pop();
+            self.node_ids.remove(&id);
+            self.node_bytes = self.node_bytes.saturating_sub(bytes);
+            return None;
         }
         Some(id)
     }
 
-    fn add_edge(&mut self, mut edge: GraphEdge) {
+    fn add_edge(&mut self, mut edge: GraphEdge) -> bool {
         if !self.node_ids.contains(&edge.from) || !self.node_ids.contains(&edge.to) {
-            return;
+            return false;
         }
         if edge.id.is_empty() {
             edge.id = stable_id(
@@ -427,20 +528,21 @@ impl Engine<'_> {
             );
         }
         if self.edge_ids.contains(&edge.id) {
-            return;
+            return true;
         }
         if self.graph.edges.len() >= self.input.config.max_nodes.saturating_mul(16).min(250_000) {
             self.limited_edges = true;
-            return;
+            return false;
         }
         let bytes = serde_json::to_vec(&edge).map_or(MAX_EDGE_BYTES + 1, |v| v.len());
         if self.edge_bytes.saturating_add(bytes) > MAX_EDGE_BYTES {
             self.limited_bytes = true;
-            return;
+            return false;
         }
         self.edge_bytes += bytes;
         self.edge_ids.insert(edge.id.clone());
         self.graph.edges.push(edge);
+        true
     }
 
     fn limitation(&mut self, message: impl Into<String>) {
@@ -464,7 +566,12 @@ pub(super) fn clip_text(text: &str, limit: usize) -> String {
 
 /// 构建预算之外再检查实际 JSON，给宿主 8 MiB 消息上限留出工作区状态余量。
 /// 先裁语义候选边，再裁叶子结构；范围与来源身份保持原值，不能截断身份字段。
-fn bound_graph(graph: &mut Graph) -> Result<(), String> {
+fn bound_graph(
+    graph: &mut Graph,
+    protected_nodes: &BTreeSet<String>,
+    protected_edges: &BTreeSet<String>,
+    focus: Option<&rust::FocusPlan>,
+) -> Result<(), String> {
     for messages in [&mut graph.coverage.errors, &mut graph.coverage.limitations] {
         let omitted = messages.len().saturating_sub(256);
         messages.truncate(256);
@@ -476,6 +583,9 @@ fn bound_graph(graph: &mut Graph) -> Result<(), String> {
                 "diagnostic-limit: {omitted} additional diagnostics omitted"
             ));
         }
+    }
+    if let Some(plan) = focus {
+        plan.report_scope(graph);
     }
     if graph_fits(graph)? {
         return Ok(());
@@ -489,7 +599,7 @@ fn bound_graph(graph: &mut Graph) -> Result<(), String> {
             .edges
             .iter()
             .enumerate()
-            .filter(|(_, edge)| edge.kind != "contains")
+            .filter(|(_, edge)| edge.kind != "contains" && !protected_edges.contains(&edge.id))
             .map(|(index, _)| index)
             .collect();
         if !semantic.is_empty() {
@@ -512,7 +622,11 @@ fn bound_graph(graph: &mut Graph) -> Result<(), String> {
             let leaves: Vec<_> = graph
                 .nodes
                 .iter()
-                .filter(|node| node.kind != "project" && !parents.contains(&node.id))
+                .filter(|node| {
+                    node.kind != "project"
+                        && !parents.contains(&node.id)
+                        && !protected_nodes.contains(&node.id)
+                })
                 .map(|node| node.id.clone())
                 .collect();
             if leaves.is_empty() {
@@ -537,6 +651,9 @@ fn bound_graph(graph: &mut Graph) -> Result<(), String> {
             graph
                 .packages
                 .retain(|package| packages.contains(package.id.as_str()));
+        }
+        if let Some(plan) = focus {
+            plan.report_scope(graph);
         }
     }
     Ok(())

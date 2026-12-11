@@ -354,6 +354,460 @@ function makeFocusNotesFixture() {
   return fixture;
 }
 
+function makeApiPermissionFixture() {
+  const fixture = makeFixture(), source = fixture.graph.nodes.find(node => node.id === "build").source;
+  fixture.workspace.view.tab = "map"; fixture.workspace.view.selectedNode = "build";
+  fixture.workspace.config.ai = { ...fixture.workspace.config.ai, mode: "compatible-api",
+    endpoint: "https://api.deepseek.com", model: "fixture-model", secretName: "fixture-key" };
+  fixture.workspace.requests = [{
+    id: "fixture-restored-permission", projectId: fixture.projectId, kind: "explain",
+    question: "已保存的等待授权问题", graphSnapshotId: fixture.graph.snapshotId,
+    anchors: [structuredClone(source)], status: "pending", createdAt: "2026-12-11T00:00:00Z", resultId: null,
+    apiAuthorization: { configFingerprint: "fixture-permission-fingerprint" },
+    error: "需要为此 API 域名授权。"
+  }];
+  return fixture;
+}
+
+/** 只验证权限交接 UI：所有宿主动作与进度均为内存模拟，不发网络或模型请求。 */
+async function verifyApiPermissions(page) {
+  await includes(page, "inspector-title", "build");
+  await page.locator('[data-inspector="analysis"]').click();
+  const restored = page.locator('.request-card[data-request-id="fixture-restored-permission"]');
+  check((await restored.textContent()).includes("等待网络授权") && (await restored.textContent()).includes("尚未发送到模型") &&
+    !(await restored.textContent()).includes("fixture-permission-fingerprint") &&
+    await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message =>
+      ["ai-request", "open-plugin-permissions", "show-api-authorization-notice", "continue-api-request"].includes(message.type))),
+    "首次 ready 恢复等待授权卡片时明确尚未发送，不展示指纹，也不自动授权或重发");
+  await page.locator("#ai-settings").click();
+  check((await page.locator("#api-config").textContent()).includes("API 地址（基础地址或完整端点）") &&
+    (await page.locator("#api-endpoint-help").textContent()).includes("https://api.deepseek.com") &&
+    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/chat/completions") &&
+    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/responses"),
+    "API 设置说明基础地址默认 Chat Completions，完整端点明确区分两种协议");
+  await page.locator("#plugin-permissions").click();
+  check(await page.evaluate(() => window.__ATLAS_TEST__.permissionOpens === 1 &&
+    !window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request")) &&
+    await page.locator("#settings-dialog").isVisible(), "设置的插件权限按钮仅请求打开权限页，不保存配置或发模型请求");
+  await page.locator("#config-endpoint").fill("https://api.deepseek.com");
+  await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+  check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.endpoint === "https://api.deepseek.com"),
+    "基础地址可原样提交配置，由后端统一规范化端点");
+  await restored.getByRole("button", { name: "显示授权通知", exact: true }).click();
+  await restored.getByRole("button", { name: "插件权限", exact: true }).click();
+  check(await page.evaluate(() => window.__ATLAS_TEST__.permissionNotices === 1 && window.__ATLAS_TEST__.permissionOpens === 2 &&
+    window.__ATLAS_TEST__.state.workspace.requests[0].status === "pending" &&
+    !window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request")) &&
+    (await restored.textContent()).includes("尚未发送到模型"),
+    "等待卡片只重显原生授权通知或打开权限页，点击这些按钮不启动任务");
+  await restored.getByRole("button", { name: "取消请求", exact: true }).click();
+  await includes(page, "toast-region", "已取消尚未发送的 API 请求");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__; memory.pushState();
+    const request = { ...structuredClone(memory.state.workspace.requests[0]), status: "pending",
+      apiAuthorization: { configFingerprint: "late-permission-fingerprint" } };
+    memory.emit({ type: "progress", data: { projectId: request.projectId, snapshotId: request.graphSnapshotId, request } });
+  });
+  check((await restored.textContent()).includes("已停止接收") &&
+    await restored.getByRole("button", { name: "显示授权通知", exact: true }).count() === 0 &&
+    !(await restored.textContent()).includes("尚未发送到模型"),
+    "取消等待授权请求后恢复状态或迟到进度都不复活授权入口");
+  await page.evaluate(() => { window.__ATLAS_TEST__.requireApiAuthorization = true; });
+  await page.locator("#ai-question").fill("新的权限等待问题，必须由原生通知继续。");
+  await page.locator("#ai-send").click();
+  await includes(page, "toast-region", "等待网络授权，尚未发送模型请求");
+  const request = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.requests.at(-1)));
+  const card = page.locator('.request-card[data-request-id="' + request.id + '"]');
+  check(request.status === "pending" && Boolean(request.apiAuthorization) &&
+    (await card.textContent()).includes("等待网络授权") &&
+    !(await page.locator("#toast-region").textContent()).includes("AI 请求已提交") &&
+    await page.locator("#ai-question").inputValue() === "新的权限等待问题，必须由原生通知继续。",
+    "permission-required 回复保留问题并显示尚未发送，不能误称请求已提交");
+  const beforeReplay = await page.evaluate(() => window.__ATLAS_TEST__.messages.length);
+  await page.evaluate(() => window.__ATLAS_TEST__.pushState());
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  check(await page.evaluate(() => window.__ATLAS_TEST__.messages.length) === beforeReplay,
+    "等待授权的重复 state 只更新显示，不自动再弹通知或重发 AI");
+  await page.screenshot({ path: screenshots + "/api-permission-light.png", fullPage: true });
+  await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
+  await page.screenshot({ path: screenshots + "/api-permission-dark.png", fullPage: true });
+  await page.evaluate(id => {
+    const memory = window.__ATLAS_TEST__, request = memory.state.workspace.requests.find(request => request.id === id);
+    // 模拟用户在原生通知授权后的宿主进度，页面没有可直接续发的命令。
+    request.status = "streaming"; request.apiAuthorization = null; request.error = null;
+    memory.emit({ type: "progress", data: { projectId: request.projectId, snapshotId: request.graphSnapshotId,
+      request: structuredClone(request), delta: "合成进度：正在解释源码。" } });
+  }, request.id);
+  check((await card.textContent()).includes("正在生成") &&
+    (await card.textContent()).includes("合成进度") &&
+    await card.getByRole("button", { name: "显示授权通知", exact: true }).count() === 0,
+    "原生授权后的宿主 streaming 更新沿用同一请求，移除等待授权入口");
+  await page.evaluate(id => {
+    const memory = window.__ATLAS_TEST__, request = memory.state.workspace.requests.find(request => request.id === id);
+    const analysis = { id: "fixture-authorized-result", requestId: id, kind: request.kind,
+      title: "授权后的合成解读", markdown: "### 源码事实\n\n这是一份**合成结果**。",
+      anchors: structuredClone(request.anchors), graphSnapshotId: request.graphSnapshotId,
+      status: "saved", origin: "compatible-api", createdAt: "2026-12-11T00:01:00Z" };
+    request.status = "completed"; request.resultId = analysis.id;
+    memory.state.workspace.analyses.push(analysis);
+    memory.emit({ type: "progress", data: { projectId: request.projectId, snapshotId: request.graphSnapshotId,
+      request: structuredClone(request), analysis } });
+  }, request.id);
+  check((await card.textContent()).includes("已回写") &&
+    await page.locator("#analysis-list strong").filter({ hasText: "合成结果" }).count() === 1 &&
+    await card.getByRole("button", { name: "显示授权通知", exact: true }).count() === 0,
+    "同一授权请求的完成状态和 Markdown 预览继续正常显示");
+  check(await page.evaluate(() => {
+    const messages = window.__ATLAS_TEST__.messages;
+    return messages.filter(message => message.type === "ai-request").length === 1 &&
+      !messages.some(message => ["continue-api-request", "execute-command"].includes(message.type));
+  }), "前端只发送一次明确发起的 AI 请求，从不伪装原生通知继续命令");
+}
+
+/** 最大化与阅读栏只使用合成节点和内存草稿，不触发宿主窗口模式或原生全屏。 */
+async function verifyCanvasPanel(page) {
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const blank = () => page.locator("#graph-viewport").evaluate(viewport => {
+    const r = viewport.getBoundingClientRect();
+    for (const x of [r.left + 12, r.right - 12, r.left + r.width / 2]) {
+      for (const y of [r.top + 12, r.bottom - 12, r.top + r.height / 2]) {
+        const hit = document.elementFromPoint(x, y);
+        if (hit?.closest("#graph-viewport") && !hit.closest(".graph-node,.graph-edge-hit,button")) return { x, y };
+      }
+    }
+    return null;
+  });
+  const blankClick = async () => {
+    const point = await blank(); assert.ok(point, "合成地图须存在可点空白");
+    await page.mouse.click(point.x, point.y); await settle();
+  };
+  const selectA = async () => {
+    await page.locator("#zoom-fit").click();
+    await page.locator('.graph-node[data-node-id="unrelated-fn"] .node-box').click();
+    await includes(page, "inspector-title", "unrelated_fn"); await settle();
+  };
+  await includes(page, "inspector-title", "unrelated_fn");
+  await page.locator("#format-map").click(); await settle();
+  check(await page.locator("#inspector-pin").getAttribute("aria-pressed") === "false" &&
+    await page.locator(".inspector-header #open-source").count() === 0 &&
+    await page.locator(".source-toolbar #open-source").count() === 1,
+    "阅读栏默认未固定，头部使用固定图标，原打开源码动作保留在源码工具条");
+  await page.locator('[data-inspector="notes"]').click();
+  await page.locator("#related-notes .related-note").filter({ hasText: "A 的已有笔记" }).click();
+  await page.locator("#note-title").fill("面板开合测试草稿");
+  await page.locator("#note-body").fill("最大化、固定、空白关闭不能丢失这段未保存正文。");
+  const savedNotes = await page.evaluate(() => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes));
+  await page.locator("#inspector-splitter").focus(); await page.keyboard.press("ArrowLeft"); await settle();
+  const originalWidth = await page.locator("#inspector").evaluate(node => node.getBoundingClientRect().width);
+  const originalGraphWidth = await page.locator("#graph-viewport").evaluate(node => node.getBoundingClientRect().width);
+  await blankClick();
+  check(await page.locator("#inspector").isHidden() && await page.locator("#inspector-splitter").isHidden() &&
+    await page.locator('.graph-node[data-node-id="unrelated-fn"]').getAttribute("class").then(value => value.includes("selected")) &&
+    await page.locator("#graph-viewport").evaluate(node => node.getBoundingClientRect().width) > originalGraphWidth + originalWidth - 2,
+    "未固定阅读栏仅在画布空白点击后收起，选中节点保留且释放整栏宽度");
+  await selectA();
+  check(await page.locator("#inspector").isVisible() &&
+    Math.abs(await page.locator("#inspector").evaluate(node => node.getBoundingClientRect().width) - originalWidth) < 1 &&
+    await page.locator("#note-title").inputValue() === "面板开合测试草稿" &&
+    await page.locator("#note-body").inputValue() === "最大化、固定、空白关闭不能丢失这段未保存正文。",
+    "再次点同一图节点重新展开阅读栏，宽度、笔记选择和未保存草稿保持");
+  const pan = await blank(); assert.ok(pan);
+  await page.mouse.move(pan.x, pan.y); await page.mouse.down();
+  await page.mouse.move(pan.x + 28, pan.y + 22, { steps: 4 }); await page.mouse.up();
+  check(await page.locator("#inspector").isVisible(), "拖动画布平移不误关阅读栏");
+  await page.locator("#zoom-fit").click();
+  const box = await page.locator('.graph-node[data-node-id="unrelated-fn"] .node-box').boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 18, box.y + box.height / 2 + 15, { steps: 4 }); await page.mouse.up();
+  check(await page.locator("#inspector").isVisible(), "拖动节点不误关阅读栏或切换笔记");
+  await page.locator("#zoom-fit").click();
+  const edgePoint = await page.evaluate(() => {
+    const bounds = document.getElementById("graph-viewport").getBoundingClientRect();
+    for (const path of document.querySelectorAll(".graph-edge-hit")) for (const factor of [.5, .35, .65]) {
+      const point = path.getPointAtLength(path.getTotalLength() * factor);
+      const screen = new DOMPoint(point.x, point.y).matrixTransform(path.getScreenCTM());
+      if (screen.x > bounds.left + 4 && screen.x < bounds.right - 4 && screen.y > bounds.top + 4 && screen.y < bounds.bottom - 4 &&
+        document.elementFromPoint(screen.x, screen.y)?.closest(".graph-edge-hit")) return { x: screen.x, y: screen.y };
+    }
+    return null;
+  });
+  assert.ok(edgePoint, "合成图须有可点击关系线");
+  await page.mouse.click(edgePoint.x, edgePoint.y);
+  check(await page.locator("#inspector").isVisible() && await page.locator(".graph-node.edge-endpoint").count() === 2 &&
+    await page.locator("#note-title").inputValue() === "面板开合测试草稿",
+    "点击关系线仅点亮两端，阅读栏和当前草稿保留");
+  await page.locator("#inspector-pin").click(); await blankClick();
+  check(await page.locator("#inspector").isVisible() &&
+    await page.locator("#inspector-pin").getAttribute("aria-pressed") === "true",
+    "固定后的阅读栏在空白点击时常开");
+  await page.locator("#inspector-pin").click();
+  check(await page.locator("#inspector").isVisible(), "取消固定不立即打断当前阅读");
+  await blankClick(); check(await page.locator("#inspector").isHidden(), "取消固定后下一次空白点击再收起");
+  await selectA(); await page.locator("#inspector-pin").click();
+  await page.locator("#show-candidates").uncheck(); await page.locator("#show-candidates").check();
+  await page.locator("#save-view").click(); await includes(page, "toast-region", "视图与阅读路径已保存");
+  const savedView = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.view));
+  check(savedView.filters.includes("inspector:pinned") &&
+    !savedView.filters.some(value => /inspector:(?:open|closed)|maximized/.test(value)),
+    "筛选更新保留阅读栏固定偏好，保存不写入临时开合或最大化状态");
+  await page.locator("#inspector-pin").click(); await blankClick(); await page.locator("#restore-view").click();
+  check(await page.locator("#inspector").isVisible() &&
+    await page.locator("#inspector-pin").getAttribute("aria-pressed") === "true" &&
+    await page.locator("#note-title").inputValue() === "面板开合测试草稿",
+    "恢复视图恢复固定偏好，同时保留原笔记草稿");
+
+  const measurements = [];
+  for (const [width, height, dark] of [[1360, 900, false], [1360, 900, true], [600, 900, false], [600, 900, true]]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(dark => window.__ATLAS_TEST__.applyTheme({ dark, vars: {} }), dark); await settle();
+    const before = await page.locator("#graph-viewport").evaluate(node => {
+      const r = node.getBoundingClientRect(); return { width: r.width, height: r.height };
+    });
+    await page.locator("#maximize-map").click(); await settle();
+    const after = await page.evaluate(() => {
+      const r = document.getElementById("graph-viewport").getBoundingClientRect();
+      const exit = document.getElementById("maximize-map").getBoundingClientRect();
+      return { width: r.width, height: r.height, x: r.x, y: r.y, bottom: r.bottom,
+        exit: { x: exit.x, right: exit.right, y: exit.y, bottom: exit.bottom },
+        overflow: document.documentElement.scrollWidth > innerWidth, fullscreen: !!document.fullscreenElement };
+    });
+    check(after.width >= width - 2 && after.height > before.height + 50 && !after.overflow && !after.fullscreen &&
+      await page.locator(".app-header").isHidden() && await page.locator(".navigation-row").isHidden() &&
+      await page.locator("#node-sidebar").isHidden() && await page.locator("#inspector").isHidden() &&
+      after.exit.x >= 0 && after.exit.right <= width + 1 && after.exit.bottom < after.bottom &&
+      (await page.locator("#maximize-map").textContent()).includes("退出最大化"),
+      width + (dark ? " 深色" : " 浅色") + "画布最大化占满 Atlas 宽度并增加高度，保留清晰退出且无水平溢出");
+    if (width === 1360 && !dark) {
+      await page.keyboard.press("ControlOrMeta+s");
+      await includes(page, "toast-region", "视图与阅读路径已保存");
+      check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "save-note")),
+        "最大化隐藏笔记后保存快捷键只保存地图，不提交隐藏的笔记草稿");
+    }
+    await page.locator("#zoom-fit").click();
+    check(await page.locator(".app-shell").evaluate(node => node.classList.contains("canvas-maximized")) &&
+      await page.locator("#zoom-fit").getAttribute("aria-label") === "适应地图大小",
+      width + (dark ? " 深色" : " 浅色") + "适应地图与最大化分别工作，适应按钮不退出最大化");
+    await page.screenshot({ path: screenshots + "/canvas-max-" + width + (dark ? "-dark" : "-light") + ".png", fullPage: true });
+    if (dark) {
+      await page.locator("#graph-viewport").focus(); await page.keyboard.press("Escape");
+    } else await page.locator("#maximize-map").click();
+    await settle();
+    check(await page.locator(".app-header").isVisible() && await page.locator("#inspector").isVisible() &&
+      await page.locator("#inspector-pin").getAttribute("aria-pressed") === "true" &&
+      await page.locator("#note-title").inputValue() === "面板开合测试草稿" &&
+      !await page.locator(".app-shell").evaluate(node => node.classList.contains("canvas-maximized")),
+      width + (dark ? " 深色 Escape" : " 浅色按钮") + "退出恢复侧栏、固定状态与未保存草稿");
+    measurements.push({ width, height, dark, before, after });
+  }
+  await page.setViewportSize({ width: 1360, height: 900 }); await settle();
+  check(Math.abs(await page.locator("#inspector").evaluate(node => node.getBoundingClientRect().width) - originalWidth) < 1 &&
+    await page.evaluate(saved => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes) === saved &&
+      !window.__ATLAS_TEST__.messages.some(message => ["save-note", "migrate-note", "set-window-mode"].includes(message.type)), savedNotes),
+    "最大化、窄屏和恢复不修改面板宽度偏好、笔记绑定，也不请求宿主窗口模式");
+  await writeFile(screenshots + "/canvas-panel-measurements.json", JSON.stringify(measurements, null, 2));
+  await page.screenshot({ path: screenshots + "/inspector-pinned-dark.png", fullPage: true });
+}
+
+/** 目录包含两个互不调用的文件，另有同名前缀目录及包内其他文件，用于区分范围语义。 */
+function makePathFocusFixture() {
+  const fixture = makeFocusNotesFixture(), graph = fixture.graph;
+  const paths = { center: "backend/src/domain/center.rs", "center-entry": "backend/src/domain/center.rs",
+    "center-work": "backend/src/domain/center.rs", caller: "tools/caller.rs", "caller-entry": "tools/caller.rs",
+    callee: "shared/callee.rs", "callee-run": "shared/callee.rs", unrelated: "backend-extra/unrelated.rs",
+    "unrelated-fn": "backend-extra/unrelated.rs" };
+  for (const node of graph.nodes) if (paths[node.id]) node.source.path = paths[node.id];
+  for (const note of fixture.workspace.notes) for (const binding of note.bindings) {
+    binding.anchor.path = note.id === "focus-note-a" ? paths["unrelated-fn"] : paths.caller;
+  }
+  for (const [id, path] of [["peer", "backend/src/domain/peer.rs"], ["package-only", "backend/src/other.rs"]]) {
+    const file = structuredClone(graph.nodes.find(node => node.id === "center"));
+    file.id = id; file.name = path.split("/").at(-1); file.qualifiedName = "file_fixture::" + path;
+    file.source.path = path; file.source.symbol = file.qualifiedName; graph.nodes.push(file);
+    graph.edges.push({ id: "contains-" + id, from: "lib", to: id, kind: "contains", confidence: "confirmed",
+      evidence: "合成目录包含", conditions: [] });
+  }
+  fixture.workspace.view.nodePositions = {};
+  fixture.pendingFileFocus = { commandId: "path-first-ready", nodeId: "center", focusMode: "path-relations",
+    projectId: fixture.projectId, snapshotId: graph.snapshotId,
+    analysisScope: { kind: "directory", path: "backend/src/domain", label: "domain" } };
+  return fixture;
+}
+
+/** 与真实宿主一样分别覆盖 ready 回放和匿名 select-node → state；不注入过滤后的图。 */
+async function verifyPathFocus(page) {
+  const ids = () => page.locator(".graph-node").evaluateAll(nodes => nodes.map(node => node.dataset.nodeId));
+  const ackCount = () => page.evaluate(() => window.__ATLAS_TEST__.messages.filter(message => message.type === "file-focus-applied").length);
+  const command = (id, scope, focusMode = "path-relations") => page.evaluate(({ id, scope, focusMode }) => {
+    const memory = window.__ATLAS_TEST__, node = memory.state.graph.nodes.find(node => node.id === "center");
+    const pending = { commandId: id, nodeId: node.id, focusMode, projectId: memory.state.projectId,
+      snapshotId: memory.state.graph.snapshotId, ...(scope ? { analysisScope: scope } : {}) };
+    memory.state.pendingFileFocus = pending; memory.state.fileAnalysisError = null;
+    const packet = structuredClone(memory.state);
+    memory.emit({ requestId: null, type: "select-node", ok: true, data: { ...pending, node: structuredClone(node) } });
+    memory.emit({ requestId: null, type: "state", ok: true, data: packet });
+  }, { id, scope, focusMode });
+  const directory = { kind: "directory", path: "backend/src/domain", label: "domain" };
+  await includes(page, "breadcrumbs", "domain · 目录关系");
+  check(await ackCount() === 1 &&
+    await ids().then(visible => ["center", "peer", "caller", "callee", "dep"].every(id => visible.includes(id)) &&
+      !["center-entry", "center-work", "unrelated", "unrelated-fn", "package-only", "dep-fn"].some(id => visible.includes(id))) &&
+    (await page.locator("#graph-groups").textContent()).includes("当前目录"),
+    "首次 ready 的目录命令显示所有目录内文件及实际上下游，默认折叠符号并排除同名前缀目录");
+  check(await page.evaluate(() => {
+    const matrix = id => document.querySelector('.graph-node[data-node-id="' + id + '"]').transform.baseVal.consolidate().matrix;
+    const a = matrix("center"), b = matrix("peer"); return Math.abs(a.f - b.f) < 1 && a.e !== b.e;
+  }), "目录内同层文件并排布局，不用代表文件的独占顶行遮住关系线");
+  await page.locator('.graph-node[data-node-id="caller"] .node-box').click();
+  await includes(page, "inspector-title", "caller.rs");
+  await page.locator('[data-inspector="notes"]').click();
+  await page.locator("#related-notes .related-note").filter({ hasText: "B 的已有笔记" }).click();
+  await page.locator("#note-body").fill("目录范围内保留 B 的未保存理解。");
+  const savedNotes = await page.evaluate(() => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes));
+  await page.locator("#upstream").click();
+  check(await ids().then(visible => ["center", "peer", "caller"].every(id => visible.includes(id)) &&
+    !["callee", "dep"].some(id => visible.includes(id))) && (await page.locator("#breadcrumbs").textContent()).includes("domain · 目录关系 · 上游"),
+    "点击邻居后的上游筛选继续围绕整个目录，不缩为所选邻居或代表文件");
+  await page.locator("#upstream").click(); await page.locator("#downstream").click();
+  check(await ids().then(visible => ["center", "peer", "callee", "dep"].every(id => visible.includes(id)) && !visible.includes("caller")),
+    "目录下游保留所有中心文件，仅显示被调用和依赖端");
+  await page.locator("#focus-back").click(); await page.locator("#format-map").click();
+  await page.locator("#save-view").click(); await includes(page, "toast-region", "视图与阅读路径已保存");
+  const saved = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.view));
+  check(saved.focusedNode === "center" && saved.filters.includes("scope:path-relations") &&
+    saved.filters.includes("scope-kind:directory") && saved.filters.includes("scope-path:backend%2Fsrc%2Fdomain"),
+    "目录范围以已有 filters 保存路径段及类型，代表文件不替代目录身份");
+  await page.locator("#reset-map").click(); check((await ids()).includes("unrelated"), "重置目录范围回到项目地图");
+  await page.locator("#restore-view").click(); await includes(page, "breadcrumbs", "目录关系");
+  check((await ids()).includes("peer") && !(await ids()).includes("unrelated") &&
+    await page.locator("#note-body").inputValue() === "目录范围内保留 B 的未保存理解。",
+    "恢复保存视图重建完整目录中心并保留邻居笔记草稿");
+  await command("path-live-package", { kind: "package", path: "backend", label: "backend" });
+  check(await ackCount() === 2 && (await page.locator("#breadcrumbs").textContent()).includes("backend · 包关系") &&
+    (await ids()).includes("package-only") && !(await ids()).includes("unrelated") &&
+    (await page.locator("#graph-groups").textContent()).includes("当前包"),
+    "实时 select-node → state 的包命令只确认一次，包范围包含其他源文件而不含同名前缀目录");
+  await page.locator('.graph-node[data-node-id="caller"] .node-box').click();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.pendingFileFocus = { commandId: "path-live-package", nodeId: "center", focusMode: "path-relations",
+      analysisScope: { kind: "package", path: "backend", label: "backend" }, projectId: memory.state.projectId,
+      snapshotId: memory.state.graph.snapshotId };
+    memory.pushState();
+  });
+  check(await ackCount() === 2 && (await page.locator("#inspector-title").textContent()).includes("caller.rs"),
+    "重复包命令状态不覆盖用户后来阅读的邻居，也不重复确认");
+  await command("path-root-package", { kind: "package", path: "", label: "工作区包" });
+  await page.locator("#save-view").click(); await includes(page, "toast-region", "视图与阅读路径已保存");
+  check((await ids()).includes("unrelated") && await page.evaluate(() =>
+    window.__ATLAS_TEST__.state.workspace.view.filters.includes("scope-path:")),
+    "项目根包使用空相对路径仍可表达和保存，覆盖真实工作区源文件");
+  await command("path-file-compatible", null, "file-relations");
+  check((await ids()).includes("center-entry") && !(await ids()).includes("peer") &&
+    (await page.locator("#breadcrumbs").textContent()).includes("文件关系"), "旧文件命令继续只聚焦该文件并展开符号");
+  await page.locator("#focus-back").click();
+  check((await page.locator("#breadcrumbs").textContent()).includes("包关系") && (await ids()).includes("peer"),
+    "从文件聚焦返回可恢复先前包范围");
+  const beforeFailure = { ids: await ids(), title: await page.locator("#inspector-title").textContent(), acks: await ackCount() };
+  const beforeRequests = await page.evaluate(() => window.__ATLAS_TEST__.messages.length);
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.fileAnalysisError = { code: "STALE_SOURCE", message: "合成目录分析失败，保留原地图。" };
+    memory.emit({ requestId: null, type: "analyze-current", ok: false, error: memory.state.fileAnalysisError }); memory.pushState();
+  });
+  check((await page.locator("#banner").textContent()).includes("合成目录分析失败") &&
+    JSON.stringify(await ids()) === JSON.stringify(beforeFailure.ids) &&
+    await page.locator("#inspector-title").textContent() === beforeFailure.title && await ackCount() === beforeFailure.acks &&
+    await page.evaluate(() => window.__ATLAS_TEST__.messages.length) === beforeRequests,
+    "analyze-current 失败直接显示且不重发、不确认、不改变当前范围");
+  await command("path-success-clear-error", directory);
+  check(await page.locator("#banner").isHidden(), "新的成功目录请求清除旧范围错误");
+  await page.locator("#zoom-fit").click();
+  await page.screenshot({ path: screenshots + "/path-relations-light.png", fullPage: true });
+  await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
+  await page.screenshot({ path: screenshots + "/path-relations-dark.png", fullPage: true });
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, removed = new Set(["center", "center-entry", "center-work"]);
+    memory.state.graph.nodes = memory.state.graph.nodes.filter(node => !removed.has(node.id));
+    memory.state.graph.edges = memory.state.graph.edges.filter(edge => !removed.has(edge.from) && !removed.has(edge.to));
+    memory.state.graph.snapshotId = "path-snapshot-without-representative"; memory.pushState();
+  });
+  check((await ids()).includes("peer") && !(await ids()).includes("unrelated") &&
+    (await page.locator("#breadcrumbs").textContent()).includes("目录关系") && !(await page.locator("#upstream").isDisabled()),
+    "新快照丢失原代表文件时仍保留路径范围并可切换方向，不退回全图");
+  await page.locator("#upstream").click(); check((await ids()).includes("peer"), "替代代表文件继续支持整个范围的方向筛选");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.graph.nodes = memory.state.graph.nodes.filter(node => node.id !== "peer");
+    memory.state.graph.edges = memory.state.graph.edges.filter(edge => edge.from !== "peer" && edge.to !== "peer");
+    memory.state.graph.snapshotId = "path-snapshot-empty-scope"; memory.pushState();
+  });
+  check((await ids()).length === 0 && (await page.locator("#breadcrumbs").textContent()).includes("目录关系") &&
+    await page.locator("#graph-empty").isVisible(), "目录在新快照中为空时明确显示空范围，不误显示整个项目");
+  check(await page.evaluate(saved => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes) === saved &&
+    !window.__ATLAS_TEST__.messages.some(message => ["save-note", "migrate-note"].includes(message.type)), savedNotes),
+    "目录、包和文件范围切换全过程不修改笔记来源版本");
+}
+
+/** 可选读取后端临时导出的真实状态；浏览器仍只连接内存宿主，不写真实项目。 */
+async function verifyRealEntry(page) {
+  const initial = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.initialFileFocus));
+  assert.ok(initial?.nodeId, "真实状态需要保留 pendingFileFocus");
+  await page.waitForFunction(id => document.querySelector('.graph-node.selected[data-node-id="' + id + '"]'), initial.nodeId);
+  const report = await page.evaluate(initial => {
+    const memory = window.__ATLAS_TEST__, graph = memory.state.graph;
+    const visibleNodes = [...document.querySelectorAll(".graph-node")].map(node => node.dataset.nodeId);
+    const edges = [...document.querySelectorAll(".graph-edge")].map(edge => ({
+      id: edge.dataset.edgeId, call: edge.classList.contains("edge-call"), projected: edge.classList.contains("projected")
+    }));
+    const nodeIds = new Set(graph.nodes.map(node => node.id)), edgeIds = new Set(graph.edges.map(edge => edge.id));
+    return { file: graph.nodes.find(node => node.id === initial.nodeId)?.source?.path,
+      totalNodes: graph.nodes.length, totalEdges: graph.edges.length, visibleNodes: visibleNodes.length,
+      visibleEdges: edges.length, visibleCalls: edges.filter(edge => edge.call).length,
+      firstCall: edges.find(edge => edge.call)?.id,
+      allNodesReal: visibleNodes.every(id => nodeIds.has(id)),
+      allEdgesReal: edges.every(edge => edgeIds.has(edge.id)),
+      exactSelected: document.querySelector(".graph-node.selected")?.dataset.nodeId === initial.nodeId,
+      ackCount: memory.messages.filter(message => message.type === "file-focus-applied" && message.payload.commandId === initial.commandId).length,
+      pendingCleared: memory.state.pendingFileFocus === null,
+      breadcrumbs: document.getElementById("breadcrumbs").textContent };
+  }, initial);
+  check(report.allNodesReal && report.allEdgesReal && report.exactSelected && report.ackCount === 1 && report.pendingCleared &&
+    report.visibleNodes < report.totalNodes && report.breadcrumbs.includes("关系"),
+    "真实源码状态经 ready 回放显示所选起点的局部关系，节点与边均能追溯到后端完整图");
+  check(report.visibleCalls > 0, "真实源码局部图实际绘出函数调用边，不只有文件包含关系");
+  check(await page.locator("#open-source").isEnabled(), "真实独立 crate 的项目内文件允许请求编辑器定位");
+  await page.locator("#open-source").click();
+  check(await page.evaluate(initial => window.__ATLAS_TEST__.messages.some(message => message.type === "open-source" &&
+    message.payload.nodeId === initial.nodeId && message.payload.projectId === initial.projectId &&
+    message.payload.expectedSnapshotId === initial.snapshotId), initial),
+    "打开源码请求绑定真实节点、项目和快照；内存宿主不冒充原生编辑器已打开");
+  await page.locator('[data-edge-hit="' + report.firstCall + '"]').focus(); await page.keyboard.press("Enter");
+  const endpoints = await page.evaluate(id => {
+    const graph = window.__ATLAS_TEST__.state.graph, edge = graph.edges.find(edge => edge.id === id);
+    const parents = new Map(graph.nodes.filter(node => node.parentId).map(node => [node.id, node.parentId]));
+    for (const entry of graph.edges) if (entry.kind === "contains" && !parents.has(entry.to)) parents.set(entry.to, entry.from);
+    const family = id => {
+      const result = new Set();
+      while (id && !result.has(id)) { result.add(id); id = parents.get(id); }
+      return result;
+    };
+    const from = family(edge.from), to = family(edge.to);
+    const visible = [...document.querySelectorAll(".graph-node.edge-endpoint")].map(node => node.dataset.nodeId);
+    return { visible, from: edge.from, to: edge.to,
+      correct: visible.length === 2 && visible.some(id => from.has(id)) && visible.some(id => to.has(id)) };
+  }, report.firstCall);
+  check(endpoints.correct, "真实调用边选中后点亮其源/目标或对应折叠祖先，不连到伪造节点");
+  await page.locator("#zoom-fit").click();
+  await page.screenshot({ path: screenshots + "/real-entry-light.png", fullPage: true });
+  await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
+  await page.locator("#maximize-map").click(); await page.locator("#zoom-fit").click();
+  await page.screenshot({ path: screenshots + "/real-entry-max-dark.png", fullPage: true });
+  check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message =>
+    ["refresh", "save-note", "migrate-note", "save-view", "ai-request"].includes(message.type))),
+    "真实源码浏览器验证仅消费临时状态，不重新分析、不保存项目或调用模型");
+  await writeFile(screenshots + "/real-entry-result.json", JSON.stringify({ ...report, endpoints }, null, 2));
+}
+
 /** 只回归一次跨焦点笔记恢复；不写入笔记、不改版本绑定，也不执行其他浏览器套件。 */
 async function verifyFocusNotes(page) {
   await includes(page, "inspector-title", "unrelated_fn");
@@ -403,6 +857,327 @@ async function verifyFocusNotes(page) {
     !window.__ATLAS_TEST__.messages.some(message => ["save-note", "migrate-note"].includes(message.type)), savedNotes),
     "焦点往返未提交笔记，A/B 原始修订、完整锚点与历史绑定保持不变");
   await page.screenshot({ path: screenshots + "/focus-back-note-b-draft.png", fullPage: true });
+}
+
+/** 文件命令必须能等待新图；旧图刻意不含中心文件，复用已有 A/B 笔记夹具检查草稿。 */
+function makeFileCommandFixture() {
+  const fixture = makeFocusNotesFixture(), removed = new Set(["center", "center-entry", "center-work"]);
+  fixture.graph.nodes = fixture.graph.nodes.filter(node => !removed.has(node.id));
+  fixture.graph.edges = fixture.graph.edges.filter(edge => !removed.has(edge.from) && !removed.has(edge.to));
+  fixture.graph.coverage.filesDiscovered = 4; fixture.graph.coverage.filesAnalyzed = 3;
+  fixture.fileAnalysisError = null;
+  return fixture;
+}
+
+/** 仅验证宿主文件命令的真实消息顺序与失败回放，不执行旧的文件地图交互套件。 */
+async function verifyFileCommandFlow(page) {
+  const nextGraph = makeFocusNotesFixture().graph;
+  nextGraph.snapshotId = "file-command-snapshot-b";
+  const ackCount = () => page.evaluate(() => window.__ATLAS_TEST__.messages.filter(message =>
+    message.type === "file-focus-applied").length);
+  const visibleState = () => page.evaluate(() => ({
+    nodes: [...document.querySelectorAll(".graph-node")].map(node => node.dataset.nodeId),
+    title: document.getElementById("inspector-title").textContent,
+    breadcrumbs: document.getElementById("breadcrumbs").textContent,
+    noteTitle: document.getElementById("note-title").value,
+    noteBody: document.getElementById("note-body").value,
+    dirty: document.getElementById("note-dirty").textContent
+  }));
+  const focus = async commandId => page.evaluate(commandId => {
+    const memory = window.__ATLAS_TEST__, graph = memory.state.graph;
+    const node = graph.nodes.find(node => node.id === "center");
+    const pending = { commandId, nodeId: node.id, focusMode: "file-relations",
+      projectId: memory.state.projectId, snapshotId: graph.snapshotId };
+    memory.state.fileAnalysisError = null; memory.state.pendingFileFocus = pending;
+    // 在收到前端 ACK 之前，真实宿主已构造随后发送的 state；必须保留同一 pending。
+    const statePacket = structuredClone(memory.state);
+    memory.emit({ requestId: null, type: "select-node", ok: true, data: {
+      ...pending, node: structuredClone(node), notes: [], analyses: [],
+      source: { text: node.source.excerpt, path: node.source.path, range: node.source.range,
+        available: true, historical: false }
+    } });
+    memory.emit({ requestId: null, type: "state", ok: true, data: statePacket });
+  }, commandId);
+  const waitFocused = () => page.waitForFunction(() =>
+    document.getElementById("breadcrumbs").textContent.includes("center.rs") &&
+    document.getElementById("inspector-title").textContent.includes("center.rs") &&
+    !!document.querySelector('.graph-node[data-node-id="center-entry"]'));
+
+  await includes(page, "inspector-title", "unrelated_fn");
+  await page.locator('[data-inspector="notes"]').click();
+  await page.locator("#related-notes .related-note").filter({ hasText: "A 的已有笔记" }).click();
+  await page.locator("#note-title").fill("文件命令前的 A 草稿");
+  await page.locator("#note-body").fill("A 的未保存正文，文件分析失败或切换不能丢失。");
+  const savedNotes = await page.evaluate(() => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes));
+  const beforeDeferred = await visibleState();
+  await page.evaluate(graph => {
+    const memory = window.__ATLAS_TEST__, node = graph.nodes.find(node => node.id === "center");
+    memory.nextFileGraph = graph;
+    memory.state.pendingFileFocus = { commandId: "file-command-deferred", nodeId: node.id,
+      focusMode: "file-relations", projectId: memory.state.projectId, snapshotId: graph.snapshotId };
+    memory.emit({ requestId: null, type: "select-node", ok: true, data: {
+      ...memory.state.pendingFileFocus, node: structuredClone(node), notes: [], analyses: [],
+      source: { text: node.source.excerpt, path: node.source.path, range: node.source.range,
+        available: true, historical: false }
+    } });
+  }, nextGraph);
+  check(JSON.stringify(await visibleState()) === JSON.stringify(beforeDeferred) && await ackCount() === 0,
+    "新快照的文件通知先到时等待对应图，不误选旧节点、不改草稿，也不提前确认");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.graph = memory.nextFileGraph; memory.pushState();
+  });
+  await waitFocused();
+  check(await ackCount() === 1 && await page.locator('.graph-node[data-node-id="unrelated"]').count() === 0 &&
+    await page.locator('.graph-node[data-node-id="caller"]').count() === 1 &&
+    await page.locator('.graph-node[data-node-id="callee"]').count() === 1,
+    "后续新图 state 到达才应用文件起点及上下游，只确认一次");
+  await page.locator("#focus-back").click();
+  await includes(page, "inspector-title", "unrelated_fn");
+  await page.locator('[data-inspector="notes"]').click();
+  check(await page.locator("#note-title").inputValue() === "文件命令前的 A 草稿" &&
+    await page.locator("#note-body").inputValue() === "A 的未保存正文，文件分析失败或切换不能丢失。",
+    "新快照文件聚焦返回后仍保留原节点的未保存草稿");
+
+  await focus("file-command-live");
+  await waitFocused();
+  check(await ackCount() === 2, "已打开页面收到 select-node 紧接 state 时，同一文件命令只确认一次");
+  await page.locator('.graph-node[data-node-id="caller"] .node-box').click();
+  await includes(page, "inspector-title", "caller.rs");
+  await page.locator('[data-inspector="notes"]').click();
+  await page.locator("#related-notes .related-note").filter({ hasText: "B 的已有笔记" }).click();
+  await page.locator("#note-title").fill("失败前的 B 草稿");
+  await page.locator("#note-body").fill("B 的未保存正文，仍绑定 caller.rs。");
+  const beforeFailure = await visibleState();
+  const requestsBeforeFailure = await page.evaluate(() => window.__ATLAS_TEST__.messages.length);
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    const error = { code: "NODE_NOT_FOUND", message: "所选文件未进入分析图，请检查文件排除规则和分析上限。" };
+    memory.state.fileAnalysisError = error;
+    memory.emit({ requestId: null, type: "analyze-file", ok: false, data: null, error });
+    memory.pushState();
+  });
+  await includes(page, "banner-text", "[NODE_NOT_FOUND]");
+  check(await page.locator("#banner").isVisible() &&
+    JSON.stringify(await visibleState()) === JSON.stringify(beforeFailure) && await ackCount() === 2 &&
+    await page.evaluate(() => window.__ATLAS_TEST__.messages.length) === requestsBeforeFailure,
+    "匿名文件命令失败直接显示原因，随后 state 保持提示，不改范围、选中节点或未保存草稿");
+
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    const error = { code: "STALE_SOURCE", message: "本次文件分析期间源码再次变化，请手动重新分析该文件。" };
+    memory.state.fileAnalysisError = error;
+    memory.emit({ requestId: null, type: "analyze-editor-file", ok: false, data: null, error });
+  });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const staleFileVisible = (await page.locator("#banner-text").textContent()).includes("[STALE_SOURCE]");
+  if (!staleFileVisible) await page.screenshot({ path: screenshots + "/file-command-stale-red.png", fullPage: true });
+  check(staleFileVisible && JSON.stringify(await visibleState()) === JSON.stringify(beforeFailure) &&
+    await page.evaluate(() => window.__ATLAS_TEST__.messages.length) === requestsBeforeFailure,
+    "正文文件命令的 STALE_SOURCE 保留失败原因，不自动重发分析或形成恢复循环");
+  await page.screenshot({ path: screenshots + "/file-command-error.png", fullPage: true });
+
+  await focus("file-command-recovered");
+  await waitFocused();
+  check(await page.locator("#banner").isHidden() && await ackCount() === 3,
+    "新的文件分析成功后，清除本文件分析错误并应用新的起点");
+  await page.locator('.graph-node[data-node-id="caller"] .node-box').click();
+  await includes(page, "inspector-title", "caller.rs");
+  await page.locator('[data-inspector="notes"]').click();
+  check(await page.locator("#note-title").inputValue() === "失败前的 B 草稿" &&
+    await page.locator("#note-body").inputValue() === "B 的未保存正文，仍绑定 caller.rs。" &&
+    await page.evaluate(saved => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes) === saved &&
+      !window.__ATLAS_TEST__.messages.some(message => ["save-note", "migrate-note"].includes(message.type)), savedNotes),
+    "命令失败与重试均不提交笔记，已保存版本绑定和未保存草稿保持不变");
+
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.emit({ requestId: null, type: "open-source", ok: false, data: null,
+      error: { code: "SOURCE_OPEN_FAILED", message: "其它操作失败，请保留此提示。" } });
+    memory.state.fileAnalysisError = null; memory.pushState();
+  });
+  check(await page.locator("#banner").isVisible() &&
+    (await page.locator("#banner-text").textContent()).includes("[SOURCE_OPEN_FAILED]"),
+    "fileAnalysisError 为空时仅清自己的提示，不抹除其它操作错误");
+  await verifyFileCommandReadyError();
+  await verifySourceScroll(page);
+  await verifyNodeTypeColors(page);
+}
+
+/** 类型色随这轮浅深截图检查；图形、中文标签和导航图标应保持同一种语义颜色。 */
+async function verifyNodeTypeColors(page) {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, graph = memory.state.graph;
+    const names = { module: "events", struct: "EventRecord", enum: "EventKind", trait: "EventHandler",
+      impl: "impl_EventHandler", method: "dispatch_event", macro: "emit_event", constant: "MAX_EVENTS" };
+    const base = graph.nodes.find(node => node.id === "center-work");
+    for (const [kind, name] of Object.entries(names)) {
+      const node = { ...structuredClone(base), id: "color-" + kind, name, kind, parentId: "center",
+        qualifiedName: "file_fixture::" + name, signature: "", documentation: "", summary: "" };
+      node.source.kind = kind; node.source.symbol = node.qualifiedName; node.source.excerpt = "// 合成类型配色夹具\n";
+      graph.nodes.push(node);
+      graph.edges.push({ id: "contains-" + node.id, from: "center", to: node.id, kind: "contains",
+        confidence: "confirmed", evidence: "合成类型声明", conditions: [] });
+    }
+    graph.snapshotId = "node-type-color-snapshot";
+    const node = graph.nodes.find(node => node.id === "center");
+    const focus = { commandId: "color-file-command", nodeId: node.id, focusMode: "file-relations",
+      projectId: memory.state.projectId, snapshotId: graph.snapshotId };
+    memory.state.pendingFileFocus = focus; memory.state.fileAnalysisError = null;
+    const packet = structuredClone(memory.state);
+    memory.emit({ requestId: null, type: "select-node", ok: true, data: { ...focus, node: structuredClone(node) } });
+    memory.emit({ requestId: null, type: "state", ok: true, data: packet });
+  });
+  await page.locator('.graph-node[data-node-id="color-enum"]').waitFor();
+  const results = [];
+  for (const dark of [false, true]) {
+    const theme = dark ? "dark" : "light";
+    await page.evaluate(dark => window.__ATLAS_TEST__.applyTheme({ dark, vars: {} }), dark);
+    await page.locator("#zoom-fit").click();
+    const colors = await page.evaluate(() => {
+      const ids = ["center", "center-entry", "color-module", "color-struct", "color-enum", "color-trait",
+        "color-impl", "color-method", "color-macro", "color-constant"];
+      const rgb = value => value.match(/[\d.]+/g).slice(0, 3).map(Number);
+      const luminance = value => rgb(value).map(v => v / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
+        .reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0);
+      const contrast = (a, b) => (Math.max(luminance(a), luminance(b)) + .05) / (Math.min(luminance(a), luminance(b)) + .05);
+      return ids.map(id => {
+        const graph = document.querySelector('.graph-node[data-node-id="' + id + '"]');
+        const row = document.querySelector('.node-item[data-node-id="' + id + '"]');
+        const fill = getComputedStyle(graph.querySelector(".node-type")).fill;
+        const background = getComputedStyle(graph.querySelector(".node-box")).fill;
+        return { id, kind: graph.dataset.nodeKind, label: graph.querySelector(".node-type").textContent,
+          fill, navigation: getComputedStyle(row.querySelector(".node-type")).color,
+          icon: getComputedStyle(row.querySelector(".node-kind-icon")).color, background,
+          accent: getComputedStyle(graph.querySelector(".node-accent")).fill, contrast: contrast(fill, background) };
+      });
+    });
+    results.push({ theme, colors });
+    check(colors.every(item => item.label && item.fill === item.navigation && item.fill === item.icon &&
+      item.fill === item.accent && item.contrast >= 4.5) &&
+      new Set(colors.slice(0, 7).map(item => item.fill)).size === 7,
+      theme + " 图节点类型、导航标签与图标配色一致，主要类型可区分并保留选中对比");
+    await page.screenshot({ path: screenshots + "/node-type-colors-" + theme + ".png", fullPage: true });
+  }
+  await writeFile(screenshots + "/node-type-colors.json", JSON.stringify(results, null, 2));
+}
+
+/** 长短源码混排后实际横滚，检查行号遮挡、整行底色以及折行；不只比较 CSS 字符串。 */
+async function verifySourceScroll(page) {
+  await page.locator("#banner-dismiss").click();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, node = memory.state.graph.nodes.find(node => node.id === "caller");
+    const lines = Array.from({ length: 90 }, (_, i) => "// 合成源码行 " + (i + 1));
+    lines[25] = 'const LONG_REFERENCE: &str = "' + "very_long_dependency_path::".repeat(32) + '";';
+    lines[48] = '    let selected_event = format!("' + "event_payload_".repeat(38) + '");';
+    lines[49] = "    dispatch_event();";
+    lines[50] = "";
+    lines[71] = "}";
+    const range = { start: { line: 48, character: 0 }, end: { line: 71, character: 1 } };
+    memory.emit({ requestId: null, type: "select-node", ok: true, data: {
+      projectId: memory.state.projectId, node: structuredClone(node), notes: [], analyses: [],
+      source: { text: lines.join("\n"), path: node.source.path, range, available: true, historical: false }
+    } });
+  });
+  await page.locator("#source-code .code-line.active").first().waitFor();
+  const measure = () => page.locator("#source-code").evaluate(scroller => {
+    const active = scroller.querySelector(".code-line.active"), gutter = active.querySelector(".line-number");
+    const rows = [...scroller.querySelectorAll(".code-line")], box = scroller.getBoundingClientRect();
+    const rowBox = active.getBoundingClientRect(), gutterBox = gutter.getBoundingClientRect();
+    const color = value => {
+      const canvas = document.createElement("canvas"); canvas.width = canvas.height = 1;
+      const ctx = canvas.getContext("2d"); ctx.fillStyle = value; ctx.fillRect(0, 0, 1, 1);
+      return [...ctx.getImageData(0, 0, 1, 1).data];
+    };
+    const gs = getComputedStyle(gutter), as = getComputedStyle(active);
+    return { clientWidth: scroller.clientWidth, scrollWidth: scroller.scrollWidth, scrollLeft: scroller.scrollLeft,
+      rowWidths: rows.map(row => row.getBoundingClientRect().width),
+      activeRows: rows.filter(row => row.classList.contains("active")).length,
+      lineHeight: Number.parseFloat(getComputedStyle(scroller).lineHeight), activeHeight: rowBox.height,
+      gutterOffset: gutterBox.left - box.left, opacity: Number(gs.opacity), position: gs.position, zIndex: gs.zIndex,
+      gutterBackground: color(gs.backgroundColor), activeBackground: color(as.backgroundColor), gutterColor: color(gs.color),
+      gutterHit: document.elementFromPoint(gutterBox.left + 6, Math.max(box.top + 10, gutterBox.top + 10)) === gutter,
+      pageOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 };
+  });
+  const measurements = [];
+  for (const dark of [false, true]) {
+    const theme = dark ? "dark" : "light";
+    await page.evaluate(dark => window.__ATLAS_TEST__.applyTheme({ dark, vars: {} }), dark);
+    if (await page.locator("#source-wrap").getAttribute("aria-pressed") === "true") await page.locator("#source-wrap").click();
+    await page.locator("#source-code").evaluate(scroller => {
+      const active = scroller.querySelector(".code-line.active");
+      scroller.scrollTop += active.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
+      scroller.scrollLeft = 320;
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const nowrap = await measure(); measurements.push({ theme, mode: "nowrap", ...nowrap });
+    await page.locator("#source-code").screenshot({ path: screenshots + "/source-scroll-" + theme + ".png" });
+    check(nowrap.scrollLeft > 250 && nowrap.scrollWidth > nowrap.clientWidth * 2 && nowrap.opacity === 1 &&
+      nowrap.position === "sticky" && Number(nowrap.zIndex) >= 1 && nowrap.gutterBackground[3] === 255 &&
+      nowrap.gutterOffset >= 0 && nowrap.gutterOffset <= 2 && nowrap.gutterHit,
+      theme + " 横滚后行号保持贴左，使用不透明背景遮挡下方源码");
+    check(nowrap.rowWidths.every(width => Math.abs(width - nowrap.scrollWidth) <= 2) &&
+      nowrap.activeRows === 24 && nowrap.activeBackground[3] === 255 && !nowrap.pageOverflow,
+      theme + " 长行、短行和空白选中行共用完整内容宽度，滚动后底色不截断");
+
+    await page.locator("#source-wrap").click();
+    await page.locator("#source-code").evaluate(scroller => {
+      const active = scroller.querySelector(".code-line.active");
+      scroller.scrollTop += active.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
+    });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const wrapped = await measure(); measurements.push({ theme, mode: "wrap", ...wrapped });
+    check(wrapped.scrollWidth <= wrapped.clientWidth + 1 &&
+      wrapped.rowWidths.every(width => Math.abs(width - wrapped.clientWidth) <= 2) &&
+      wrapped.activeHeight > wrapped.lineHeight * 2 && !wrapped.pageOverflow,
+      theme + " 开启换行后长行在预览宽度内折行，整行底色和行号仍完整");
+    await page.locator("#source-code").screenshot({ path: screenshots + "/source-wrap-" + theme + ".png" });
+  }
+  await writeFile(screenshots + "/source-scroll-measurements.json", JSON.stringify(measurements, null, 2));
+}
+
+/** 首次 ready 必须重放命令错误；不依赖 iframe 创建前可能已经丢失的即时通知。 */
+async function verifyFileCommandReadyError() {
+  const fixture = makeFileCommandFixture();
+  fixture.fileAnalysisError = { code: "FILE_ANALYSIS_LIMIT", message: "所选文件超过分析上限，尚未生成该文件关系图。" };
+  const page = await createPage();
+  await page.addInitScript(fixture => {
+    const memory = { state: fixture, messages: [], callbacks: [] };
+    const emit = message => memory.callbacks.forEach(callback => callback(JSON.stringify(message)));
+    memory.pushState = () => emit({ requestId: null, type: "state", ok: true, data: structuredClone(memory.state) });
+    window.__ATLAS_FILE_ERROR__ = memory;
+    window.openidea = {
+      theme: { dark: false, vars: {} }, onThemeChange() {}, onMessage(callback) { memory.callbacks.push(callback); },
+      postMessage(raw) {
+        const message = JSON.parse(raw); memory.messages.push(message);
+        let data = {};
+        if (["ready", "refresh"].includes(message.type)) data = structuredClone(memory.state);
+        else if (message.type === "select-node") {
+          const node = memory.state.graph.nodes.find(node => node.id === message.payload.nodeId);
+          data = { node, projectId: fixture.projectId, notes: memory.state.workspace.notes, analyses: [],
+            source: { text: node.source?.excerpt || "", path: node.source?.path || "",
+              range: node.source?.range, available: Boolean(node.source), historical: false } };
+        }
+        queueMicrotask(() => emit({ requestId: message.requestId, type: message.type, ok: true, data }));
+      }
+    };
+  }, fixture);
+  await page.goto(origin);
+  await includes(page, "inspector-title", "unrelated_fn");
+  check(await page.locator("#banner").isVisible() &&
+    (await page.locator("#banner-text").textContent()).includes("[FILE_ANALYSIS_LIMIT]") &&
+    !(await page.locator("#breadcrumbs").textContent()).includes("center.rs") &&
+    await page.evaluate(() => !window.__ATLAS_FILE_ERROR__.messages.some(message =>
+      ["file-focus-applied", "open-source", "refresh"].includes(message.type))),
+    "首次 ready 回放文件失败原因，通用就绪清理不能吞掉错误，也不伪造文件聚焦成功");
+  await page.screenshot({ path: screenshots + "/file-command-ready-error.png", fullPage: true });
+  await page.evaluate(() => {
+    window.__ATLAS_FILE_ERROR__.state.fileAnalysisError = null;
+    window.__ATLAS_FILE_ERROR__.pushState();
+  });
+  check(await page.locator("#banner").isHidden(), "后续状态显式清空文件错误时移除该错误提示");
+  await page.close();
 }
 
 /** 紧凑布局使用同一文件关系夹具，并保留真实阅读中会出现的完整来源信息。 */
@@ -830,7 +1605,7 @@ try {
   const page = await createPage();
   await page.addInitScript(fixture => {
     const memory = {
-      state: fixture, messages: [], callbacks: [], holdNote: false, holdSelect: false, pendingNotes: [], pendingSelect: [],
+      state: fixture, initialFileFocus: structuredClone(fixture.pendingFileFocus || null), permissionOpens: 0, permissionNotices: 0, messages: [], callbacks: [], holdNote: false, holdSelect: false, pendingNotes: [], pendingSelect: [],
       failNext: null, staleNext: null, stalePreviewNext: false, windowError: null, resultFiles: {}, nextResultCheck: null, exports: [], imported: [], secretSet: false, dialogs: 0, transfers: new Map()
     };
     const copy = value => structuredClone(value);
@@ -956,13 +1731,20 @@ try {
             else respond(message, { projectId: payload.projectId, mode: payload.mode, status: "requested",
               message: payload.mode === "window" ? "已请求宿主打开独立窗口。" : "已请求宿主停靠窗口。" });
             break;
+          case "open-plugin-permissions": memory.permissionOpens++; respond(message, { status: "requested" }); break;
+          case "show-api-authorization-notice": memory.permissionNotices++; respond(message, { status: "requested" }); break;
           case "ai-request": {
             const request = { id: "fixture-ai-" + memory.state.workspace.requests.length, projectId: memory.state.workspace.config.projectId,
               kind: payload.kind, question: payload.question, graphSnapshotId: memory.state.graph.snapshotId,
               anchors: payload.nodeIds.map(id => memory.state.graph.nodes.find(n => n.id === id).source),
               status: "handed-off", createdAt: payload.createdAt, resultId: null, error: null };
+            if (memory.requireApiAuthorization) {
+              request.status = "pending"; request.apiAuthorization = { configFingerprint: "fixture-new-permission-fingerprint" };
+              request.error = "需要为此 API 域名授权。";
+            }
             memory.state.workspace.requests.push(request);
-            respond(message, { request, projectId: request.projectId, snapshotId: request.graphSnapshotId, delivery: "host-prefill" });
+            respond(message, { request, projectId: request.projectId, snapshotId: request.graphSnapshotId,
+              delivery: memory.requireApiAuthorization ? "permission-required" : "host-prefill" });
             break;
           }
           case "ai-import-result": case "ai-check-result": {
@@ -986,7 +1768,7 @@ try {
           }
           case "ai-cancel": {
             const request = memory.state.workspace.requests.find(r => r.id === payload.requestId);
-            request.status = "cancelled"; respond(message, { request }); break;
+            request.status = "cancelled"; request.apiAuthorization = null; request.error = null; respond(message, { request }); break;
           }
           case "export": respond(message, { filename: "atlas-fixture-export.json", content: JSON.stringify(memory.state.workspace) }); break;
           case "import": memory.imported.push(payload.bundle); memory.state.workspace.revision++; stateResponse(message); break;
@@ -997,15 +1779,31 @@ try {
       saveFile: async data => { memory.exports.push(data); return "/test/export.json"; },
       openFile: async () => ({ name: "fixture-export.json", data: new TextEncoder().encode(memory.importFileContent || JSON.stringify(memory.state.workspace)) })
     };
-  }, process.env.ATLAS_UI_ONLY?.startsWith("compact-") ? makeCompactLayoutFixture() :
-    process.env.ATLAS_UI_ONLY === "focus-notes" ? makeFocusNotesFixture() :
+  }, process.env.ATLAS_UI_ONLY === "real-entry" ? JSON.parse(await readFile(process.env.ATLAS_UI_STATE, "utf8")) :
+    process.env.ATLAS_UI_ONLY?.startsWith("compact-") ? makeCompactLayoutFixture() :
+    process.env.ATLAS_UI_ONLY === "api-permissions" ? makeApiPermissionFixture() :
+    process.env.ATLAS_UI_ONLY === "path-focus" ? makePathFocusFixture() :
+    ["focus-notes", "canvas-panel"].includes(process.env.ATLAS_UI_ONLY) ? makeFocusNotesFixture() :
+    process.env.ATLAS_UI_ONLY === "file-command" ? makeFileCommandFixture() :
     process.env.ATLAS_UI_ONLY === "file-focus" ? makeFileFocusFixture() : makeFixture());
   await page.goto(origin);
-  await includes(page, "project-name", "atlas-ui-fixture");
-  if (process.env.ATLAS_UI_ONLY === "markdown") {
+  if (process.env.ATLAS_UI_ONLY === "real-entry") {
+    await page.waitForFunction(() => document.getElementById("project-name").textContent === window.__ATLAS_TEST__.state.graph.project.name);
+  } else await includes(page, "project-name", "atlas-ui-fixture");
+  if (process.env.ATLAS_UI_ONLY === "real-entry") {
+    await verifyRealEntry(page);
+  } else if (process.env.ATLAS_UI_ONLY === "markdown") {
     await verifyMarkdownPreview(page);
+  } else if (process.env.ATLAS_UI_ONLY === "api-permissions") {
+    await verifyApiPermissions(page);
+  } else if (process.env.ATLAS_UI_ONLY === "canvas-panel") {
+    await verifyCanvasPanel(page);
+  } else if (process.env.ATLAS_UI_ONLY === "path-focus") {
+    await verifyPathFocus(page);
   } else if (process.env.ATLAS_UI_ONLY === "focus-notes") {
     await verifyFocusNotes(page);
+  } else if (process.env.ATLAS_UI_ONLY === "file-command") {
+    await verifyFileCommandFlow(page);
   } else if (process.env.ATLAS_UI_ONLY === "file-focus") {
     await verifyFileFocus(page);
   } else if (process.env.ATLAS_UI_ONLY === "compact-layout" || process.env.ATLAS_UI_ONLY === "compact-baseline") {

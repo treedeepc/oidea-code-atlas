@@ -83,7 +83,9 @@ export function draggedNodePosition(point, offset, view) {
     y: clamp(location.y - offset.y, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT) };
 }
 export function canOpenSource(node) {
-  return Boolean(node && !node.external && node.source?.package?.workspace === true && text(node.source.path).trim());
+  // Cargo workspace 成员与 IDE 项目内源码不是同一概念：仓库可把独立 crate 放在 backend/。
+  // 原生打开以分析器的 external 边界判断，后端仍校验当前项目路径、快照和源码指纹。
+  return Boolean(node && !node.external && text(node.source?.path).trim());
 }
 
 export function text(value) { return value == null ? "" : String(value); }
@@ -301,7 +303,7 @@ export function findNode(graph, query) {
  * contains 仅恢复显示层级，不参与上下游遍历，避免经包/项目祖先扩散到整棵树。
  */
 function visibleFileRelations(graph, view, options, index, centerId) {
-  const center = index.nodes.get(centerId);
+  const center = index.nodes.get(centerId), pathScope = options.scopeMode === "path-relations" ? options.analysisScope : null;
   if (center?.kind !== "file" || !center.source?.path) return null;
   const physicalPath = value => {
     const path = normalizedPath(value);
@@ -316,8 +318,9 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   const ownPackage = packageKey(center), ownPath = physicalPath(center.source.path);
   // 一个物理文件可被多个 target / module 上下文编译；真实 ID 保留，不能按文件名合并。
   const seeds = new Set([...index.nodes.values()].filter(node =>
-    !["project", "package", "target"].includes(node.kind) && node.source?.path &&
-    packageKey(node) === ownPackage && physicalPath(node.source.path) === ownPath).map(node => node.id));
+    !node.external && !["project", "package", "target"].includes(node.kind) && node.source?.path &&
+    (pathScope ? nodeInAnalysisScope(node, graph, pathScope) :
+      packageKey(node) === ownPackage && physicalPath(node.source.path) === ownPath)).map(node => node.id));
   seeds.add(centerId);
   const scopeIds = new Set(seeds), branches = new Map(), relationEdges = [];
   const boundaryRoots = new Set([...seeds].filter(id => index.nodes.get(id)?.kind === "file"));
@@ -399,6 +402,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     { edges: [...structure, ...relationEdges], projectRelations: true });
   const groupIds = role => displayed.filter(node => roles.get(node.id) === role).map(node => node.id);
   const fileScope = {
+    kind: pathScope?.kind || "file", label: pathScope?.label || pathScope?.path || center.name,
     centerId, centerIds: groupIds("center"), upstreamIds: groupIds("upstream"), downstreamIds: groupIds("downstream"),
     sharedIds: displayed.filter(node => shared.has(node.id)).map(node => node.id),
     scopeIds: [...scopeIds],
@@ -406,6 +410,18 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   };
   return { nodes: displayed, allNodes: nodes, edges, total: nodes.length,
     truncated: displayed.length < nodes.length, matched, fileScope };
+}
+
+/** 目录与包范围按路径段匹配；不从 contains 祖先扩散到整个项目，也不混入同名前缀目录。 */
+export function nodeInAnalysisScope(node, graph, scope) {
+  if (!scope || !["directory", "package"].includes(scope.kind) || typeof scope.path !== "string" ||
+    /^(?:\/|[A-Za-z]:)/.test(scope.path) || scope.path.replaceAll("\\", "/").split("/").some(part => part === "..")) return false;
+  if (node?.external || !node?.source?.path) return false;
+  const root = normalizedPath(graph?.project?.root);
+  const scopePath = normalizedPath(scope.path), prefix = root + (scopePath ? "/" + scopePath : "");
+  const rawPath = normalizedPath(node.source.path);
+  const path = /^(?:\/|[A-Za-z]:\/)/.test(rawPath) ? rawPath : root + "/" + rawPath;
+  return path.startsWith(prefix + "/");
 }
 
 export function visibleGraph(graph, view, options = {}) {
@@ -417,6 +433,16 @@ export function visibleGraph(graph, view, options = {}) {
   const query = text(view.query).trim();
   const kind = options.kind || "all";
   const focused = view.focusedNode && index.nodes.has(view.focusedNode) ? view.focusedNode : null;
+  if (options.scopeMode === "path-relations") {
+    const center = index.nodes.get(focused);
+    const centerId = center?.kind === "file" && nodeInAnalysisScope(center, graph, options.analysisScope) ? focused :
+      [...index.nodes.values()].find(node => node.kind === "file" && nodeInAnalysisScope(node, graph, options.analysisScope))?.id;
+    if (centerId) return visibleFileRelations(graph, view, options, index, centerId);
+    // 新快照可能尚未覆盖当前目录；空范围不能退回全图而让用户误以为分析成功。
+    return { nodes: [], allNodes: [], edges: [], total: 0, truncated: false, matched: new Set(),
+      fileScope: { kind: options.analysisScope?.kind || "directory", label: options.analysisScope?.label || options.analysisScope?.path || "当前范围",
+        centerId: null, centerIds: [], upstreamIds: [], downstreamIds: [], sharedIds: [], scopeIds: [], relationCount: 0 } };
+  }
   if (options.scopeMode === "file-relations" && focused) {
     const fileView = visibleFileRelations(graph, view, options, index, focused);
     if (fileView) return fileView;
@@ -590,7 +616,8 @@ function layoutFileRelations(nodes, graph, nodePositions, scope) {
   const partitions = [
     { kind: "file-upstream", label: "上游 · 调用与引用方" + (array(scope.sharedIds).length ? " · 含双向关联" : ""),
       nodes: take(scope.upstreamIds) },
-    { kind: "file-center", label: "当前文件 · " + (index.nodes.get(scope.centerId)?.name || "源码"),
+    { kind: "file-center", label: (scope.kind === "package" ? "当前包" : scope.kind === "directory" ? "当前目录" : "当前文件") +
+      " · " + (scope.label || index.nodes.get(scope.centerId)?.name || "源码"),
       nodes: take(scope.centerIds) },
     { kind: "file-downstream", label: "下游 · 调用与依赖", nodes: take(scope.downstreamIds) }
   ];
@@ -610,13 +637,15 @@ function layoutFileRelations(nodes, graph, nodePositions, scope) {
     if (!part.nodes.length) continue;
     const top = cursorY, ids = new Set(part.nodes.map(node => node.id));
     cursorY += 54;
-    if (part.kind === "file-center") {
+    // 目录/包的文件处于同一层级；代表文件只负责阅读选择，不能被排成其它文件的父节点。
+    const singleFileCenter = part.kind === "file-center" && !["directory", "package"].includes(scope.kind);
+    if (singleFileCenter) {
       const center = visible.get(scope.centerId);
       if (center) cursorY = place([center], cursorY);
     }
     const layers = new Map();
     for (const node of part.nodes) {
-      if (part.kind === "file-center" && node.id === scope.centerId) continue;
+      if (singleFileCenter && node.id === scope.centerId) continue;
       const depth = Math.min(10, ancestors(node.id, index).filter(id => ids.has(id)).length);
       if (!layers.has(depth)) layers.set(depth, []);
       layers.get(depth).push(node);

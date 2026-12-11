@@ -21,6 +21,8 @@ struct Context {
     target_kind: String,
     scope: Vec<String>,
     parent: String,
+    // 规划文件预算时复用真实归属链，不根据目录名伪造 target/module。
+    lineage: Vec<String>,
     file: String,
     module_dir: String,
     inline_depth: usize,
@@ -28,6 +30,93 @@ struct Context {
     self_type: Option<Vec<String>>,
     generics: BTreeSet<String>,
     owner_symbol: Option<String>,
+}
+
+impl Context {
+    fn descend(&mut self, id: String) {
+        if self.lineage.last() != Some(&id) {
+            self.lineage.push(id.clone());
+        }
+        self.parent = id;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Discover,
+    Required,
+    Nearby,
+    FocusRelations,
+    Complete,
+}
+
+/// 仅作为本次调度计划；不写入 analysis_config，也不改变符号及来源身份。
+pub(super) struct FocusPlan {
+    pub path: String,
+    pub required: BTreeSet<String>,
+    pub protected_nodes: BTreeSet<String>,
+    pub protected_edges: BTreeSet<String>,
+    selected_paths: BTreeSet<String>,
+    strict: bool,
+    requested_nodes: usize,
+    nearby: BTreeSet<String>,
+    terms: BTreeSet<String>,
+    unlinked: Vec<String>,
+    steps: usize,
+    limited: bool,
+    nearby_limited: bool,
+}
+
+impl FocusPlan {
+    pub fn required_package(&self, package: &str) -> bool {
+        self.required.contains(&package_node_id(package))
+    }
+    pub fn limit_code(&self) -> &'static str {
+        if self.strict {
+            "file-focus-limit"
+        } else {
+            "scope-focus-limit"
+        }
+    }
+
+    pub fn report_scope(&self, graph: &mut Graph) {
+        if self.strict {
+            return;
+        }
+        let files: BTreeSet<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "file")
+            .filter_map(|node| node.source.as_ref())
+            .filter(|source| self.selected_paths.contains(&source.path))
+            .map(|source| &source.path)
+            .collect();
+        let retained = graph
+            .nodes
+            .iter()
+            .filter(|node| self.required.contains(&node.id))
+            .count();
+        let partial = files.len() < self.selected_paths.len() || retained < self.requested_nodes;
+        if partial {
+            graph.coverage.truncated = true;
+        }
+        graph
+            .coverage
+            .limitations
+            .retain(|line| !line.starts_with("directory-focus:"));
+        graph.coverage.limitations.push(format!(
+            "directory-focus: {:?}; retained {} of {} admitted Rust files and {} of {} planned source/ancestry nodes; partial={partial}; omitted relationships are unknown",
+            self.path, files.len(), self.selected_paths.len(), retained, self.requested_nodes
+        ));
+    }
+}
+
+#[derive(Default)]
+struct FocusTerms(BTreeSet<String>);
+impl<'ast> Visit<'ast> for FocusTerms {
+    fn visit_ident(&mut self, value: &'ast proc_macro2::Ident) {
+        self.0.insert(ident(value));
+    }
 }
 
 #[derive(Clone)]
@@ -76,59 +165,381 @@ struct RustAnalyzer<'a, 'b> {
     pending_file_bytes: BTreeMap<String, usize>,
     pending_file_budget: usize,
     pending_file_count: usize,
+    selected_file_budget: usize,
+    selected_file_count: usize,
     linked: BTreeSet<String>,
     visited: BTreeSet<(String, String, String)>,
     counts: BTreeMap<&'static str, usize>,
+    focus: Option<FocusPlan>,
+    pass: Pass,
 }
 
-pub(super) fn analyze_sources(engine: &mut Engine<'_>, catalog: &Catalog) {
-    let source_count = engine
+pub(super) fn plan_scope(
+    engine: &mut Engine<'_>,
+    catalog: &Catalog,
+    path: &str,
+    strict: bool,
+) -> Result<FocusPlan, String> {
+    let selected_paths: BTreeSet<String> = engine
         .files
         .keys()
-        .filter(|path| path.ends_with(".rs"))
-        .count()
-        .max(1);
-    let pending_file_count = engine
-        .input
-        .config
-        .max_nodes
-        .saturating_mul(16)
-        .min(250_000)
-        / source_count;
-    let mut analyzer = RustAnalyzer {
-        engine,
-        catalog,
-        symbols: BTreeMap::new(),
-        imports: BTreeMap::new(),
-        pending: BTreeMap::new(),
-        pending_count: 0,
-        pending_file_bytes: BTreeMap::new(),
-        pending_file_budget: super::MAX_GRAPH_BYTES / source_count,
-        pending_file_count,
-        linked: BTreeSet::new(),
-        visited: BTreeSet::new(),
-        counts: BTreeMap::new(),
-    };
-    for package in &catalog.packages {
-        if package.external && analyzer.engine.external.is_none() {
-            continue;
-        }
-        for target in &package.targets {
-            analyzer.target(package, target);
-        }
-    }
-    let unlinked: Vec<_> = analyzer
-        .engine
-        .files
-        .keys()
-        .filter(|path| path.ends_with(".rs") && !analyzer.linked.contains(*path))
+        .filter(|candidate| {
+            candidate.ends_with(".rs")
+                && if strict {
+                    candidate.as_str() == path
+                } else {
+                    path.is_empty() || candidate.starts_with(&format!("{path}/"))
+                }
+        })
         .cloned()
         .collect();
-    if !unlinked.is_empty() {
-        analyzer.engine.limitation(format!("unlinked-files: {} supplied Rust files are not proven reachable from Cargo target/module declarations; shown in a separate group", unlinked.len()));
+    if selected_paths.is_empty() {
+        return Err(format!(
+            "{}: requested scope {path:?} has no admitted Rust file",
+            if strict {
+                "file-focus-limit"
+            } else {
+                "scope-focus-limit"
+            }
+        ));
     }
-    for path in unlinked {
-        let Some(package) = catalog
+    let mut terms = FocusTerms::default();
+    for selected in &selected_paths {
+        if let Ok(ast) = syn::parse_file(&engine.files[selected].text) {
+            terms.visit_file(&ast);
+        }
+    }
+    let plan = FocusPlan {
+        path: path.into(),
+        required: BTreeSet::new(),
+        protected_nodes: BTreeSet::new(),
+        protected_edges: BTreeSet::new(),
+        selected_paths,
+        strict,
+        requested_nodes: 0,
+        nearby: BTreeSet::new(),
+        terms: terms.0,
+        unlinked: vec![],
+        steps: 0,
+        limited: false,
+        nearby_limited: false,
+    };
+    // 规划只看已经过输入上限/排除规则的文本；它不落图、不消耗构图预算。
+    let coverage = engine.graph.coverage.clone();
+    let analyzed = engine.analyzed.clone();
+    let excerpt_limited = engine.excerpt_limited.get();
+    let mut analyzer = RustAnalyzer::new(engine, catalog, Some(plan));
+    analyzer.pass = Pass::Discover;
+    analyzer.walk_sources();
+    let mut plan = analyzer.focus.take().expect("file plan");
+    analyzer.engine.graph.coverage = coverage;
+    analyzer.engine.analyzed = analyzed;
+    analyzer.engine.excerpt_limited.set(excerpt_limited);
+    if plan.limited {
+        return Err(format!(
+            "{}: module/source planning exceeded 250000 syntax nodes",
+            plan.limit_code()
+        ));
+    }
+    if plan.required.is_empty() {
+        return Err(format!(
+            "{}: no source context can be established for {path}",
+            plan.limit_code()
+        ));
+    }
+    // 外部包仍默认折叠；先保留源码明确提到的声明别名对应的包边界。
+    for dependency in &catalog.dependencies {
+        if plan.required_package(&dependency.from)
+            && plan.terms.contains(&dependency.alias.replace('-', "_"))
+        {
+            plan.nearby.insert(package_node_id(&dependency.to));
+        }
+    }
+    Ok(plan)
+}
+
+pub(super) fn analyze_sources(
+    engine: &mut Engine<'_>,
+    catalog: &Catalog,
+    focus: Option<FocusPlan>,
+) -> Result<Option<FocusPlan>, String> {
+    let mut analyzer = RustAnalyzer::new(engine, catalog, focus);
+    if analyzer.focus.is_some() {
+        analyzer.pass = Pass::Required;
+        analyzer.walk_sources();
+        analyzer.check_required()?;
+        for package in &catalog.packages {
+            if analyzer
+                .focus
+                .as_ref()
+                .is_some_and(|plan| plan.nearby.contains(&package_node_id(&package.identity.id)))
+            {
+                analyzer.engine.add_package(package);
+            }
+        }
+        analyzer.next_pass(Pass::Nearby);
+        analyzer.walk_sources();
+        // 先解析已保留的中心/邻居关系，再补其它源码，避免全项目结构边抢空关系预算。
+        analyzer.next_pass(Pass::FocusRelations);
+        analyzer.walk_sources();
+        analyzer.resolve_relations();
+        if let Some(plan) = &mut analyzer.focus {
+            plan.protected_edges.extend(
+                analyzer
+                    .engine
+                    .graph
+                    .edges
+                    .iter()
+                    .filter(|edge| {
+                        if plan.strict {
+                            plan.required.contains(&edge.from) || plan.required.contains(&edge.to)
+                        } else {
+                            edge.kind == "contains"
+                                && plan.protected_nodes.contains(&edge.from)
+                                && plan.protected_nodes.contains(&edge.to)
+                        }
+                    })
+                    .map(|edge| edge.id.clone()),
+            );
+        }
+        for package in &catalog.packages {
+            analyzer.engine.add_package(package);
+        }
+        analyzer.next_pass(Pass::Complete);
+    }
+    analyzer.walk_sources();
+    analyzer.resolve_relations();
+    for (kind, count) in &analyzer.counts {
+        analyzer.engine.limitation(format!("{kind}: {count} syntax occurrences; omitted relationships are unknown, not proof of absence"));
+    }
+    if analyzer
+        .focus
+        .as_ref()
+        .is_some_and(|plan| plan.nearby_limited)
+    {
+        analyzer.engine.limitation("file-neighbor-plan-limit: nearby symbol scheduling was bounded; omitted relations are unknown");
+    }
+    Ok(analyzer.focus)
+}
+
+impl<'a, 'b> RustAnalyzer<'a, 'b> {
+    fn new(engine: &'a mut Engine<'b>, catalog: &'a Catalog, focus: Option<FocusPlan>) -> Self {
+        let source_count = engine
+            .files
+            .keys()
+            .filter(|path| path.ends_with(".rs"))
+            .count()
+            .max(1);
+        let count_limit = engine
+            .input
+            .config
+            .max_nodes
+            .saturating_mul(16)
+            .min(250_000);
+        // 范围内文件至少共享四分之一候选预算；大目录按文件占比获得配额。
+        // 每条候选仍经过原有有界队列，总配额不随选中文件数量增加。
+        let selected_count = focus.as_ref().map_or(0, |plan| plan.selected_paths.len());
+        let selected_bytes = if selected_count == 0 {
+            0
+        } else {
+            (super::MAX_GRAPH_BYTES / 4).max(super::MAX_GRAPH_BYTES * selected_count / source_count)
+        };
+        let selected_relations = if selected_count == 0 {
+            0
+        } else {
+            (count_limit / 4).max(count_limit * selected_count / source_count)
+        };
+        let others = source_count.saturating_sub(selected_count).max(1);
+        Self {
+            engine,
+            catalog,
+            focus,
+            pass: Pass::Complete,
+            symbols: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            pending_count: 0,
+            pending_file_bytes: BTreeMap::new(),
+            pending_file_budget: (super::MAX_GRAPH_BYTES - selected_bytes) / others,
+            selected_file_budget: selected_bytes / selected_count.max(1),
+            pending_file_count: (count_limit - selected_relations) / others,
+            selected_file_count: selected_relations / selected_count.max(1),
+            linked: BTreeSet::new(),
+            visited: BTreeSet::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    fn next_pass(&mut self, pass: Pass) {
+        self.pass = pass;
+        self.linked.clear();
+        self.visited.clear();
+        self.symbols.clear();
+        self.imports.clear();
+        self.pending.clear();
+        self.pending_count = 0;
+        self.pending_file_bytes.clear();
+        self.counts.clear();
+    }
+
+    fn semantic_pass(&self) -> bool {
+        matches!(self.pass, Pass::FocusRelations | Pass::Complete)
+    }
+
+    fn allowed(&self, id: &str) -> bool {
+        let Some(plan) = &self.focus else {
+            return true;
+        };
+        match self.pass {
+            Pass::Required => plan.required.contains(id),
+            Pass::Nearby | Pass::FocusRelations => {
+                plan.required.contains(id) || plan.nearby.contains(id)
+            }
+            _ => true,
+        }
+    }
+
+    fn emit_node(&mut self, node: GraphNode) -> Option<String> {
+        if self.pass == Pass::Discover {
+            let plan = self.focus.as_mut().expect("file plan");
+            plan.steps += 1;
+            if plan.steps > 250_000 {
+                plan.limited = true;
+                return None;
+            }
+            return Some(node.id);
+        }
+        self.allowed(&node.id)
+            .then(|| self.engine.add_node(node))
+            .flatten()
+    }
+
+    fn record_plan(&mut self, context: &Context, id: &str, path: &str, name: &str) {
+        if self.pass != Pass::Discover {
+            return;
+        }
+        let plan = self.focus.as_mut().expect("file plan");
+        if plan.selected_paths.contains(path) {
+            plan.required.extend(context.lineage.iter().cloned());
+            plan.required.insert(id.into());
+        } else if plan.terms.contains(name) {
+            let bound = self
+                .engine
+                .input
+                .config
+                .max_nodes
+                .saturating_mul(4)
+                .min(24_000);
+            if plan.nearby.len().saturating_add(context.lineage.len() + 1) <= bound {
+                plan.nearby.extend(context.lineage.iter().cloned());
+                plan.nearby.insert(id.into());
+            } else {
+                plan.nearby_limited = true;
+            }
+        }
+    }
+
+    fn check_required(&mut self) -> Result<(), String> {
+        let Some(plan) = &mut self.focus else {
+            return Ok(());
+        };
+        plan.requested_nodes = plan.required.len();
+        if plan.strict
+            && plan
+                .required
+                .iter()
+                .any(|id| !self.engine.node_ids.contains(id))
+        {
+            return Err(format!(
+                "file-focus-limit: {} and its source ancestry/symbols exceed the configured node or graph budget",
+                plan.path
+            ));
+        }
+        let selected = self.engine.graph.nodes.iter().find(|node| {
+            node.kind == "file"
+                && node
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| plan.selected_paths.contains(&source.path))
+        });
+        let Some(selected) = selected else {
+            return Err(format!(
+                "{}: no file in {:?} fits the source graph budget",
+                plan.limit_code(),
+                plan.path
+            ));
+        };
+        if plan.strict {
+            plan.protected_nodes = plan.required.clone();
+        } else {
+            // 目录允许部分结果；至少保护一个真实文件及父链，最终 JSON 裁剪也不能变回空范围。
+            let mut current = Some(selected.id.clone());
+            while let Some(id) = current {
+                if !plan.protected_nodes.insert(id.clone()) {
+                    break;
+                }
+                current = self
+                    .engine
+                    .graph
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == id)
+                    .and_then(|node| node.parent_id.clone());
+            }
+            plan.required.retain(|id| self.engine.node_ids.contains(id));
+        }
+        for node in &self.engine.graph.nodes {
+            if plan.required.contains(&node.id)
+                && let Some(parent) = &node.parent_id
+                && !self.engine.graph.edges.iter().any(|edge| {
+                    edge.kind == "contains" && edge.from == *parent && edge.to == node.id
+                })
+            {
+                return Err(format!(
+                    "{}: structural relations for {} exceed the relationship budget",
+                    plan.limit_code(),
+                    plan.path
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_sources(&mut self) {
+        for package in &self.catalog.packages {
+            if package.external && self.engine.external.is_none() {
+                continue;
+            }
+            for target in &package.targets {
+                self.target(package, target);
+            }
+        }
+        let unlinked: Vec<String> = if self.pass != Pass::Discover
+            && let Some(plan) = &self.focus
+        {
+            plan.unlinked.clone()
+        } else {
+            self.engine
+                .files
+                .keys()
+                .filter(|path| path.ends_with(".rs") && !self.linked.contains(*path))
+                .cloned()
+                .collect()
+        };
+        if self.pass == Pass::Discover {
+            self.focus.as_mut().expect("file plan").unlinked = unlinked.clone();
+        }
+        if self.pass == Pass::Complete && !unlinked.is_empty() {
+            self.engine.limitation(format!("unlinked-files: {} supplied Rust files are not proven reachable from Cargo target/module declarations; shown in a separate group", unlinked.len()));
+        }
+        for path in unlinked {
+            self.unlinked_file(&path);
+        }
+    }
+
+    fn unlinked_file(&mut self, path: &str) {
+        let Some(package) = self
+            .catalog
             .packages
             .iter()
             .filter(|p| p.manifest.is_some())
@@ -140,50 +551,56 @@ pub(super) fn analyze_sources(engine: &mut Engine<'_>, catalog: &Catalog) {
             })
             .max_by_key(|p| p.manifest.as_ref().map_or(0, String::len))
             .or_else(|| {
-                catalog
+                self.catalog
                     .packages
                     .iter()
-                    .find(|p| !p.external || analyzer.engine.external.is_some())
+                    .find(|p| !p.external || self.engine.external.is_some())
             })
         else {
-            continue;
+            return;
         };
         let target = stable_id("target", &format!("{}\0unlinked", package.identity.id));
         let parent = package_node_id(&package.identity.id);
-        analyzer.engine.add_node(GraphNode {
-            id: target.clone(),
-            name: "未链接文件".into(),
-            qualified_name: format!("{}::<unlinked>", package.identity.name),
-            kind: "target".into(),
-            parent_id: Some(parent),
-            package_id: package.identity.id.clone(),
-            external: analyzer.engine.external.is_some(),
-            summary: "未证明属于当前 Cargo target；仅提供文件内语法结构".into(),
-            ..Default::default()
-        });
+        if !self.allowed(&target) {
+            return;
+        }
+        if self.focus.is_some() && self.pass != Pass::Discover {
+            self.engine.add_package(package);
+        }
+        if self
+            .emit_node(GraphNode {
+                id: target.clone(),
+                name: "未链接文件".into(),
+                qualified_name: format!("{}::<unlinked>", package.identity.name),
+                kind: "target".into(),
+                parent_id: Some(parent.clone()),
+                package_id: package.identity.id.clone(),
+                external: self.engine.external.is_some(),
+                summary: "未证明属于当前 Cargo target；仅提供文件内语法结构".into(),
+                ..Default::default()
+            })
+            .is_none()
+        {
+            return;
+        }
         let context = Context {
             package: package.identity.clone(),
             target: target.clone(),
             target_kind: "unlinked".into(),
-            scope: vec!["<unlinked>".into(), path.clone()],
-            parent: target,
-            file: path.clone(),
-            module_dir: directory(&path).into(),
+            scope: vec!["<unlinked>".into(), path.into()],
+            parent: target.clone(),
+            lineage: vec![parent, target],
+            file: path.into(),
+            module_dir: directory(path).into(),
             inline_depth: 0,
             conditions: vec!["module-linkage=unknown".into()],
             self_type: None,
             generics: BTreeSet::new(),
             owner_symbol: None,
         };
-        analyzer.file(context, &mut vec![]);
+        self.file(context, &mut vec![]);
     }
-    analyzer.resolve_relations();
-    for (kind, count) in analyzer.counts {
-        analyzer.engine.limitation(format!("{kind}: {count} syntax occurrences; omitted relationships are unknown, not proof of absence"));
-    }
-}
 
-impl RustAnalyzer<'_, '_> {
     fn count(&mut self, name: &'static str) {
         *self.counts.entry(name).or_default() += 1;
     }
@@ -196,6 +613,12 @@ impl RustAnalyzer<'_, '_> {
                 package.identity.id, target.kind, target.name, target.path
             ),
         );
+        if !self.allowed(&id) {
+            return;
+        }
+        if self.focus.is_some() && self.pass != Pass::Discover {
+            self.engine.add_package(package);
+        }
         let source = self.engine.files.get(&target.path).map(|file| {
             self.engine.anchor(
                 file,
@@ -206,8 +629,7 @@ impl RustAnalyzer<'_, '_> {
             )
         });
         if self
-            .engine
-            .add_node(GraphNode {
+            .emit_node(GraphNode {
                 id: id.clone(),
                 name: target.name.clone(),
                 qualified_name: format!(
@@ -236,7 +658,8 @@ impl RustAnalyzer<'_, '_> {
             target: id.clone(),
             target_kind: target.kind.clone(),
             scope: vec![],
-            parent: id,
+            parent: id.clone(),
+            lineage: vec![package_node_id(&package.identity.id), id],
             file: target.path.clone(),
             module_dir: directory(&target.path).into(),
             inline_depth: 0,
@@ -263,6 +686,19 @@ impl RustAnalyzer<'_, '_> {
                 .push(format!("module-cycle: {}", context.file));
             return;
         }
+        let id = stable_id(
+            "file-node",
+            &format!(
+                "{}\0{}\0{}",
+                context.target,
+                context.scope.join("::"),
+                context.file
+            ),
+        );
+        if !self.allowed(&id) {
+            return;
+        }
+        self.record_plan(&context, &id, &context.file, "");
         let key = (
             context.target.clone(),
             context.scope.join("::"),
@@ -307,18 +743,8 @@ impl RustAnalyzer<'_, '_> {
             context.conditions.sort();
             context.conditions.dedup();
         }
-        let id = stable_id(
-            "file-node",
-            &format!(
-                "{}\0{}\0{}",
-                context.target,
-                context.scope.join("::"),
-                file.path
-            ),
-        );
         if self
-            .engine
-            .add_node(GraphNode {
+            .emit_node(GraphNode {
                 id: id.clone(),
                 name: file.path.rsplit('/').next().unwrap_or(&file.path).into(),
                 qualified_name: format!("{}::{}", context.package.name, file.path),
@@ -349,7 +775,7 @@ impl RustAnalyzer<'_, '_> {
         {
             return;
         }
-        context.parent = id;
+        context.descend(id);
         if let Some(ast) = ast {
             stack.push(file.path.clone());
             self.items(&ast.items, &context, &file, stack);
@@ -404,6 +830,7 @@ impl RustAnalyzer<'_, '_> {
                 context.target, file.path, qualified_name, kind, bytes.start, bytes.end
             ),
         );
+        self.record_plan(context, &id, &file.path, name);
         let node = GraphNode {
             id: id.clone(),
             name: name.into(),
@@ -423,8 +850,10 @@ impl RustAnalyzer<'_, '_> {
             conditions: conditions.clone(),
             ..Default::default()
         };
-        self.engine.add_node(node)?;
-        if let Some(path) = symbol_path {
+        self.emit_node(node)?;
+        if self.semantic_pass()
+            && let Some(path) = symbol_path
+        {
             self.symbols
                 .entry((context.target.clone(), path.join("::")))
                 .or_default()
@@ -456,7 +885,9 @@ impl RustAnalyzer<'_, '_> {
         stack: &mut Vec<String>,
     ) {
         for item in items {
-            if self.engine.graph.nodes.len() >= self.engine.input.config.max_nodes {
+            if self.focus.is_none()
+                && self.engine.graph.nodes.len() >= self.engine.input.config.max_nodes
+            {
                 self.engine.limited_nodes = true;
                 return;
             }
@@ -480,7 +911,7 @@ impl RustAnalyzer<'_, '_> {
                         continue;
                     };
                     let mut child = context.clone();
-                    child.parent = id;
+                    child.descend(id);
                     child.scope = scope;
                     child.conditions.extend(conditions(&module.attrs));
                     child.self_type = None;
@@ -569,7 +1000,7 @@ impl RustAnalyzer<'_, '_> {
                         continue;
                     };
                     let mut child = context.clone();
-                    child.parent = id.clone();
+                    child.descend(id.clone());
                     child.conditions.extend(conditions(&function.attrs));
                     child.generics.extend(generic_names(&function.sig.generics));
                     self.function(
@@ -815,7 +1246,7 @@ impl RustAnalyzer<'_, '_> {
             return;
         };
         let mut child = context.clone();
-        child.parent = id.clone();
+        child.descend(id.clone());
         child.generics.extend(generic_names(&item.generics));
         child.self_type = Some(path.clone());
         child.owner_symbol = Some(qualified(&context.package.name, &path));
@@ -845,7 +1276,7 @@ impl RustAnalyzer<'_, '_> {
                         Some(member_path),
                     ) {
                         let mut body_context = child.clone();
-                        body_context.parent = id.clone();
+                        body_context.descend(id.clone());
                         body_context.conditions.extend(conditions(&method.attrs));
                         body_context
                             .generics
@@ -943,7 +1374,7 @@ impl RustAnalyzer<'_, '_> {
             return;
         };
         let mut child = context.clone();
-        child.parent = id.clone();
+        child.descend(id.clone());
         child.conditions.extend(conditions(&item.attrs));
         child.generics.extend(generic_names(&item.generics));
         child.owner_symbol = Some(qualified(
@@ -1000,7 +1431,7 @@ impl RustAnalyzer<'_, '_> {
                         member_path,
                     ) {
                         let mut body_context = child.clone();
-                        body_context.parent = id.clone();
+                        body_context.descend(id.clone());
                         body_context.conditions.extend(conditions(&method.attrs));
                         body_context
                             .generics
@@ -1089,7 +1520,7 @@ impl RustAnalyzer<'_, '_> {
         if !collector.items.is_empty() {
             let mut nested = context.clone();
             nested.scope = local_scope;
-            nested.parent = from.into();
+            nested.descend(from.into());
             self.items(&collector.items, &nested, file, stack);
         }
     }
@@ -1188,6 +1619,32 @@ impl RustAnalyzer<'_, '_> {
         if path.is_empty() {
             return;
         }
+        if self.pass == Pass::Discover {
+            self.record_plan(
+                context,
+                from,
+                &file.path,
+                path.last().map_or("", String::as_str),
+            );
+            return;
+        }
+        if !self.semantic_pass() {
+            return;
+        }
+        let focus_file = self
+            .focus
+            .as_ref()
+            .is_some_and(|plan| plan.selected_paths.contains(&file.path));
+        let file_budget = if focus_file {
+            self.selected_file_budget
+        } else {
+            self.pending_file_budget
+        };
+        let file_count = if focus_file {
+            self.selected_file_count
+        } else {
+            self.pending_file_count
+        };
         let mut conditions = context.conditions.clone();
         conditions.extend(extra);
         conditions.sort();
@@ -1205,12 +1662,15 @@ impl RustAnalyzer<'_, '_> {
             + conditions.iter().map(String::len).sum::<usize>()
             + context.scope.iter().map(String::len).sum::<usize>()
             + 512;
+        // 祖先链只用于结构规划，不随每条待解析关系复制，维持候选内存预算。
+        let mut relation_context = context.clone();
+        relation_context.lineage.clear();
         let pending = Pending {
             from: from.into(),
             kind,
             source,
             path,
-            context: context.clone(),
+            context: relation_context,
             local_scope,
             conditions,
             evidence,
@@ -1221,9 +1681,7 @@ impl RustAnalyzer<'_, '_> {
             .pending_file_bytes
             .entry(file.path.clone())
             .or_default();
-        if bytes.saturating_add(estimated_bytes) <= self.pending_file_budget
-            && rows.len() < self.pending_file_count
-        {
+        if bytes.saturating_add(estimated_bytes) <= file_budget && rows.len() < file_count {
             *bytes += estimated_bytes;
             self.pending_count += 1;
             rows.push(pending);
@@ -1242,7 +1700,7 @@ impl RustAnalyzer<'_, '_> {
         let priority = relation_priority(kind);
         let incoming_count = owners.get(&(from, priority)).copied().unwrap_or(0);
         // 调用可借用空闲类别的额度；但类型/引用/实现一旦出现，就必须能收回保底。
-        let reserved = |rank: u8| self.pending_file_budget * [60, 10, 15, 15][rank as usize] / 100;
+        let reserved = |rank: u8| file_budget * [60, 10, 15, 15][rank as usize] / 100;
         let incoming_under_share = category_bytes[priority as usize] < reserved(priority)
             || category_bytes[priority as usize] == 0;
         let victim = rows
@@ -1262,7 +1720,7 @@ impl RustAnalyzer<'_, '_> {
                     && bytes
                         .saturating_sub(row.estimated_bytes)
                         .saturating_add(estimated_bytes)
-                        <= self.pending_file_budget
+                        <= file_budget
             })
             .max_by_key(|(_, row)| {
                 let rank = relation_priority(row.kind);
@@ -1325,6 +1783,10 @@ impl RustAnalyzer<'_, '_> {
                     ordered.push(row);
                 }
             }
+        }
+        if let Some(plan) = &self.focus {
+            // 只让所选范围先出队；稳定排序保留范围内既有的跨种类、文件与调用者轮转。
+            ordered.sort_by_key(|row| !plan.selected_paths.contains(&row.context.file));
         }
         ordered
     }

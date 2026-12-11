@@ -174,15 +174,16 @@ describe("手工布局与明确激活", () => {
       .toEqual({ x: -10000000, y: 10000000 });
     expect(viewForSave({ zoom: .00001 }, "map").zoom).toBe(.00001);
   });
-  test("仅工作区且具有有效路径的源码节点可触发原生定位", () => {
+  test("项目内独立crate源码也能定位，外部节点与空路径仍仅预览", () => {
     const { graph } = makeFixture();
     expect(canOpenSource(graph.nodes.find(node => node.id === "build"))).toBe(true);
     expect(canOpenSource(graph.nodes.find(node => node.id === "root"))).toBe(false);
     expect(canOpenSource(graph.nodes.find(node => node.id === "dep-fn"))).toBe(false);
     const node = clone(graph.nodes.find(node => node.id === "build"));
     node.source.path = " "; expect(canOpenSource(node)).toBe(false);
-    node.source.path = "src/lib.rs"; node.source.package.workspace = false;
-    expect(canOpenSource(node)).toBe(false);
+    node.source.path = "backend/src/lib.rs"; node.source.package.workspace = false;
+    expect(canOpenSource(node)).toBe(true);
+    node.external = true; expect(canOpenSource(node)).toBe(false);
   });
   test("窗口请求固定项目身份且无需源码快照", () => {
     const state = makeFixture();
@@ -616,6 +617,60 @@ describe("文件中心直接关系", () => {
     return { graph, view, node, source };
   };
   const render = (graph, view, options = {}) => visibleGraph(graph, view, { scopeMode: "file-relations", ...options });
+
+
+  test("目录范围涵盖多个文件及一跳调用，不混入同名前缀或无关目录", () => {
+    const { graph, view } = fixture();
+    for (const node of graph.nodes) {
+      if (node.source?.path === "src/a.rs") node.source.path = "src/feature/a.rs";
+      if (node.source?.path === "src/b.rs") node.source.path = "src/feature/sub/b.rs";
+      if (node.source?.path === "src/d.rs") node.source.path = "src/feature-extra/d.rs";
+    }
+    view.expanded = []; view.pinned = ["d"]; view.path = ["d-fn"];
+    const before = JSON.stringify(graph);
+    const options = { scopeMode: "path-relations", analysisScope: { kind: "directory", path: "src/feature", label: "feature" } };
+    const result = visibleGraph(graph, view, options);
+    expect(result.fileScope.centerIds).toEqual(["a", "b"]);
+    expect(result.fileScope.upstreamIds).toEqual(["c"]);
+    expect(result.fileScope.downstreamIds).toEqual(["dep"]);
+    expect(result.fileScope.scopeIds).toContain("a-method");
+    expect(result.fileScope.scopeIds).toContain("b-extra");
+    expect(result.fileScope.scopeIds).not.toContain("d");
+    expect(ids(result.nodes)).not.toContain("root");
+    expect(result.edges.find(edge => edge.id === "downstream-call")).toMatchObject({ from: "a", to: "b", projected: true });
+    const upstream = visibleGraph(graph, view, { ...options, direction: "upstream" });
+    expect(upstream.fileScope.centerIds).toEqual(["a", "b"]);
+    expect(upstream.fileScope.downstreamIds).toEqual([]);
+    const layout = layoutGraph(result.nodes, graph, {}, { fileScope: result.fileScope });
+    expect(layout.groups.find(group => group.kind === "file-center").label).toContain("当前目录 · feature");
+    expect(layout.positions.get("a").y).toBe(layout.positions.get("b").y);
+    expect(layout.positions.get("a").x).not.toBe(layout.positions.get("b").x);
+    expect(JSON.stringify(graph)).toBe(before);
+  });
+
+  test("包根范围显示源码文件与实际外部引用，代表节点缺席仍按范围恢复", () => {
+    const { graph, view } = fixture();
+    view.expanded = []; view.focusedNode = "removed-representative";
+    const result = visibleGraph(graph, view, { scopeMode: "path-relations",
+      analysisScope: { kind: "package", path: "", label: "fixture" } });
+    expect(result.fileScope.centerIds).toEqual(expect.arrayContaining(["a", "b", "c", "d", "nested-file"]));
+    expect(result.fileScope.centerIds).not.toContain("dep");
+    expect(result.fileScope.downstreamIds).toEqual(["dep"]);
+    expect(result.nodes.filter(node => node.external).map(node => node.id)).toEqual(["dep"]);
+    const layout = layoutGraph(result.nodes, graph, {}, { fileScope: result.fileScope });
+    expect(layout.groups.find(group => group.kind === "file-center").label).toContain("当前包 · fixture");
+  });
+
+  test("缺失或非法目录范围保持空图，不静默退回全项目", () => {
+    const { graph, view } = fixture();
+    for (const path of ["src/missing", "../", "/another-project", "src/../"]) {
+      const result = visibleGraph(graph, view, { scopeMode: "path-relations",
+        analysisScope: { kind: "directory", path, label: "missing" } });
+      expect(result.nodes).toEqual([]);
+      expect(result.edges).toEqual([]);
+      expect(result.fileScope.scopeIds).toEqual([]);
+    }
+  });
 
   test("文件内符号的一跳上下游可见，不沿contains扩散项目或其它文件子树", () => {
     const { graph, view } = fixture(), result = render(graph, view);

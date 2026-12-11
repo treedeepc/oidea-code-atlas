@@ -1,7 +1,7 @@
 id = "treedeep.atlas"
 name = "TreeDeep Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.1"
+version = "0.1.3"
 description = "版本绑定的 Rust 源码阅读工作区：结构地图、阅读笔记、路径与 AI 协作。"
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
@@ -47,19 +47,51 @@ category = "Atlas"
 # 文件菜单携带右键目标；单独命令不出现在缺少目标的全局动作搜索中。
 [[contributes.commands]]
 id = "analyze-file"
-title = "Atlas：分析此文件"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# 正文菜单不携带 selected_paths；独立命令从本次编辑器上下文取得目标，不能与文件选择入口混用。
+[[contributes.commands]]
+id = "analyze-editor-file"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# 同一入口支持项目树中的文件、目录和 Cargo 包；旧 analyze-file 保留兼容。
+[[contributes.commands]]
+id = "analyze-current"
+title = "Atlas：分析当前"
 category = "Atlas"
 hidden = true
 
 [[contributes.menus]]
+menu = "editor.context"
+command = "analyze-editor-file"
+when = "editorLangId == rust"
+
+[[contributes.menus]]
 menu = "projectView.context"
-command = "analyze-file"
-when = "resourceExtname == .rs && !resourceIsDir && resourceSelectionCount == 1"
+command = "analyze-current"
+when = "resourceSelectionCount == 1 && (resourceIsDir || resourceExtname == .rs || resourceFilename == Cargo.toml)"
 
 [[contributes.menus]]
 menu = "editorTab.context"
-command = "analyze-file"
-when = "resourceExtname == .rs && !resourceIsDir && resourceSelectionCount == 1"
+command = "analyze-current"
+when = "resourceSelectionCount == 1 && !resourceIsDir && (resourceExtname == .rs || resourceFilename == Cargo.toml)"
+
+# 只有用户点击宿主原生通知后才从这里继续网络请求，网页消息不能代替授权操作。
+[[contributes.commands]]
+id = "continue-api-request"
+title = "Atlas：授权并继续 AI 解读"
+category = "Atlas"
+hidden = true
+
+[[contributes.commands]]
+id = "open-plugin-permissions"
+title = "Atlas：插件权限"
+category = "Atlas"
+hidden = true
 
 [[contributes.commands]]
 id = "export"
