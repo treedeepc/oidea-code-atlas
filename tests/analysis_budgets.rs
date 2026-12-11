@@ -89,11 +89,11 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
     let default = AnalysisConfig::default();
     assert_eq!(
         (default.max_files, default.max_nodes, default.max_edges),
-        (2000, 12000, 60000)
+        (5000, 25_000, 100_000)
     );
     assert_eq!(
         (default.max_file_bytes, default.max_total_bytes),
-        (1024 * 1024, 32 * 1024 * 1024)
+        (2 * 1024 * 1024, 64 * 1024 * 1024)
     );
     assert_eq!(
         (
@@ -101,7 +101,7 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
             default.max_edge_bytes,
             default.max_graph_bytes
         ),
-        (5 * 1024 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024)
+        (12 * 1024 * 1024, 6 * 1024 * 1024, 24 * 1024 * 1024)
     );
     default.validate_budgets().unwrap();
     let old: AnalysisConfig = serde_json::from_value(json!({"maxFiles":317,"maxFileBytes":65536,"maxNodes":4321,"exclude":["generated"],"features":["custom"]})).unwrap();
@@ -119,7 +119,7 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
     invalid.max_graph_bytes = 1024 * 1024;
     assert!(invalid.validate_budgets().unwrap_err().contains("之和"));
     invalid = default;
-    invalid.max_total_bytes = 64 * 1024 * 1024 + 1;
+    invalid.max_total_bytes = 256 * 1024 * 1024 + 1;
     assert!(
         invalid
             .validate_budgets()
@@ -323,6 +323,7 @@ fn graph_cache_uses_compact_separate_limit_and_keeps_record_limit() {
         }],
         ..Default::default()
     };
+    graph.config.max_graph_bytes = 8 * 1024 * 1024;
     assert!(
         store
             .cache_graph(&graph)
@@ -332,8 +333,15 @@ fn graph_cache_uses_compact_separate_limit_and_keeps_record_limit() {
     graph.config.max_graph_bytes = 16 * 1024 * 1024;
     store.cache_graph(&graph).unwrap();
     let cached = files.0.borrow()[".atlas/cache/graph.json"].clone();
-    assert!(cached.len() > 8 * 1024 * 1024 && cached.len() <= 16 * 1024 * 1024);
-    assert!(!cached.contains('\n'));
+    assert!(cached.len() < 8 * 1024 * 1024 && cached.contains("atlas-graph-chunks-v1"));
+    assert!(
+        files
+            .0
+            .borrow()
+            .keys()
+            .any(|path| path.ends_with(".json.part"))
+    );
+    assert!(cached.contains("atlas-graph-chunks-v1"));
     assert_eq!(
         store.load_cached_graph().unwrap().unwrap().nodes[0]
             .documentation
@@ -345,6 +353,60 @@ fn graph_cache_uses_compact_separate_limit_and_keeps_record_limit() {
         .borrow_mut()
         .insert(".atlas/config.toml".into(), "#".repeat(8 * 1024 * 1024 + 1));
     assert!(store.load().unwrap_err().contains("8 MiB"));
+}
+
+#[test]
+fn large_graph_cache_uses_bounded_chunks_and_rejects_corruption() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/large-cache-project");
+    let mut graph = Graph {
+        schema_version: SCHEMA_VERSION,
+        snapshot_id: "snapshot-large".into(),
+        project: ProjectInfo {
+            id: "large-project".into(),
+            ..Default::default()
+        },
+        nodes: vec![GraphNode {
+            documentation: "x".repeat(17 * 1024 * 1024),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    graph.config.max_graph_bytes = 32 * 1024 * 1024;
+    store.cache_graph(&graph).unwrap();
+    {
+        let entries = files.0.borrow();
+        let chunks: Vec<_> = entries
+            .iter()
+            .filter(|(path, _)| path.ends_with(".json.part"))
+            .collect();
+        assert_eq!(chunks.len(), 3);
+        assert!(
+            chunks
+                .iter()
+                .all(|(_, value)| value.len() <= 8 * 1024 * 1024)
+        );
+    }
+    assert_eq!(
+        store.load_cached_graph().unwrap().unwrap().nodes[0]
+            .documentation
+            .len(),
+        17 * 1024 * 1024
+    );
+    {
+        let key = files
+            .0
+            .borrow()
+            .keys()
+            .find(|path| path.ends_with(".json.part"))
+            .unwrap()
+            .clone();
+        files.0.borrow_mut().insert(key, "corrupted".into());
+    }
+    assert!(
+        store.load_cached_graph().unwrap_err().contains("校验失败")
+            || store.load_cached_graph().unwrap_err().contains("大小异常")
+    );
 }
 
 #[test]

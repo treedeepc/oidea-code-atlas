@@ -23,6 +23,7 @@ mod agent_results;
 mod analysis_notes;
 mod analysis_scope;
 mod api_authorization;
+mod global_ai;
 mod overview;
 
 #[derive(Clone, Debug, Serialize)]
@@ -268,6 +269,16 @@ impl AtlasBridge {
         let store = AtlasStore::new(&files, &root);
         let mut workspace = store.load().map_err(BridgeError::from)?;
         let mut warnings = Vec::new();
+        // 旧项目设置只在全局配置首次建立时迁移；已经存在的全局值始终优先。
+        if self.grants.iter().any(|grant| grant == "storage") {
+            match global_ai::get()? {
+                Some(config) => workspace.config.ai = config,
+                None if global_ai::is_legacy_config(&workspace.config.ai) => {
+                    global_ai::set(&workspace.config.ai)?;
+                }
+                None => {}
+            }
+        }
         let graph = match store.load_cached_graph() {
             Ok(Some(graph))
                 if graph.project.id == workspace.config.project_id
@@ -385,9 +396,9 @@ impl AtlasBridge {
             return host::post_view_message(VIEW_ID, &message);
         }
         // SDK 单条上限 8 MiB。大状态通过透明分片传输，业务层仍收到完整原始 envelope。
-        if message.len() > 32 * 1024 * 1024 {
+        if message.len() > 96 * 1024 * 1024 {
             return Err(Error::Invalid(
-                "MESSAGE_LIMIT: 完整视图数据超过 32 MiB，请缩小分析范围或导出归档部分成果".into(),
+                "MESSAGE_LIMIT: 完整视图数据超过 96 MiB，请缩小分析范围或导出归档部分成果".into(),
             ));
         }
         let mut chunks = Vec::new();
@@ -400,9 +411,9 @@ impl AtlasBridge {
             chunks.push(&message[start..end]);
             start = end;
         }
-        if chunks.len() > 129 {
+        if chunks.len() > 385 {
             return Err(Error::Invalid(
-                "MESSAGE_LIMIT: 视图传输超过 129 个片段".into(),
+                "MESSAGE_LIMIT: 视图传输超过 385 个片段".into(),
             ));
         }
         let transfer_id = stable_id("transfer", &message);
@@ -612,7 +623,20 @@ impl AtlasBridge {
             .ok_or_else(|| BridgeError::new("NO_PROJECT", "请先在 OpenIDEA 打开 Rust 项目"))?;
         let root = self.bind(&project)?;
         let mut session = self.sessions.remove(&root).expect("bound session");
-        let result = action(self, &mut session, &project);
+        let result = (|| {
+            // 每次调用都以插件级存储为准，避免切换已打开的项目时使用旧模型。
+            if self.grants.iter().any(|grant| grant == "storage")
+                && let Some(config) = global_ai::get()?
+            {
+                if serde_json::to_value(&config).ok()
+                    != serde_json::to_value(&session.workspace.config.ai).ok()
+                {
+                    self.streams.cancel_project(&session.root);
+                }
+                session.workspace.config.ai = config;
+            }
+            action(self, &mut session, &project)
+        })();
         self.sessions.insert(root, session);
         result
     }
@@ -853,7 +877,12 @@ impl AtlasBridge {
         match kind {
             "ready" | "refresh" => {
                 // 显式重新加载成果修订，才能从其它窗口/进程造成的保存冲突中恢复。
-                let latest = AtlasStore::new(&HostFiles { project }, &session.root).load()?;
+                let mut latest = AtlasStore::new(&HostFiles { project }, &session.root).load()?;
+                if self.grants.iter().any(|grant| grant == "storage")
+                    && let Some(config) = global_ai::get()?
+                {
+                    latest.config.ai = config;
+                }
                 if latest.revision != session.workspace.revision
                     || serde_json::to_value(&latest.config).ok()
                         != serde_json::to_value(&session.workspace.config).ok()
@@ -1079,7 +1108,16 @@ impl AtlasBridge {
                     }
                 }
                 next.config = config;
+                // 先校验本地修订，避免过期窗口覆盖全局模型。提交项目后同步
+                // 插件级配置；失败须报告，绝不把尚未写入的全局值冒充已保存。
                 self.commit(session, project, next, revision(payload)?)?;
+                if self.grants.iter().any(|grant| grant == "storage")
+                    && (backend_changed
+                        || global_ai::get()?.is_some()
+                        || global_ai::is_legacy_config(&session.workspace.config.ai))
+                {
+                    global_ai::set(&session.workspace.config.ai)?;
+                }
                 if backend_changed {
                     self.streams.cancel_project(&session.root);
                 }

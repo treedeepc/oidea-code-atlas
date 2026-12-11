@@ -622,7 +622,7 @@ describe("宿主大消息分片", () => {
     message.data.chunk = "中".repeat(90000);
     expect(() => assembler.push(message)).toThrow("256 KiB");
     const tiny = new ChunkAssembler({ maxBytes: 10 });
-    expect(() => tiny.push(chunks()[0])).toThrow("32 MiB");
+    expect(() => tiny.push(chunks()[0])).toThrow("96 MiB");
   });
   test("30秒超时和项目切换清空残片", () => {
     let now = 0; const assembler = new ChunkAssembler({ now: () => now });
@@ -632,7 +632,7 @@ describe("宿主大消息分片", () => {
     expect(assembler.transfers.size).toBe(0);
   });
   test("拒绝超限总片、请求替换与嵌套传输", () => {
-    const assembler = new ChunkAssembler(), bad = chunks()[0]; bad.data.total = 130;
+    const assembler = new ChunkAssembler(), bad = chunks()[0]; bad.data.total = 386;
     expect(() => assembler.push(bad)).toThrow("格式无效");
     const nested = chunks({ ...envelope, type: "transport-chunk" }, 1000)[0];
     expect(() => assembler.push(nested)).toThrow("请求归属无效");

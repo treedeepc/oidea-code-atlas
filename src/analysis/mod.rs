@@ -740,7 +740,7 @@ fn graph_excess(graph: &Graph) -> Result<Vec<BudgetExceeded>, String> {
         ),
         (
             "maxGraphBytes",
-            graph.config.max_graph_bytes.min(16 * 1024 * 1024),
+            graph.config.max_graph_bytes,
             graph_bytes,
             "bytes",
         ),

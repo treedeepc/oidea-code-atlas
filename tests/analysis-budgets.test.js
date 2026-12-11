@@ -112,8 +112,8 @@ describe("分析预算设置", () => {
   test("推荐值满足所有范围与结构预算约束，只包含八项数字", () => {
     expect(validateAnalysisBudgetFields(ANALYSIS_BUDGET_DEFAULTS)).toBe("");
     expect(Object.keys(analysisBudgetDefaults({ useCargoMetadata: true, exclude: ["keep"] })).length).toBe(8);
-    expect(analysisBudgetDefaults().maxFiles).toBe(2000);
-    expect(analysisBudgetDefaults().maxNodes).toBe(12000);
+    expect(analysisBudgetDefaults().maxFiles).toBe(5000);
+    expect(analysisBudgetDefaults().maxNodes).toBe(25000);
   });
   test("保留旧默认与已有自定义值，仅为缺失字段采用服务器推荐值", () => {
     const root = form();
@@ -164,9 +164,9 @@ describe("分析预算提示证据", () => {
     const notice = analysisBudgetNotice(input);
     expect(notice.entries).toEqual([{ code: "maxNodes", limit: 6000, observed: 6001 }]);
     expect(notice.limits.maxNodes).toBe(6000);
-    expect(notice.limits.maxGraphBytes).toBe(8 * MiB);
-    expect(notice.limits.maxNodeBytes).toBe(5 * MiB);
-    expect(notice.limits.maxEdgeBytes).toBe(2 * MiB);
+    expect(notice.limits.maxGraphBytes).toBe(ANALYSIS_BUDGET_DEFAULTS.maxGraphBytes);
+    expect(notice.limits.maxNodeBytes).toBe(ANALYSIS_BUDGET_DEFAULTS.maxNodeBytes);
+    expect(notice.limits.maxEdgeBytes).toBe(ANALYSIS_BUDGET_DEFAULTS.maxEdgeBytes);
   });
   test("普通部分覆盖、解析错误、排除与摘录限制不会误报预算", () => {
     const input = state();

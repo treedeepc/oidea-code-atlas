@@ -202,14 +202,15 @@ pub struct AnalysisConfig {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
-            max_files: 2000,
-            max_file_bytes: 1024 * 1024,
-            max_total_bytes: 32 * 1024 * 1024,
-            max_nodes: 12000,
-            max_edges: 60000,
-            max_node_bytes: 5 * 1024 * 1024,
-            max_edge_bytes: 2 * 1024 * 1024,
-            max_graph_bytes: 8 * 1024 * 1024,
+            // 中型项目推荐预算：更大的项目仍可以在设置中显式提高上限。
+            max_files: 5000,
+            max_file_bytes: 2 * 1024 * 1024,
+            max_total_bytes: 64 * 1024 * 1024,
+            max_nodes: 25_000,
+            max_edges: 100_000,
+            max_node_bytes: 12 * 1024 * 1024,
+            max_edge_bytes: 6 * 1024 * 1024,
+            max_graph_bytes: 24 * 1024 * 1024,
             features: vec![],
             target: String::new(),
             exclude: vec![
@@ -226,33 +227,33 @@ impl AnalysisConfig {
     /// 数量与 UTF-8 字节预算共用一个契约；不修改旧配置的显式取值。
     pub fn validate_budgets(&self) -> Result<(), String> {
         for (name, value, min, max) in [
-            ("maxFiles", self.max_files, 1, 5000),
-            ("maxFileBytes", self.max_file_bytes, 1024, 2 * 1024 * 1024),
+            ("maxFiles", self.max_files, 1, 50_000),
+            ("maxFileBytes", self.max_file_bytes, 1024, 8 * 1024 * 1024),
             (
                 "maxTotalBytes",
                 self.max_total_bytes,
                 1024 * 1024,
-                64 * 1024 * 1024,
+                256 * 1024 * 1024,
             ),
-            ("maxNodes", self.max_nodes, 10, 20_000),
-            ("maxEdges", self.max_edges, 1, 250_000),
+            ("maxNodes", self.max_nodes, 10, 100_000),
+            ("maxEdges", self.max_edges, 1, 1_000_000),
             (
                 "maxNodeBytes",
                 self.max_node_bytes,
                 512 * 1024,
-                12 * 1024 * 1024,
+                48 * 1024 * 1024,
             ),
             (
                 "maxEdgeBytes",
                 self.max_edge_bytes,
                 256 * 1024,
-                8 * 1024 * 1024,
+                32 * 1024 * 1024,
             ),
             (
                 "maxGraphBytes",
                 self.max_graph_bytes,
                 1024 * 1024,
-                16 * 1024 * 1024,
+                64 * 1024 * 1024,
             ),
         ] {
             if !(min..=max).contains(&value) {

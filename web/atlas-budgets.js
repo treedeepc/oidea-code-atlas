@@ -1,13 +1,13 @@
 /** 分析预算的设置与结果提示；只处理数字和已报告的预算，不读取密钥或自动发起分析。 */
 export const ANALYSIS_BUDGET_FIELDS = Object.freeze([
-  { key: "maxFiles", id: "config-max-files", label: "最多读取文件", unit: "files", suffix: "个文件", scale: 1, min: 1, max: 5000, recommended: 2000 },
-  { key: "maxFileBytes", id: "config-max-file-kib", label: "单文件大小", unit: "bytes", suffix: "KiB", scale: 1024, min: 1024, max: 2097152, recommended: 1048576 },
-  { key: "maxTotalBytes", id: "config-max-total-mib", label: "源码总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 67108864, recommended: 33554432 },
-  { key: "maxNodes", id: "config-max-nodes", label: "最多图节点", unit: "nodes", suffix: "个节点", scale: 1, min: 10, max: 20000, recommended: 12000 },
-  { key: "maxEdges", id: "config-max-edges", label: "最多关系", unit: "edges", suffix: "条关系", scale: 1, min: 1, max: 250000, recommended: 60000 },
-  { key: "maxNodeBytes", id: "config-max-node-mib", label: "节点数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 524288, max: 12582912, recommended: 5242880 },
-  { key: "maxEdgeBytes", id: "config-max-edge-mib", label: "关系数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 262144, max: 8388608, recommended: 2097152 },
-  { key: "maxGraphBytes", id: "config-max-graph-mib", label: "关系图总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 16777216, recommended: 8388608 }
+  { key: "maxFiles", id: "config-max-files", label: "最多读取文件", unit: "files", suffix: "个文件", scale: 1, min: 1, max: 50000, recommended: 5000 },
+  { key: "maxFileBytes", id: "config-max-file-kib", label: "单文件大小", unit: "bytes", suffix: "KiB", scale: 1024, min: 1024, max: 8388608, recommended: 6291456 },
+  { key: "maxTotalBytes", id: "config-max-total-mib", label: "源码总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 268435456, recommended: 67108864 },
+  { key: "maxNodes", id: "config-max-nodes", label: "最多图节点", unit: "nodes", suffix: "个节点", scale: 1, min: 10, max: 100000, recommended: 25000 },
+  { key: "maxEdges", id: "config-max-edges", label: "最多关系", unit: "edges", suffix: "条关系", scale: 1, min: 1, max: 1000000, recommended: 100000 },
+  { key: "maxNodeBytes", id: "config-max-node-mib", label: "节点数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 524288, max: 50331648, recommended: 12582912 },
+  { key: "maxEdgeBytes", id: "config-max-edge-mib", label: "关系数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 262144, max: 33554432, recommended: 2097152 },
+  { key: "maxGraphBytes", id: "config-max-graph-mib", label: "关系图总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 67108864, recommended: 25165824 }
 ].map(field => Object.freeze(field)));
 
 export const ANALYSIS_BUDGET_DEFAULTS = Object.freeze(Object.fromEntries(

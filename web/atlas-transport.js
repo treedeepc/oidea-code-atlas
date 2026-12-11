@@ -2,15 +2,15 @@
  * 宿主消息存在单包上限。此层只重组受限传输，完成后仍由业务 gate 校验项目和快照。
  * 传输 ID 不构成授权；重复冲突、过期或超量的片段必须整体拒绝。
  */
-const MAX_TRANSPORT_BYTES = 32 * 1024 * 1024;
+const MAX_TRANSPORT_BYTES = 96 * 1024 * 1024;
 const CHUNK_BYTES = 256 * 1024;
-// UTF-8 片边界最多回退 3 字节；精确 32 MiB 的正文可能需要第 129 个尾片。
+// UTF-8 片边界最多回退 3 字节；精确 96 MiB 的正文可能需要第 385 个尾片。
 const MAX_CHUNKS = Math.ceil(MAX_TRANSPORT_BYTES / (CHUNK_BYTES - 3));
 
 export function encodeTransport(envelope, projectId, transferId) {
   const raw = JSON.stringify(envelope), encoder = new TextEncoder(), bytes = encoder.encode(raw);
   if (bytes.byteLength <= 1024 * 1024) return [raw];
-  if (bytes.byteLength > MAX_TRANSPORT_BYTES) throw new Error("请求超过 32 MiB 传输上限，请分批保存或导入。");
+  if (bytes.byteLength > MAX_TRANSPORT_BYTES) throw new Error("请求超过 96 MiB 传输上限，请分批保存或导入。");
   if (!projectId || !transferId) throw new Error("大型请求缺少项目或传输标识。");
   const decoder = new TextDecoder("utf-8", { fatal: true }), chunks = [];
   for (let start = 0; start < bytes.byteLength;) {
@@ -20,7 +20,7 @@ export function encodeTransport(envelope, projectId, transferId) {
     chunks.push(decoder.decode(bytes.subarray(start, end)));
     start = end;
   }
-  if (chunks.length > MAX_CHUNKS) throw new Error("请求分片超过 129 个，请分批保存或导入。");
+  if (chunks.length > MAX_CHUNKS) throw new Error("请求分片超过 385 个，请分批保存或导入。");
   return chunks.map((chunk, index) => JSON.stringify({ requestId: envelope.requestId, type: "transport-chunk",
     payload: { projectId, transferId, index, total: chunks.length, chunk } }));
 }
@@ -73,7 +73,7 @@ export class ChunkAssembler {
       return null;
     }
     if (transfer.bytes + size > this.maxBytes || this.bytes + size > this.maxBytes) {
-      this.remove(transferId); throw new Error("宿主消息累计超过 32 MiB，未应用消息。");
+      this.remove(transferId); throw new Error("宿主消息累计超过 96 MiB，未应用消息。");
     }
     transfer.parts.set(index, chunk); transfer.bytes += size; this.bytes += size;
     if (transfer.parts.size !== total) return null;

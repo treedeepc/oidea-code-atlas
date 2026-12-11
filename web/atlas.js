@@ -1987,7 +1987,7 @@ function confirmAiResult(event) {
 }
 function requestAi(kindOverride) {
   const config = state.workspace.config.ai;
-  if (config.mode === "disabled") return toast("本项目已关闭 AI，可在设置中显式启用。");
+  if (config.mode === "disabled") return toast("Code Atlas 的模型后端已关闭，可在设置中显式启用。");
   if (config.mode === "host-agent" && !config.providerId.trim() ||
     config.mode === "compatible-api" && (!config.model.trim() || !config.endpoint.trim())) {
     openSettings();
@@ -2016,7 +2016,7 @@ function openSettings(options = {}) {
   }
   renderConfigMode();
   if (ui.settingsForOverview) $("settings-status").textContent = $("config-mode").value === "disabled" ?
-    "本项目 AI 已关闭。若要生成项目架构图，请先在上方明确选择启用方式，再配置独立 API。" :
+    "模型后端已关闭。若要生成项目架构图，请先在上方明确选择启用方式，再配置独立 API。" :
     "正在配置项目架构图使用的独立 API；节点解读方式保持上方当前选择。";
   $("settings-dialog").showModal();
   if (ui.settingsForOverview) $("config-endpoint").focus();

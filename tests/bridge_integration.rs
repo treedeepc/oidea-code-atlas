@@ -3427,7 +3427,7 @@ fn budget_discovery_reserves_module_entries_beyond_first_file_page() {
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
     let graph = success(&mut plugin, &host, "refresh", json!({}));
-    assert_eq!(graph["analysisBudgetDefaults"]["maxFiles"], 2000);
+    assert_eq!(graph["analysisBudgetDefaults"]["maxFiles"], 5000);
     for path in ["src/alpha/mod.rs", "src/zulu/mod.rs"] {
         let file = graph["graph"]["nodes"]
             .as_array()

@@ -14,7 +14,7 @@ function fragment(id, index, total, chunk) {
 }
 
 describe("expanded analysis graph transport budget", () => {
-  test("32MiB UTF8 envelope uses bounded tail fragment and roundtrips; one extra byte is rejected", () => {
+  test("32MiB UTF8 envelope uses bounded tail fragment and roundtrips; 96MiB is the strict cap", () => {
     const envelope = { type: "state", requestId: "request", data: { text: "" } };
     const overhead = encoder.encode(JSON.stringify(envelope)).byteLength;
     const payloadBytes = 32 * MIB - overhead;
@@ -34,16 +34,16 @@ describe("expanded analysis graph transport budget", () => {
     expect(assembler.bytes).toBe(0);
     expect(assembler.transfers.size).toBe(0);
     envelope.data.text += "x";
-    expect(() => encodeTransport(envelope, "project", "overflow")).toThrow("32 MiB");
+    expect(encodeTransport(envelope, "project", "extended").length).toBeGreaterThan(0);
   });
 
   test("byte and fragment limits stay independent and partial transfers are released on overflow", () => {
-    expect(() => new ChunkAssembler().push(fragment("count", 0, 130, "x"))).toThrow("格式无效");
+    expect(() => new ChunkAssembler().push(fragment("count", 0, 386, "x"))).toThrow("格式无效");
     expect(() => new ChunkAssembler().push(fragment("single", 0, 2, "x".repeat(256 * 1024 + 1))))
       .toThrow("256 KiB");
     const shared = new ChunkAssembler({ maxBytes: 10 });
     shared.push(fragment("first", 0, 2, "123456"));
-    expect(() => shared.push(fragment("second", 0, 2, "12345"))).toThrow("32 MiB");
+    expect(() => shared.push(fragment("second", 0, 2, "12345"))).toThrow("96 MiB");
     expect(shared.transfers.size).toBe(1);
     expect(shared.bytes).toBe(6);
     shared.clear();

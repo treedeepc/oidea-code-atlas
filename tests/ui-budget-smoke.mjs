@@ -2,8 +2,8 @@
 import { makeFixture } from "./ui-fixture.js";
 
 const MiB = 1024 * 1024;
-const defaults = { maxFiles: 2000, maxFileBytes: MiB, maxTotalBytes: 32 * MiB, maxNodes: 12000,
-  maxEdges: 60000, maxNodeBytes: 5 * MiB, maxEdgeBytes: 2 * MiB, maxGraphBytes: 8 * MiB };
+const defaults = { maxFiles: 5000, maxFileBytes: 2 * MiB, maxTotalBytes: 64 * MiB, maxNodes: 25000,
+  maxEdges: 100000, maxNodeBytes: 12 * MiB, maxEdgeBytes: 6 * MiB, maxGraphBytes: 24 * MiB };
 export function makeAnalysisBudgetFixture() {
   const state = makeFixture();
   state.analysisBudgetDefaults = { ...defaults };
@@ -28,17 +28,17 @@ export async function verifyAnalysisBudgets(page, { check, includes, screenshots
     "设置提供八项实际预算，数值输入与单位齐全");
   check(await value("config-max-files") === "800" && await value("config-max-nodes") === "6000" &&
     await value("config-max-file-kib") === "512", "已保存的旧预算保持原值，不被新默认值覆盖");
-  check(await value("config-max-total-mib") === "32" && await value("config-max-node-mib") === "5" &&
-    await value("config-max-edge-mib") === "2" && await value("config-max-graph-mib") === "8",
+  check(await value("config-max-total-mib") === "64" && await value("config-max-node-mib") === "12" &&
+    await value("config-max-edge-mib") === "6" && await value("config-max-graph-mib") === "24",
     "旧配置缺少的新字段采用宿主推荐预算");
   await page.locator("#config-provider").fill("keep-provider");
   await page.locator("#config-metadata").check();
   await page.locator("#restore-analysis-budgets").click();
-  check(await value("config-max-files") === "2000" && await value("config-max-nodes") === "12000" &&
-    await value("config-max-file-kib") === "1024" && await value("config-provider") === "keep-provider" &&
+  check(await value("config-max-files") === "5000" && await value("config-max-nodes") === "25000" &&
+    await value("config-max-file-kib") === "2048" && await value("config-provider") === "keep-provider" &&
     await page.locator("#config-metadata").isChecked(), "恢复推荐预算只更新八项数字，保留其它设置草稿");
-  await page.locator("#config-max-node-mib").fill("12");
-  await page.locator("#config-max-edge-mib").fill("8");
+  await page.locator("#config-max-node-mib").fill("48");
+  await page.locator("#config-max-edge-mib").fill("32");
   const beforeInvalid = await saveCount();
   await page.locator("#save-config").click();
   await includes(page, "settings-status", "预算之和不能超过");

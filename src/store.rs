@@ -8,7 +8,9 @@ const MANIFEST: &str = ".atlas/manifest.json";
 const CONFIG: &str = ".atlas/config.toml";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 // 宿主单文件读写上限为 16 MiB；地图单列预算，不扩大成果记录预算。
-const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_PART_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_FORMAT: &str = "atlas-graph-chunks-v1";
 const MAX_RECORDS: usize = 10_000;
 const DEFAULT_IGNORE: &str =
     "# Atlas 的项目阅读数据默认不纳入 Git；按团队约定显式选择共享内容。\n*\n";
@@ -39,6 +41,15 @@ struct Manifest {
     analyses: Vec<RecordRef>,
     requests: RecordRef,
     view: RecordRef,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkedGraphCache {
+    format: String,
+    sha256: String,
+    bytes: usize,
+    parts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -358,21 +369,79 @@ impl<'a> AtlasStore<'a> {
                 text.len()
             ));
         }
-        // 首次只有地图缓存时也应忽略生成物，不能等到用户写第一条笔记。
         if self.read_bounded(".atlas/.gitignore")?.is_none() {
             self.files.write(".atlas/.gitignore", DEFAULT_IGNORE)?;
         }
-        // cache 只含可重建地图；更新缓存不碰 notes/reading/analysis 的清单。
-        self.files.write(".atlas/cache/graph.json", &text)
+        // 单个宿主文件最多16MiB。超大图先写入不可变分片，最后一次写入索引作为提交点。
+        if text.len() <= CACHE_PART_BYTES {
+            return self.files.write(".atlas/cache/graph.json", &text);
+        }
+        let hash = content_hash(&text);
+        let mut parts = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + CACHE_PART_BYTES).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                return Err("地图缓存分片边界无效".into());
+            }
+            let path = format!(".atlas/cache/graph-{}-{}.json.part", hash, parts.len());
+            self.files.write(&path, &text[start..end])?;
+            parts.push(path);
+            start = end;
+        }
+        let pointer = ChunkedGraphCache {
+            format: CACHE_FORMAT.into(),
+            sha256: hash,
+            bytes: text.len(),
+            parts,
+        };
+        self.files
+            .write(".atlas/cache/graph.json", &json(&pointer)?)
     }
 
     pub fn load_cached_graph(&self) -> Result<Option<Graph>, String> {
-        let Some(text) = self.files.read(".atlas/cache/graph.json")? else {
+        let Some(raw) = self.files.read(".atlas/cache/graph.json")? else {
             return Ok(None);
         };
-        if text.len() > MAX_CACHE_BYTES {
-            return Err("地图缓存超过 16 MiB 安全读取上限，原文件已保留".into());
+        if raw.len() > MAX_CACHE_BYTES {
+            return Err("地图缓存超过 64 MiB 安全读取上限，原文件已保留".into());
         }
+        let header: serde_json::Value = parse(&raw, ".atlas/cache/graph.json")?;
+        let text = if header.get("format").and_then(|v| v.as_str()) == Some(CACHE_FORMAT) {
+            let pointer: ChunkedGraphCache = parse(&raw, ".atlas/cache/graph.json")?;
+            if pointer.sha256.len() != 64
+                || !pointer.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+                || pointer.bytes <= CACHE_PART_BYTES
+                || pointer.bytes > MAX_CACHE_BYTES
+                || pointer.parts.len() < 2
+                || pointer.parts.len() > 9
+            {
+                return Err("地图缓存分片索引非法".into());
+            }
+            let mut combined = String::with_capacity(pointer.bytes);
+            for (index, path) in pointer.parts.iter().enumerate() {
+                if *path != format!(".atlas/cache/graph-{}-{}.json.part", pointer.sha256, index) {
+                    return Err("地图缓存分片路径不匹配".into());
+                }
+                let part = self.files.read(path)?.ok_or("地图缓存分片缺失")?;
+                if part.is_empty()
+                    || part.len() > CACHE_PART_BYTES
+                    || combined.len().saturating_add(part.len()) > pointer.bytes
+                {
+                    return Err("地图缓存分片大小异常".into());
+                }
+                combined.push_str(&part);
+            }
+            if combined.len() != pointer.bytes || content_hash(&combined) != pointer.sha256 {
+                return Err("地图缓存分片校验失败".into());
+            }
+            combined
+        } else {
+            raw
+        };
         let graph: Graph = parse(&text, ".atlas/cache/graph.json")?;
         schema(graph.schema_version)?;
         Ok(Some(graph))
