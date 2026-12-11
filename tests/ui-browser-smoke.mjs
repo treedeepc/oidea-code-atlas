@@ -36,6 +36,39 @@ const includes = async (page, id, expected) => {
   return true;
 };
 
+function makeNavigationIconsFixture() {
+  const fixture = makeFixture();
+  const target = fixture.graph.nodes.find(node => node.id === "lib");
+  const file = { ...target, id: "nav-source-file", name: "main.rs", qualifiedName: "atlas_ui_fixture::main.rs",
+    kind: "file", parentId: "lib", entryPoint: false };
+  fixture.graph.nodes.push(file);
+  fixture.graph.edges.push({ id: "contains-nav-source-file", from: "lib", to: file.id,
+    kind: "contains", confidence: "confirmed", evidence: "文件层级", conditions: [] });
+  fixture.workspace.view = { ...fixture.workspace.view, tab: "map",
+    expanded: ["root", "pkg", "lib", "index"], selectedNode: "build", filters: ["layout:compact-v2"] };
+  return fixture;
+}
+
+async function verifyNavigationIcons(page) {
+  for (const [id, kind] of [["lib", "target"], ["nav-source-file", "file"], ["index", "module"], ["build", "function"]]) {
+    const row = page.locator('.node-item[data-node-id="' + id + '"]');
+    await row.waitFor();
+    check(await row.locator('.node-kind-icon.kind-' + ({ target: "target", file: "file", module: "module", function: "function" })[kind] + ' svg path').count() > 0,
+      kind + " 导航节点使用专用矢量图标");
+  }
+  for (const id of ["lib", "build"]) {
+    const row = page.locator('.node-item[data-node-id="' + id + '"]');
+    check(await row.evaluate(node => {
+      const title = node.querySelector('.node-title'), label = title.querySelector('.node-label'),
+        entry = title.querySelector('.node-entry'), type = title.querySelector('.node-type');
+      return Boolean(entry && label.nextElementSibling === entry && entry.nextElementSibling === type &&
+        entry.getBoundingClientRect().left >= label.getBoundingClientRect().right - 1 &&
+        entry.getBoundingClientRect().right <= type.getBoundingClientRect().left + 1 &&
+        !node.querySelector(':scope > .node-entry'));
+    }), "入口贴在名称后面，类型仍靠右：" + id);
+  }
+}
+
 function makeNodeContextFixture() {
   const fixture = makeFixture(), prototype = fixture.graph.nodes.find(node => node.id === "build");
   const basePackage = fixture.graph.packages[0];
@@ -3509,6 +3542,7 @@ try {
     process.env.ATLAS_UI_ONLY === "module-expansion" ? makeModuleExpansionFixture() :
     process.env.ATLAS_UI_ONLY === "analysis-budgets" ? makeAnalysisBudgetFixture() :
     process.env.ATLAS_UI_ONLY === "source-comments" ? makeSourceCommentsFixture() :
+    process.env.ATLAS_UI_ONLY === "nav-icons" ? makeNavigationIconsFixture() :
     ["node-context", "canvas-detail"].includes(process.env.ATLAS_UI_ONLY) ? makeNodeContextFixture() :
     process.env.ATLAS_UI_ONLY === "api-permissions" ? makeApiPermissionFixture() :
     ["stream-preview", "stream-terminal"].includes(process.env.ATLAS_UI_ONLY) ? makeStreamingFixture() :
@@ -3533,6 +3567,8 @@ try {
     await verifyNodeMenu(page);
   } else if (process.env.ATLAS_UI_ONLY === "node-context") {
     await verifyNodeContext(page);
+  } else if (process.env.ATLAS_UI_ONLY === "nav-icons") {
+    await verifyNavigationIcons(page);
   } else if (process.env.ATLAS_UI_ONLY === "canvas-detail") {
     await verifyCanvasNodeDetail(page);
   } else if (process.env.ATLAS_UI_ONLY === "source-comments") {

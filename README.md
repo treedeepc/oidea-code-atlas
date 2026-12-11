@@ -150,7 +150,7 @@ cargo clippy --locked --all-targets -- -D warnings
 bun test tests/ui-core.test.js
 openidea-plugin build
 openidea-plugin check
-openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.15.oiplugin
+openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.16.oiplugin
 ~~~
 
 本地链接交付前端修改时，需同步递增 plugin.toml、Cargo.toml 及 Cargo.lock 中 Atlas 自身的版本，再构建和打包。OpenIDEA 0.1.59 使用插件版本生成链接页面及相对资源的地址；同版本重编译 Wasm 会保留已打开的旧页面，资源还可能命中长期缓存。版本更新让宿主切换到新的页面地址，使网页与后端协议一起更新。

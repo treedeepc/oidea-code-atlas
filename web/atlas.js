@@ -77,12 +77,13 @@ function button(value, className, action, title) {
 // 图标仅来自固定路径表，用户源码与名称始终通过 textContent 显示。
 const ICON_PATHS = {
   code: ["M8 5 2 12l6 7m8-14 6 7-6 7M14 3l-4 18"],
-  file: ["M14 3H5v18h14V8l-5-5Z", "M14 3v5h5M8 12h8M8 16h5"],
+  // 图标统一为 IDE 风格的 24px 线性图形；导航与节点类别保持同一套语义。
+  file: ["M6 3h9l5 5v13H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z", "M15 3v6h5M8 13h8M8 17h6"],
   package: ["m12 3 9 5v8l-9 5-9-5V8l9-5Z", "m3 8 9 5 9-5M12 13v8M7.5 5.5l9 5"],
   project: ["M3 7h7l2 3h9v10H3V7Z", "M3 7V4h7l2 3h7v3"],
-  module: ["M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
-  function: ["M7 4H5v16h2M17 4h2v16h-2M9 12h6M12 9v6"],
-  target: ["M12 3v3M12 18v3M3 12h3M18 12h3", "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Z"],
+  module: ["M4 4h7v7H4zM15 4h5v5h-5zM15 15h5v5h-5zM4 15h7v5H4z", "M11 7h4M11 18h4M7 11v4"],
+  function: ["M9 5C6.5 5 6 6.5 6 9v6c0 2.5-.5 4-3 4", "M3 12h7", "M14 8l6 8M20 8l-6 8"],
+  target: ["M5 3v18", "M5 4h13l-3 5 3 5H5", "M8 18h12"],
   type: ["M12 3 3 8v8l9 5 9-5V8l-9-5Z", "M3 8l9 5 9-5M12 13v8"],
   macro: ["m13 2-8 12h6l-1 8 9-12h-6l1-8Z"],
   chevron: ["m9 5 7 7-7 7"],
@@ -919,13 +920,15 @@ function renderNodeList() {
       select.setAttribute("aria-controls", "node-context-menu");
       if (node.id === view.selectedNode) select.setAttribute("aria-current", "true");
       const content = element("span", "node-copy"), title = element("span", "node-title");
-      title.append(element("span", "node-label", node.name), element("span", "node-type", typeLabel));
+      title.append(element("span", "node-label", node.name));
+      if (node.entryPoint) title.append(element("span", "node-entry", "入口"));
+      title.append(element("span", "node-type", typeLabel));
       content.append(title, element("span", "node-location", detail));
       const glyph = element("span", "node-kind-icon kind-" + nodeIcon(node.kind));
       glyph.append(icon(nodeIcon(node.kind)));
       select.append(glyph, content);
       row.append(toggle, select);
-      if (node.entryPoint) { const entryFlag = element("span", "node-entry", "入口"); row.append(entryFlag); }
+      // 入口贴着名字而不是在右侧类型标记下面；两者仍为独立非交互标签。
       if (view.pinned.includes(node.id)) row.append(icon("pin", "pin-indicator"));
       body.append(row);
     }

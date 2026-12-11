@@ -253,7 +253,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .node-item > .node-select { display: flex; align-items: center; gap: 7px; border: 0; text-align: left; color: var(--fg); background: transparent; padding: 3px 0; flex: 1; min-width: 0; }
 .node-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0; }
 .node-title { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.node-label { font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.node-label { font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
 /* 类型色只作用于标签、图标和小标记；选中卡片继续使用宿主选择色。 */
 [data-node-kind] { --node-type-color: var(--muted); }
 [data-node-kind="file"], [data-node-kind="target"] { --node-type-color: var(--type-file); }
@@ -265,12 +265,12 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 [data-node-kind="impl"] { --node-type-color: var(--type-impl); }
 [data-node-kind="macro"] { --node-type-color: var(--type-macro); }
 [data-node-kind="constant"], [data-node-kind="static"] { --node-type-color: var(--type-constant); }
-.node-type { color: var(--node-type-color, var(--muted)); font-size: 10px; font-weight: 400; flex: 0 0 auto; max-width: 58px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.node-type { color: var(--node-type-color, var(--muted)); font-size: 10px; font-weight: 400; margin-left: auto; flex: 0 0 auto; max-width: 58px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-location { display: block; font: 11px/1.5 var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-kind-icon { display: inline-flex; align-items: center; justify-content: center; width: 23px; height: 25px; color: var(--node-type-color, var(--muted)); flex: 0 0 auto; }
 .node-kind-icon .ui-icon { width: 16px; height: 16px; }
 .node-item .pin-indicator { color: var(--accent); width: 12px; height: 12px; }
-.node-entry { font-size: 9px; color: var(--accent); border-radius: 3px; background: color-mix(in srgb, var(--accent) 8%, transparent); padding: 1px 3px; flex: 0 0 auto; }
+.node-entry { font-size: 9px; color: var(--accent); border-radius: 3px; background: color-mix(in srgb, var(--accent) 8%, transparent); padding: 1px 3px; flex: 0 0 auto; line-height: 1.3; white-space: nowrap; }
 .sidebar-footer { border-top: 1px solid var(--border); padding: 4px 8px; color: var(--muted); font-size: 11px; }
 .graph-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .graph-viewport { flex: 1; min-height: 180px; position: relative; background-color: var(--bg); overflow: hidden; touch-action: none; cursor: grab; background-image: radial-gradient(var(--border) .8px,transparent .8px); background-size: 18px 18px; }
