@@ -229,6 +229,11 @@ async function receive(raw) {
     if (entry?.type === "ai-import-result" && ui.aiResult?.requestId === entry.payload.requestId) {
       $("ai-result-status").textContent = explanation + " 输入已保留。";
     }
+    if (code === "STALE_SOURCE" && entry?.type === "open-source") {
+      // 用户明确发起的跳转失败不能自动重启大项目分析；仍可选择新图中的节点重试。
+      showBanner("当前文件或地图快照已更新，未执行 Source 跳转。请在地图中重新选择源码后重试。", "warning", "source-navigation");
+      renderStatus(); return;
+    }
     if (code === "STALE_SOURCE") { recoverStaleSource(entry); renderStatus(); return; }
     if (["ready", "refresh"].includes(entry?.type) && ui.staleRecovery?.projectId === currentProject(state)) ui.staleRecovery.phase = "failed";
     if (code === "WINDOW_MODE_UNAVAILABLE" && entry?.type === "set-window-mode" && entry.payload.mode === "window") {
@@ -666,10 +671,13 @@ function renderStatus() {
   $("brand-language").title = languages.tooltip;
   const busy = isBusy("ready") || isBusy("refresh");
   const status = !connected ? "disconnected" : busy ? "loading" : state.status || "empty";
+  const progress = state.analysisProgress;
   const labels = { disconnected: "未连接宿主", loading: "正在分析", ready: "已就绪", empty: "等待分析",
-    partial: "部分覆盖", stale: "快照待更新", cached: "缓存快照", error: "需要重试" };
+    partial: "部分覆盖", stale: "快照待更新", cached: "缓存快照", paused: "分析待续", error: "需要重试" };
+  const progressLabel = progress?.total > 0 ? ` · ${progress.completed} / ${progress.total} 文件` : " · 准备范围";
   $("connection-status").className = "status-pill " + status;
-  $("connection-status").lastElementChild.textContent = labels[status] || status;
+  $("connection-status").lastElementChild.textContent = status === "loading" && progress ?
+    labels.loading + progressLabel : labels[status] || status;
   $("project-name").textContent = state.graph?.project?.name || (state.projectRoot ? state.projectRoot.split("/").filter(Boolean).at(-1) : "源码阅读工作区");
   $("project-path").textContent = state.projectRoot || "等待项目上下文";
   $("refresh").disabled = !connected || busy;
@@ -695,7 +703,9 @@ function renderStatus() {
   $("footer-project").replaceChildren(element("span", "status-dot"), document.createTextNode(
     currentProject(state) ? (state.graph?.project?.name || "当前项目") : "等待宿主"));
   const coverage = state.graph?.coverage;
-  $("footer-coverage").textContent = coverage ? coverage.filesAnalyzed + " / " + coverage.filesDiscovered + " 文件 · " +
+  $("footer-coverage").textContent = progress ?
+    (progress.total > 0 ? `分批分析 ${progress.completed} / ${progress.total} 文件 · 已保存阶段结果` : "正在准备分批分析 · 现有源码图仍可阅读") :
+    coverage ? coverage.filesAnalyzed + " / " + coverage.filesDiscovered + " 文件 · " +
     (coverage.truncated ? "已截断" : state.status === "stale" ? "快照待更新" : "仅静态证据") : "仅展示已获得的源码证据";
   $("footer-revision").textContent = ".atlas/ · " + (revision() ? "r" + revision() : "尚未保存");
   const noteDirty = [...ui.noteDrafts.values()].some(d => d.projectId === currentProject(state) && d.dirty);
@@ -848,6 +858,12 @@ function renderMap() {
     (ui.visible.truncated ? " · 画布显示前 " + GRAPH_LIMIT + " 个，请聚焦或搜索" : "") : "";
   if (state.graph?.coverage?.truncated) $("graph-info").textContent +=
     ($("graph-info").textContent ? " · " : "") + "部分覆盖：源码分析已截断";
+  if (ui.visible.fileScope && ui.visible.fileScope.relationCount === 0) {
+    $("graph-info").textContent += " · " +
+      (state.analysisProgress || state.graph?.coverage?.truncated ?
+        "当前范围暂无已取得的上下游关系；分析未完整覆盖，不能据此判断没有调用方或依赖" :
+        "当前范围暂无可展示的直接关系");
+  }
   for (const direction of ["upstream", "downstream"]) {
     $(direction).setAttribute("aria-pressed", String(isRelationScope() && ui.direction === direction));
     $(direction).title = isRelationScope() ? "查看当前" + (ui.analysisScope?.kind === "package" ? "包" : ui.analysisScope ? "目录" : "文件") + "的" + (direction === "upstream" ? "上游" : "下游") + "，再次点击恢复双向" : "";
@@ -1291,7 +1307,10 @@ function setupNodeMenu() {
     activationGuard = { until: performance.now() + 350, bounds: menu.getBoundingClientRect() };
     closeNodeMenu(true);
     // 先关菜单再发送，双击不会重复提交；项目/快照变化后旧目标也不能误跳转。
-    if (target.projectId !== currentProject(state) || target.snapshotId !== snapshot(state)) return;
+    if (target.projectId !== currentProject(state) || target.snapshotId !== snapshot(state)) {
+      toast("项目地图刚刚更新，请在新图中的节点上重新选择「跳转 Source」。", "error");
+      return;
+    }
     if (connected && canOpenSource(graphIndex.nodes.get(target.nodeId))) send("open-source", { nodeId: target.nodeId });
   });
   for (const [id, surface, selector] of [["graph-viewport", "graph", ".graph-node"], ["node-list", "navigation", ".node-item"]]) {

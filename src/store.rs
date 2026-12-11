@@ -357,6 +357,15 @@ impl<'a> AtlasStore<'a> {
     }
 
     pub fn cache_graph(&self, graph: &Graph) -> Result<(), String> {
+        self.cache_graph_at(graph, "graph")
+    }
+
+    /// 分批分析只写 staging，正式缓存保留上次完整可读的关系图。
+    pub fn cache_staging_graph(&self, graph: &Graph) -> Result<(), String> {
+        self.cache_graph_at(graph, "staging")
+    }
+
+    fn cache_graph_at(&self, graph: &Graph, name: &str) -> Result<(), String> {
         schema(graph.schema_version)?;
         if graph.project.id.is_empty() || graph.snapshot_id.is_empty() {
             return Err("地图缺少项目或快照身份".into());
@@ -374,7 +383,9 @@ impl<'a> AtlasStore<'a> {
         }
         // 单个宿主文件最多16MiB。超大图先写入不可变分片，最后一次写入索引作为提交点。
         if text.len() <= CACHE_PART_BYTES {
-            return self.files.write(".atlas/cache/graph.json", &text);
+            return self
+                .files
+                .write(&format!(".atlas/cache/{name}.json"), &text);
         }
         let hash = content_hash(&text);
         let mut parts = Vec::new();
@@ -387,7 +398,7 @@ impl<'a> AtlasStore<'a> {
             if end == start {
                 return Err("地图缓存分片边界无效".into());
             }
-            let path = format!(".atlas/cache/graph-{}-{}.json.part", hash, parts.len());
+            let path = format!(".atlas/cache/{name}-{}-{}.json.part", hash, parts.len());
             self.files.write(&path, &text[start..end])?;
             parts.push(path);
             start = end;
@@ -399,19 +410,28 @@ impl<'a> AtlasStore<'a> {
             parts,
         };
         self.files
-            .write(".atlas/cache/graph.json", &json(&pointer)?)
+            .write(&format!(".atlas/cache/{name}.json"), &json(&pointer)?)
     }
 
     pub fn load_cached_graph(&self) -> Result<Option<Graph>, String> {
-        let Some(raw) = self.files.read(".atlas/cache/graph.json")? else {
+        self.load_cached_graph_at("graph")
+    }
+
+    pub fn load_staging_graph(&self) -> Result<Option<Graph>, String> {
+        self.load_cached_graph_at("staging")
+    }
+
+    fn load_cached_graph_at(&self, name: &str) -> Result<Option<Graph>, String> {
+        let cache_path = format!(".atlas/cache/{name}.json");
+        let Some(raw) = self.files.read(&cache_path)? else {
             return Ok(None);
         };
         if raw.len() > MAX_CACHE_BYTES {
             return Err("地图缓存超过 64 MiB 安全读取上限，原文件已保留".into());
         }
-        let header: serde_json::Value = parse(&raw, ".atlas/cache/graph.json")?;
+        let header: serde_json::Value = parse(&raw, &cache_path)?;
         let text = if header.get("format").and_then(|v| v.as_str()) == Some(CACHE_FORMAT) {
-            let pointer: ChunkedGraphCache = parse(&raw, ".atlas/cache/graph.json")?;
+            let pointer: ChunkedGraphCache = parse(&raw, &cache_path)?;
             if pointer.sha256.len() != 64
                 || !pointer.sha256.bytes().all(|c| c.is_ascii_hexdigit())
                 || pointer.bytes <= CACHE_PART_BYTES
@@ -423,7 +443,7 @@ impl<'a> AtlasStore<'a> {
             }
             let mut combined = String::with_capacity(pointer.bytes);
             for (index, path) in pointer.parts.iter().enumerate() {
-                if *path != format!(".atlas/cache/graph-{}-{}.json.part", pointer.sha256, index) {
+                if *path != format!(".atlas/cache/{name}-{}-{}.json.part", pointer.sha256, index) {
                     return Err("地图缓存分片路径不匹配".into());
                 }
                 let part = self.files.read(path)?.ok_or("地图缓存分片缺失")?;
@@ -442,7 +462,7 @@ impl<'a> AtlasStore<'a> {
         } else {
             raw
         };
-        let graph: Graph = parse(&text, ".atlas/cache/graph.json")?;
+        let graph: Graph = parse(&text, &cache_path)?;
         schema(graph.schema_version)?;
         Ok(Some(graph))
     }

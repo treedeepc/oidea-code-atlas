@@ -425,6 +425,8 @@ mod tests {
             warnings: vec![],
             status: "ready".into(),
             dirty: false,
+            progress: None,
+            staging_graph: None,
         }
     }
 

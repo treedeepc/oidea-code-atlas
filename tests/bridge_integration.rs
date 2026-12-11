@@ -1458,6 +1458,43 @@ fn native_window_missing_host_action_is_reported_without_fallback() {
     assert_eq!(*fallback_calls.borrow(), 0);
 }
 
+// 更新另一个源码文件时，允许用户定位旧图中未变化的文件；
+// 当前文件内容不同则仍必须拒绝，不能用过期位置误跳转。
+#[test]
+fn source_navigation_stays_available_during_background_refresh_if_file_is_unchanged() {
+    let (host, mut plugin, state) = setup();
+    let selected = node(&state, "greet");
+    plugin.handle_events(
+        &[Event::FilesChanged(FilesChanged {
+            project: Some(ROOT.into()),
+            modified: vec!["/project/src/other.rs".into()],
+            ..Default::default()
+        })],
+        &host.invocation(),
+    );
+    assert!(host.timers().contains_key(&current_refresh_timer(&host)));
+    let opened = success(
+        &mut plugin,
+        &host,
+        "open-source",
+        json!({"nodeId":selected["id"]}),
+    );
+    assert_eq!(opened["opened"], true);
+    assert_eq!(
+        host.opened_locations().last().unwrap().0,
+        "/project/src/lib.rs"
+    );
+    host.add_file("src/lib.rs", "pub fn greet() { changed(); }\n");
+    let reply = send(
+        &mut plugin,
+        &host,
+        "open-source",
+        json!({"nodeId":selected["id"]}),
+    );
+    assert_eq!(reply["error"]["code"], "STALE_SOURCE");
+    assert_eq!(host.opened_locations().len(), 1);
+}
+
 #[test]
 fn source_navigation_uses_current_declaration_identifiers_and_utf16() {
     let (host, mut plugin, _) = setup();

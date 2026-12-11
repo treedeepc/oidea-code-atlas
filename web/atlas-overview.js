@@ -329,7 +329,7 @@ export function renderProjectOverview(container, options = {}) {
     empty.dataset.overviewEmpty = "";
     empty.append(element("h3", "", cache ? "架构缓存无法显示" : "从项目结构开始理解代码"),
       element("p", "", cache ? "已保留原记录，请刷新架构图重新生成可验证的结构。" :
-        "AI 将按职责组织模块，说明主要依赖，并为每个结论附上源码依据。生成结果保存在当前项目的 .atlas 中。"));
+        "Agent 将按职责组织模块，说明主要依赖，并为每个结论附上源码依据。"));
     if (!configured) empty.append(action("configure-empty", "配置模型", options.onConfigure, !options.connected));
     container.append(empty);
     restoreFocus();

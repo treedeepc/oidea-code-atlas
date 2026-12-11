@@ -14,6 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const VIEW_ID: &str = "atlas";
 // 宿主未分组插件视图的工具窗口 ID；网页不能提供其它窗口或宿主命令。
 const TOOL_WINDOW_ID: &str = "plugin.treedeep.atlas.atlas";
+fn analysis_timer(project_id: &str) -> String {
+    stable_id("atlas-batch", project_id)
+}
 fn refresh_timer(project_id: &str) -> String {
     stable_id("atlas-refresh", project_id)
 }
@@ -24,6 +27,7 @@ mod analysis_notes;
 mod analysis_scope;
 mod api_authorization;
 mod global_ai;
+mod incremental;
 mod overview;
 
 #[derive(Clone, Debug, Serialize)]
@@ -142,10 +146,13 @@ struct Session {
     warnings: Vec<String>,
     status: String,
     dirty: bool,
+    progress: Option<incremental::AnalysisProgress>,
+    // 后台新图与当前展示的完整地图隔离：未完成前不破坏现有上下游关系。
+    staging_graph: Option<Graph>,
 }
 
 // 范围是阅读意图，源码节点仍使用原有包、目标和模块身份，不能伪造目录节点。
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AnalysisSelection {
     kind: String,
@@ -256,6 +263,7 @@ impl AtlasBridge {
         for session in self.sessions.values() {
             host::cancel_schedule(&ai::stream_timer(&session.workspace.config.project_id));
             host::cancel_schedule(&refresh_timer(&session.workspace.config.project_id));
+            host::cancel_schedule(&analysis_timer(&session.workspace.config.project_id));
             host::cancel_schedule(&ai::host_result_timer(&session.workspace.config.project_id));
         }
     }
@@ -319,7 +327,39 @@ impl AtlasBridge {
                 warnings.push(format!("中断状态尚未保存：{error}"));
             }
         }
-        let status = if graph.is_some() { "cached" } else { "empty" }.into();
+        let mut progress = incremental::load_progress(&files).unwrap_or(None);
+        let mut staging_graph = if progress.as_ref().is_some_and(|p| p.cursor > 0) {
+            match store.load_staging_graph() {
+                Ok(value) => value,
+                Err(error) => {
+                    warnings.push(format!("阶段关系图无法恢复：{error}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if progress.as_ref().is_some_and(|p| {
+            p.project_id != workspace.config.project_id
+                || p.config_hash != incremental::config_hash(&workspace.config.analysis)
+                || (p.cursor > 0
+                    && staging_graph.as_ref().is_none_or(|g| {
+                        g.project.id != p.project_id || g.snapshot_id != p.snapshot_id
+                    }))
+        }) {
+            warnings.push("先前的分批进度与当前源码地图或设置不匹配，已暂停；可重新分析。".into());
+            progress = None;
+            staging_graph = None;
+        }
+        let dirty = graph.is_none() && progress.is_none();
+        let status = if progress.is_some() {
+            "paused"
+        } else if graph.is_some() {
+            "cached"
+        } else {
+            "empty"
+        }
+        .into();
         self.sessions.insert(
             root.clone(),
             Session {
@@ -328,7 +368,10 @@ impl AtlasBridge {
                 graph,
                 warnings,
                 status,
-                dirty: true,
+                // 旧缓存先可用，不要在 ready 上自动重建大图并耗尽 Wasm fuel。
+                dirty,
+                progress,
+                staging_graph,
             },
         );
         Ok(root)
@@ -352,6 +395,11 @@ impl AtlasBridge {
         }
         json!({
             "graph":session.graph,"workspace":workspace,"projectRoot":session.root,
+            "analysisProgress":session.progress.as_ref().map(|p| json!({
+                "phase":if p.cursor == 0 {"preparing"} else {"analyzing"},
+                "completed":p.cursor,"total":p.total,"batchSize":incremental::BATCH_FILES,
+                "resumable":true,
+            })),
             "analysisBudgetDefaults":AnalysisConfig::default(),
             "projectId":session.workspace.config.project_id,"status":session.status,"warnings":session.warnings,
             "hostReceivers":self.host_result_state(session),
@@ -671,8 +719,9 @@ impl AtlasBridge {
             &session.workspace.config,
             &task,
             focused_file.as_ref(),
+            None,
         )
-        .and_then(|(input, warnings, discovered)| {
+        .and_then(|(input, warnings, discovered, _)| {
             let analyzed = match focused_file.as_ref() {
                 Some(selection) if selection.is_file() => {
                     analysis::analyze_file(&input, &selection.path)
@@ -779,6 +828,42 @@ impl AtlasBridge {
             .and_then(|graph| graph.nodes.iter().find(|node| node.id == id))
             .cloned()
             .ok_or_else(|| BridgeError::new("NODE_NOT_FOUND", "节点已不存在，请刷新选择"))
+    }
+
+    // 仅供用户明确触发的编辑器跳转；当前图可以是正在续分析的缓存图，
+    // 但该节点身份、项目归属与文件当前完整内容指纹必须全部吻合。
+    fn verify_navigation_anchor(
+        &self,
+        session: &Session,
+        project: &Project,
+        anchor: &SourceAnchor,
+    ) -> Result<String> {
+        if anchor.project_id != session.workspace.config.project_id
+            || !session.graph.as_ref().is_some_and(|graph| {
+                graph
+                    .nodes
+                    .iter()
+                    .any(|node| node.source.as_ref() == Some(anchor))
+            })
+        {
+            return Err(BridgeError::new(
+                "SOURCE_MISMATCH",
+                "源码位置已不属于当前项目地图",
+            ));
+        }
+        let source = read_source(
+            project,
+            &session.root,
+            anchor,
+            &session.workspace.config.analysis,
+        )?;
+        if content_hash(&source) != anchor.content_hash {
+            return Err(BridgeError::new(
+                "STALE_SOURCE",
+                "文件已变化，请刷新地图后再跳转",
+            ));
+        }
+        Ok(source)
     }
 
     fn verify_anchor(
@@ -897,8 +982,13 @@ impl AtlasBridge {
                     session.workspace = latest;
                     session.dirty = true;
                 }
-                if kind == "refresh" || session.dirty || session.graph.is_none() {
-                    self.refresh(session, project)?;
+                if kind == "refresh" {
+                    self.begin_bounded_refresh(session, project, true)?;
+                } else if session.progress.is_some() {
+                    session.status = "loading".into();
+                    host::schedule(&analysis_timer(&session.workspace.config.project_id), 250)?;
+                } else if session.dirty || session.graph.is_none() {
+                    self.begin_bounded_refresh(session, project, false)?;
                 }
                 if let Err(error) = self.ensure_host_receivers(session) {
                     session.warnings.push(format!(
@@ -945,7 +1035,9 @@ impl AtlasBridge {
                         "外部库源码已在 Atlas 右栏预览；宿主原生跳转不支持该外部路径",
                     ));
                 }
-                let text = self.verify_anchor(session, project, anchor)?;
+                // 源码分析可能在后台分批进行。跳转只需当前文件通过版本指纹校验，
+                // 不能因为整个项目暂时 dirty/loading 就把右键跳转一并禁用。
+                let text = self.verify_navigation_anchor(session, project, anchor)?;
                 let path = absolute_path(&session.root, &anchor.path)?;
                 // 声明范围包含文档和属性；实际跳转使用当前文本的声明标识符，避免落在注释或同名属性上。
                 let position = semantic_position(&text, &node);
@@ -2177,6 +2269,7 @@ impl AtlasBridge {
                 if let Some(session) = self.sessions.remove(&root) {
                     host::cancel_schedule(&ai::stream_timer(&session.workspace.config.project_id));
                     host::cancel_schedule(&refresh_timer(&session.workspace.config.project_id));
+                    host::cancel_schedule(&analysis_timer(&session.workspace.config.project_id));
                     host::cancel_schedule(&ai::host_result_timer(
                         &session.workspace.config.project_id,
                     ));
@@ -2210,10 +2303,33 @@ impl AtlasBridge {
                 });
                 continue;
             }
+            if matches!(event, Event::Timer(id) if id == &analysis_timer(&project_id)) {
+                let _ = self.with_session(ctx, |this, session, project| {
+                    if let Err(error) = this.advance_bounded_refresh(session, project) {
+                        // 不保留失败的自动续跑定时器，否则下一次 ready 又会
+                        // 不断安排同一个失败批次，反复消耗宿主 CPU。
+                        session.progress = None;
+                        session.staging_graph = None;
+                        session.dirty = false;
+                        session.status = "paused".into();
+                        host::cancel_schedule(&analysis_timer(
+                            &session.workspace.config.project_id,
+                        ));
+                        let _ = incremental::discard_progress(project);
+                        session.warnings.push(format!(
+                            "分批分析已暂停，旧关系图可继续阅读；请手动重新分析：{}",
+                            error.message
+                        ));
+                        this.post(None, "state", this.state(session))?;
+                    }
+                    Ok(())
+                });
+                continue;
+            }
             if matches!(event, Event::Timer(id) if id == &refresh_timer(&project_id)) {
                 let _ = self.with_session(ctx, |this, session, project| {
                     if session.dirty {
-                        this.refresh(session, project)?;
+                        this.begin_bounded_refresh(session, project, false)?;
                     }
                     this.post(None, "state", this.state(session))?;
                     Ok(())
@@ -2256,12 +2372,28 @@ impl AtlasBridge {
                         })
                 })
             {
-                let _ = self.with_session(ctx, |this, session, _| {
-                    session.dirty = true;
-                    session.status = "stale".into();
+                let _ = self.with_session(ctx, |this, session, project| {
+                    if session.progress.is_some() {
+                        // 正在分批时源码更改会使早期批次的身份和调用依据失效。
+                        // 保留旧展示图，但废弃阶段缓存游标并暂停自动扫描。
+                        session.progress = None;
+                        session.staging_graph = None;
+                        session.status = "paused".into();
+                        session.dirty = false;
+                        host::cancel_schedule(&analysis_timer(
+                            &session.workspace.config.project_id,
+                        ));
+                        incremental::discard_progress(project)?;
+                        session
+                            .warnings
+                            .push("分批期间源码变化，已暂停自动分析；请手动重新分析。".into());
+                    } else {
+                        session.dirty = true;
+                        session.status = "stale".into();
+                        // 合并短时间内的源码事件；自己的 .atlas 保存不会触发源码重建循环。
+                        host::schedule(&refresh_timer(&session.workspace.config.project_id), 500)?;
+                    }
                     this.post(None, "state", this.state(session))?;
-                    // 合并短时间内的源码事件；自己的 .atlas 保存不会触发源码重建循环。
-                    host::schedule(&refresh_timer(&session.workspace.config.project_id), 500)?;
                     Ok(())
                 });
             }
@@ -2675,13 +2807,20 @@ fn validate_analysis_config(config: &AnalysisConfig) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct FilePage {
+    total: usize,
+    signature: String,
+}
+
 fn collect_project(
     project: &Project,
     root: &str,
     config: &AtlasConfig,
     task: &host::Task,
     focused_file: Option<&AnalysisSelection>,
-) -> Result<(ProjectInput, Vec<String>, usize)> {
+    slice: Option<(usize, usize)>,
+) -> Result<(ProjectInput, Vec<String>, usize, FilePage)> {
     validate_analysis_config(&config.analysis)?;
     let limit = config.analysis.max_files;
     let mut paths = BTreeSet::new();
@@ -2878,6 +3017,45 @@ fn collect_project(
         }
         ordered.truncate(limit);
     }
+    // 一次只读取少量实际源码；每批包含固定的 Cargo 清单以保留包身份，
+    // 避免恢复分析时重新读入此前批次的源码。签名用完整准入路径集识别目录变更。
+    let source_listing: Vec<_> = ordered
+        .iter()
+        .filter(|path| path.ends_with(".rs"))
+        .cloned()
+        .collect();
+    let page = FilePage {
+        total: source_listing.len(),
+        signature: stable_id("analysis-listing", &ordered.join("\0")),
+    };
+    if let Some((cursor, count)) = slice {
+        let mut batch: Vec<String> = ordered
+            .iter()
+            .filter(|path| {
+                !path.ends_with(".rs")
+                    && path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| matches!(name, "Cargo.toml" | "Cargo.lock"))
+            })
+            .take(24)
+            .cloned()
+            .collect();
+        // 每批重用有界的模块入口文件，保持后续源码的真实模块路径和包身份；
+        // 若只给孤立 .rs 文件而不给 mod.rs/lib.rs，会被标成 <unlinked>，
+        // 直接导致跨批上下游关系全部断裂。
+        batch.extend(
+            ordered
+                .iter()
+                .filter(|path| analysis::schedule::is_entry(path))
+                .take(32)
+                .cloned(),
+        );
+        batch.extend(source_listing.into_iter().skip(cursor).take(count));
+        let mut seen = BTreeSet::new();
+        batch.retain(|path| seen.insert(path.clone()));
+        ordered = batch;
+    }
     let mut files = Vec::new();
     let mut total = 0;
     for (index, path) in ordered.iter().enumerate() {
@@ -2975,6 +3153,7 @@ fn collect_project(
         },
         warnings,
         discovered,
+        page,
     ))
 }
 
@@ -3530,6 +3709,8 @@ mod host_boundary_tests {
                 warnings: vec![],
                 status: "ready".into(),
                 dirty: false,
+                progress: None,
+                staging_graph: None,
             },
         );
         let denied = reply(
@@ -3681,6 +3862,8 @@ mod host_boundary_tests {
                 warnings: vec![],
                 status: "ready".into(),
                 dirty: false,
+                progress: None,
+                staging_graph: None,
             },
         );
         let failed = reply(
@@ -3936,6 +4119,8 @@ mod host_boundary_tests {
                     warnings: vec![],
                     status: "ready".into(),
                     dirty: false,
+                    progress: None,
+                    staging_graph: None,
                 },
             );
             bridge
