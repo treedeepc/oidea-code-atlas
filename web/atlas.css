@@ -294,15 +294,29 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-node .node-accent { fill: var(--node-type-color, var(--muted)); }
 .graph-node .node-name { fill: var(--strong); font: 11px var(--mono); }
 .graph-node .node-meta { fill: var(--muted); font: 9px var(--sans); }
+.graph-node .node-directory { fill: var(--muted); font: 9px var(--mono); }
+.graph-node .node-comment { fill: var(--muted); font: 9px var(--sans); }
+.source-comment-tooltip { position: fixed; z-index: 120; display: flex; flex-direction: column; gap: 7px; width: min(390px, calc(100vw - 24px)); max-height: min(420px, calc(100vh - 24px)); padding: 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--fg); box-shadow: var(--shadow); }
+.source-comment-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12px; }
+.source-comment-heading strong { color: var(--strong); font-weight: 600; }
+.source-comment-heading span, .source-comment-hint { color: var(--muted); font-size: 10px; }
+.source-comment-context { max-height: 4.5em; overflow: hidden; color: var(--muted); font: 10px/1.5 var(--mono); white-space: pre-line; overflow-wrap: anywhere; flex-shrink: 0; }
+.source-comment-body { min-height: 0; overflow: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.65 var(--sans); }
+.source-comment-hint { flex-shrink: 0; margin: 0; padding-top: 6px; border-top: 1px solid var(--border); line-height: 1.6; }
 .graph-node .node-type { fill: var(--node-type-color, var(--muted)); font: inherit; }
 .graph-node .node-marker { fill: var(--accent); font: 10px var(--mono); }
-.graph-edge { fill: none; stroke: var(--edge-reference); stroke-width: 1.4; }
-.graph-edge.edge-structure { stroke: var(--edge-structure); stroke-width: 1.1; }
-.graph-edge.edge-call { stroke: var(--edge-call); stroke-width: 1.7; }
+.graph-edge, .graph-arrow { fill: none; stroke-width: 1.4; }
+.graph-edge { stroke: var(--edge-reference); }
+.graph-edge.edge-structure { stroke: var(--edge-structure); }
+.graph-edge.edge-structure, .graph-arrow.edge-structure { stroke-width: 1.1; }
+.graph-edge.edge-call { stroke: var(--edge-call); }
+.graph-edge.edge-call, .graph-arrow.edge-call { stroke-width: 1.7; }
 .graph-edge.edge-dependency { stroke: var(--edge-dependency); }
 .graph-edge.candidate { stroke-dasharray: 5 4; }
-.graph-edge.selected-edge { stroke-width: 2.3; }
-.graph-edge.in-path { stroke-width: 3; }
+.graph-edge.selected-edge, .graph-arrow.selected-edge { stroke-width: 2.3; }
+.graph-edge.in-path, .graph-arrow.in-path { stroke-width: 3; }
+/* 载体只绘制 marker；其 stroke-width 与可见线同步，箭头仍沿用原尺寸单位。 */
+.graph-arrow { stroke: none; pointer-events: none; }
 .edge-summary { fill: var(--muted); font: 9px var(--sans); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 /* 统计和图例参与正常布局，长文字换行也不会覆盖画布或相互叠压。 */
 .graph-statusbar { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; min-height: 28px; padding: 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex: 0 0 auto; min-width: 0; }
@@ -326,16 +340,20 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-group text { fill: var(--muted); font: 12px var(--sans); letter-spacing: .02em; }
 /* 节点动作与缩放共享一条工具带；窄面板按可用宽度换行，不缩小可点击控件。 */
 .graph-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 0 2px; min-height: 36px; padding: 1px 6px 2px; background: var(--surface); border-top: 1px solid var(--border); flex: 0 0 auto; min-width: 0; }
-.graph-edge { opacity: .65; pointer-events: none; }
+.graph-relation { opacity: .65; }
+.graph-edge { pointer-events: none; }
 .graph-edge-hit { fill: none; stroke: transparent; stroke-width: 14px; vector-effect: non-scaling-stroke; pointer-events: stroke; cursor: pointer; outline: none; }
 /* SVG 路径的原生 outline 是外接矩形，会被误读为连线；以实线加粗和两端高亮显示键盘焦点。 */
 .graph-edge-hit:focus-visible { outline: none; }
-.graph-edge-hit:focus-visible + .graph-edge { stroke-width: 3.5; opacity: 1; }
-.graph-edge.edge-focused { stroke-width: 3.3; opacity: 1; }
+.graph-edge.edge-focused, .graph-arrow.edge-focused { stroke-width: 3.3; }
+.graph-edge-hit:focus-visible + .graph-edge,
+.graph-edge-hit:focus-visible + .graph-edge + .graph-arrow { stroke-width: 3.5; }
+.graph-relation.edge-focused, .graph-relation:focus-within { opacity: 1; }
 .graph-node.edge-endpoint .node-box { stroke: var(--edge-call); stroke-width: 2.5; fill: color-mix(in srgb, var(--edge-call) 12%, var(--surface)); }
 .graph-node.edge-endpoint .node-accent { fill: var(--edge-call); }
 .graph-node.relationship-dimmed { opacity: .55; }
-.graph-edge.in-path, .graph-edge.selected-edge { opacity: .95; }
+.graph-relation.in-path, .graph-relation.selected-edge { opacity: .95; }
+.graph-relation:focus-within { opacity: 1; }
 .graph-zoom { margin-left: auto; display: flex; align-items: center; flex: 0 0 auto; border: 0; background: var(--surface); }
 .graph-zoom button { display: inline-flex; align-items: center; justify-content: center; border: 0; width: var(--control-height); height: var(--control-height); background: transparent; color: var(--fg); font-size: 16px; border-radius: 0; }
 .graph-zoom button:hover { background: var(--hover); }
@@ -434,7 +452,13 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .request-meta { font-variant-numeric: tabular-nums; }
 .request-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .request-actions .text-button { padding-inline: 7px; }
-.request-card .stream-text { font: 10px/1.7 var(--mono); max-height: 180px; overflow: auto; }
+/* 流式正文使用与正式解读相同的阅读字号；状态提示与未完成标记独立，不泄露协议 JSON。 */
+.stream-preview { min-width: 0; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.stream-title { margin: 6px 0 8px; font-size: var(--font); color: var(--strong); }
+.request-card .stream-state { margin: 0 0 8px; }
+.request-card .analysis-markdown p { color: var(--fg); font: inherit; white-space: normal; margin: .7em 0; }
+.request-card .analysis-markdown strong { font-size: inherit; }
+.stream-preview .analysis-markdown { max-height: 420px; overflow: auto; overscroll-behavior: contain; }
 .analysis-item { padding: 16px 0; border-bottom: 1px solid var(--border); }
 .analysis-item:last-child { border: none; }
 .analysis-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font: 9px var(--mono); margin-bottom: 8px; }
@@ -699,5 +723,19 @@ dialog .field { margin: 15px 0; }
 .canvas-maximized .map-workspace .graph-viewport { flex: 1; min-height: 0; height: auto; }
 .canvas-maximized #maximize-map { color: var(--fg); background: var(--selected); }
 
+.node-detail-dialog { width: min(880px, calc(100vw - 32px)); height: min(760px, calc(100vh - 32px)); max-height: calc(100vh - 32px); padding: 0; overflow: hidden; }
+.node-detail-dialog[open] { display: flex; flex-direction: column; }
+.node-detail-dialog > .dialog-heading { flex: 0 0 auto; padding: 8px 14px; margin: 0; border-bottom: 1px solid var(--border); }
+.node-detail-dialog > .dialog-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.node-detail-host { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.node-detail-dialog .inspector { width: 100%; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden; border: 0; }
+.node-detail-dialog .inspector-content { flex: 1; min-height: 0; overflow: auto; }
+.node-detail-dialog #inspector-pin { display: none; }
+.node-detail-dialog .field { margin: 12px 0; }
+
 .settings-permissions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
 .request-status.permission-required { color: var(--warning); }
+
+.analysis-actions { display: flex; justify-content: flex-start; margin-top: 8px; }
+.note-analysis-context { margin-top: 8px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.note-analysis-context summary { cursor: pointer; }

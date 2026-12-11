@@ -65,7 +65,10 @@ fn host(content_type: &str, body: Vec<u8>) -> MockHost {
 }
 
 fn finish(route: &str, content_type: &str, body: Vec<u8>) -> Result<(AiResult, String), String> {
-    let _host = host(content_type, body);
+    // 夹具仍有硬上限；按字节数留出有界轮次，避免固定 80 轮掩盖较大的合法 SSE。
+    let max_polls = body.len().div_ceil(4 * 1024) + 8;
+    assert!(body.len() < 5 * 1024 * 1024 && max_polls < 2400);
+    let mock = host(content_type, body);
     let mut streams = Streams::default();
     streams
         .start(
@@ -74,17 +77,109 @@ fn finish(route: &str, content_type: &str, body: Vec<u8>) -> Result<(AiResult, S
         )
         .unwrap();
     let mut delta = String::new();
-    for _ in 0..80 {
+    for _ in 0..max_polls {
         let mut updates = streams.poll(ROOT);
         assert_eq!(updates.len(), 1);
-        let update = updates.remove(0).1?;
+        let update = match updates.remove(0).1 {
+            Ok(update) => update,
+            Err(error) => {
+                assert!(!streams.pending_for(ROOT), "失败必须移除流任务");
+                assert!(streams.poll(ROOT).is_empty(), "失败后不能继续读取");
+                assert!(streams.poll(ROOT).is_empty(), "后续轮询不能复活任务");
+                assert_eq!(mock.requests().len(), 1, "失败不能自动重发请求");
+                return Err(error);
+            }
+        };
         delta.push_str(&update.delta);
         if let Some(result) = update.result {
             assert!(!streams.pending_for(ROOT));
+            assert!(streams.poll(ROOT).is_empty(), "完成后不能继续读取");
+            assert_eq!(mock.requests().len(), 1);
             return Ok((result, delta));
         }
     }
     panic!("fixture did not finish within its bounded byte count");
+}
+
+// 真实服务的小 token 事件携带重复 id/model/created 等字段；传输大小远大于正文。
+fn wrapped_delta(route: &str, token: &str, reasoning: bool, sequence: usize) -> String {
+    if route == "responses" {
+        event(json!({
+            "type":if reasoning { "response.reasoning_summary_text.delta" } else { "response.output_text.delta" },
+            "id":"resp-atlas-protocol-fixture-0000000000000001",
+            "model":"mock-model-with-reasoning", "created":1796961600_u64,
+            "sequence_number":sequence, "item_id":"msg-atlas-protocol-fixture-0000000000000001",
+            "output_index":0, "content_index":0, "delta":token
+        }))
+    } else {
+        let delta = if reasoning {
+            json!({"reasoning_content":token})
+        } else {
+            json!({"content":token})
+        };
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id":"chatcmpl-atlas-protocol-fixture-0000000000000001",
+                "object":"chat.completion.chunk", "created":1796961600_u64,
+                "model":"mock-model-with-reasoning",
+                "choices":[{"index":0,"delta":delta,"finish_reason":null}]
+            })
+        )
+    }
+}
+
+fn wrapped_sse_completes_over_two_mib(route: &str, reasoning: bool) {
+    let mut expected = result();
+    if !reasoning {
+        expected["markdown"] = json!("源码阅读😀。".repeat(1800));
+    }
+    let text = expected.to_string();
+    let mut wire = String::new();
+    if reasoning {
+        for index in 0..10_000 {
+            wire.push_str(&wrapped_delta(route, "推理😀", true, index));
+        }
+    }
+    for (index, token) in text.chars().enumerate() {
+        wire.push_str(&wrapped_delta(route, &token.to_string(), false, index));
+    }
+    if route == "responses" {
+        wire.push_str(&event(
+            json!({"type":"response.completed","response":response(&text)}),
+        ));
+    } else {
+        wire.push_str("data: [DONE]\n\n");
+    }
+    assert!(wire.len() > 2 * 1024 * 1024 && wire.len() < 5 * 1024 * 1024);
+    assert!(text.len() < ai::MAX_AI_TEXT);
+    let (actual, deltas) = finish(route, "text/event-stream; charset=utf-8", wire.into_bytes())
+        .unwrap_or_else(|error| panic!("{route}, reasoning={reasoning}: {error}"));
+    assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+    assert_eq!(
+        deltas, text,
+        "推理字段不应成为正文；正文 UTF-8 不能重复或缺失"
+    );
+}
+
+#[test]
+fn chat_small_token_sse_over_two_mib_completes() {
+    wrapped_sse_completes_over_two_mib("chat/completions", false);
+}
+
+#[test]
+fn responses_small_token_sse_over_two_mib_completes() {
+    wrapped_sse_completes_over_two_mib("responses", false);
+}
+
+#[test]
+fn chat_reasoning_sse_over_two_mib_keeps_valid_final_text() {
+    wrapped_sse_completes_over_two_mib("chat/completions", true);
+}
+
+#[test]
+fn responses_reasoning_sse_over_two_mib_keeps_valid_final_text() {
+    wrapped_sse_completes_over_two_mib("responses", true);
 }
 
 #[test]
@@ -359,32 +454,100 @@ fn json_response_status_empty_refusal_and_errors_are_explicit() {
 }
 
 #[test]
-fn model_body_and_raw_transfer_budgets_remain_bounded() {
-    let large = "x".repeat(ai::MAX_AI_TEXT + 1);
-    let wire = event(json!({"type":"response.output_text.delta","delta":large}));
-    assert!(
-        finish("responses", "text/event-stream", wire.into_bytes())
+fn both_protocols_stop_when_streaming_body_exceeds_512_kib() {
+    // 多个合法事件合计超过正文预算；不能只检查单次 delta 的长度。
+    let chunk = "中文😀".repeat(12_000);
+    assert!(chunk.len() < ai::MAX_AI_TEXT && chunk.len() * 5 > ai::MAX_AI_TEXT);
+    for route in ["chat/completions", "responses"] {
+        let wire: String = (0..5)
+            .map(|sequence| wrapped_delta(route, &chunk, false, sequence))
+            .collect();
+        let error = finish(route, "text/event-stream", wire.into_bytes())
             .err()
-            .unwrap()
-            .starts_with("AI_LIMIT")
-    );
-    assert!(
-        finish(
-            "responses",
-            "application/json",
-            response(&large).to_string().into_bytes()
-        )
-        .err()
-        .unwrap()
-        .starts_with("AI_LIMIT")
-    );
-    let huge = " ".repeat(2 * 1024 * 1024 + 1);
-    assert!(
-        finish("responses", "application/json", huge.into_bytes())
+            .unwrap();
+        assert!(
+            error.starts_with("AI_LIMIT") && error.contains("正文超过 512 KiB"),
+            "{route}: {error}"
+        );
+    }
+}
+
+#[test]
+fn both_protocols_stop_when_json_body_exceeds_512_kib() {
+    let large = "中".repeat(ai::MAX_AI_TEXT / 3 + 1);
+    assert!(large.len() > ai::MAX_AI_TEXT);
+    let chat = json!({
+        "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":large}}]
+    });
+    for (route, value) in [("responses", response(&large)), ("chat/completions", chat)] {
+        let error = finish(route, "application/json", value.to_string().into_bytes())
             .err()
-            .unwrap()
-            .starts_with("AI_LIMIT")
-    );
+            .unwrap();
+        assert!(
+            error.starts_with("AI_LIMIT") && error.contains("正文超过 512 KiB"),
+            "{route}: {error}"
+        );
+    }
+}
+
+#[test]
+fn both_protocols_keep_two_mib_json_envelope_limit() {
+    let text = result().to_string();
+    let chat = json!({
+        "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}]
+    });
+    for (route, mut value) in [("responses", response(&text)), ("chat/completions", chat)] {
+        // 正文很小，只有传输包装膨胀：精确 2 MiB 合法，多 1 字节明确拒绝 JSON。
+        value["padding"] = json!("");
+        let padding = 2 * 1024 * 1024 - value.to_string().len();
+        value["padding"] = json!(" ".repeat(padding));
+        let body = value.to_string().into_bytes();
+        assert_eq!(body.len(), 2 * 1024 * 1024);
+        let (actual, deltas) = finish(route, "application/json", body).unwrap();
+        assert_eq!(serde_json::to_value(actual).unwrap(), result());
+        assert_eq!(deltas, text);
+
+        value["padding"] = json!(" ".repeat(padding + 1));
+        let body = value.to_string().into_bytes();
+        assert_eq!(body.len(), 2 * 1024 * 1024 + 1);
+        let error = finish(route, "application/json", body).err().unwrap();
+        assert!(
+            error.starts_with("AI_LIMIT") && error.contains("非流式 JSON 响应超过 2 MiB"),
+            "{route}: {error}"
+        );
+    }
+}
+
+#[test]
+fn both_protocols_stop_oversized_unterminated_sse_line() {
+    for route in ["chat/completions", "responses"] {
+        // 没有行末和事件末尾，仍必须限制 parser 暂存，不能等 EOF 后才处理。
+        let wire = format!("data: {}", "x".repeat(2 * 1024 * 1024 + 1));
+        let error = finish(route, "text/event-stream", wire.into_bytes())
+            .err()
+            .unwrap();
+        assert!(
+            error.starts_with("AI_LIMIT") && error.contains("单个 SSE 事件超过 2 MiB"),
+            "{route}: {error}"
+        );
+    }
+}
+
+#[test]
+fn both_protocols_stop_oversized_sse_event_across_data_lines() {
+    for route in ["chat/completions", "responses"] {
+        // 每行都小于预算；没有空行就仍属于同一个未完成 SSE 事件。
+        let line = format!("data: {}\n", " ".repeat(32 * 1024));
+        let wire = line.repeat(65);
+        assert!(wire.len() > 2 * 1024 * 1024);
+        let error = finish(route, "text/event-stream", wire.into_bytes())
+            .err()
+            .unwrap();
+        assert!(
+            error.starts_with("AI_LIMIT") && error.contains("单个 SSE 事件超过 2 MiB"),
+            "{route}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -708,4 +871,61 @@ fn api_permission_classification_does_not_relabel_secret_or_redirect_failures() 
     );
     assert!(!error.to_string().contains("AI_NETWORK_PERMISSION"));
     assert_eq!(mock.requests().len(), 1, "首跳已经发出，不能标为尚未发送");
+}
+
+#[test]
+fn streaming_progress_arrives_before_complete_for_both_protocols() {
+    // 首个完整 SSE 事件小于读取预算，后续正文跨越多轮；不能等到完整 JSON 才交给 UI。
+    for route in ["chat/completions", "responses"] {
+        let body = "源码段落。\n".repeat(10_000);
+        let complete =
+            json!({"title":"流式解读","markdown":body,"citations":["source-1"]}).to_string();
+        let first_end = complete.char_indices().nth(100).unwrap().0;
+        let chunks = [&complete[..first_end], &complete[first_end..]];
+        let wire = if route == "responses" {
+            format!(
+                "{}{}{}",
+                event(json!({"type":"response.output_text.delta","delta":chunks[0]})),
+                event(json!({"type":"response.output_text.delta","delta":chunks[1]})),
+                event(json!({"type":"response.completed","response":response(&complete)}))
+            )
+        } else {
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":chunks[0]}}]}),
+                json!({"choices":[{"delta":{"content":chunks[1]}}]})
+            )
+        };
+        let _host = host("text/event-stream", wire.into_bytes());
+        let mut streams = Streams::default();
+        streams
+            .start(
+                "streaming-preview",
+                StreamJob::open(ROOT, &config(route), &context()).unwrap(),
+            )
+            .unwrap();
+        let first = streams.poll(ROOT).remove(0).1.unwrap();
+        assert!(
+            !first.delta.is_empty(),
+            "{route} must deliver a partial update"
+        );
+        assert!(
+            first.result.is_none(),
+            "{route} must not treat a partial JSON as a final result"
+        );
+        assert!(streams.pending_for(ROOT));
+        let mut deltas = first.delta;
+        let mut final_result = None;
+        for _ in 0..30 {
+            let next = streams.poll(ROOT).remove(0).1.unwrap();
+            deltas.push_str(&next.delta);
+            if next.result.is_some() {
+                final_result = next.result;
+                break;
+            }
+        }
+        assert_eq!(final_result.unwrap().markdown, body);
+        assert_eq!(deltas, complete);
+        assert!(!streams.pending_for(ROOT));
+    }
 }

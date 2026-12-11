@@ -21,8 +21,10 @@ const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_EXTERNAL_LINK_BYTES: usize = 8192;
 const MAX_TOTAL_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 mod agent_results;
+mod analysis_notes;
 mod analysis_scope;
 mod api_authorization;
+mod overview;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BridgeError {
@@ -336,6 +338,7 @@ impl AtlasBridge {
             "graph":session.graph,"workspace":workspace,"projectRoot":session.root,
             "projectId":session.workspace.config.project_id,"status":session.status,"warnings":session.warnings,
             "hostReceivers":self.host_result_state(session),
+            "overview":self.overview_state(session),
             "fileAnalysisError":self.file_analysis_errors.get(&session.root),
             "pendingFileFocus":self.pending_file_focus.get(&session.root).and_then(|pending| {
                 if pending.project_id != session.workspace.config.project_id {
@@ -900,6 +903,7 @@ impl AtlasBridge {
             "expand-dependency" => {
                 self.expand_dependency(session, project, required(payload, "packageId")?)
             }
+            "save-analysis-note" => self.save_analysis_note(session, project, payload),
             "save-note" => {
                 let expected = revision(payload)?;
                 let node = self.node(session, required(payload, "nodeId")?)?;
@@ -1080,6 +1084,7 @@ impl AtlasBridge {
                 self.open_authorization_actions(session, project, required(payload, "requestId")?)
             }
             "open-notification-center" => self.open_notification_center(session),
+            "overview-request" => self.overview_request(session, project, payload),
             "ai-request" => self.ai_request(session, project, payload),
             "ai-cancel" => self.ai_cancel(session, project, required(payload, "requestId")?),
             "ai-import-result" => self.ai_import_result(session, project, payload),
@@ -1090,7 +1095,10 @@ impl AtlasBridge {
                     return Err(BridgeError::new("INVALID_SECRET", "密钥为空或超过限制"));
                 }
                 host::secret_set(ai::SECRET_NAME, value)?;
-                Ok(json!({"configured":true,"projectId":session.workspace.config.project_id}))
+                Ok(
+                    json!({"configured":true,"projectId":session.workspace.config.project_id,
+                    "overview":self.overview_state(session)}),
+                )
             }
             _ => Err(BridgeError::new(
                 "UNKNOWN_OPERATION",
@@ -1356,21 +1364,26 @@ impl AtlasBridge {
         project: &Project,
         payload: &Value,
     ) -> Result<Value> {
-        ai::validate_config(&session.workspace.config.ai)?;
+        let kind = required(payload, "kind")?;
+        let ai_config = ai::request_config(&session.workspace.config.ai, kind)?;
         let graph = self.current_graph(session)?;
-        let mut request = ai::make_request(
-            graph,
-            &strings(payload, "nodeIds")?,
-            required(payload, "kind")?,
-            &text(payload, "question"),
-            &time_text(payload),
-            session.workspace.requests.len(),
-        )?;
+        let mut request = if kind == ai::overview::KIND {
+            self.prepare_overview_request(session, &ai_config, &time_text(payload))?
+        } else {
+            ai::make_request(
+                graph,
+                &strings(payload, "nodeIds")?,
+                kind,
+                &text(payload, "question"),
+                &time_text(payload),
+                session.workspace.requests.len(),
+            )?
+        };
         for anchor in &request.anchors {
             self.verify_anchor(session, project, anchor)?;
         }
         let context = ai::request_context(graph, &request)?;
-        let mode = session.workspace.config.ai.mode.clone();
+        let mode = ai_config.mode.clone();
         if mode == "compatible-api" && !host::secret_is_set(ai::SECRET_NAME) {
             return Err(BridgeError::new(
                 "AI_SECRET_MISSING",
@@ -1396,18 +1409,11 @@ impl AtlasBridge {
                 }
             });
             prepare
-                .and_then(|()| {
-                    ai::hand_off(
-                        &session.workspace.config.ai,
-                        &context,
-                        &session.root,
-                        mcp_available,
-                    )
-                })
+                .and_then(|()| ai::hand_off(&ai_config, &context, &session.root, mcp_available))
                 .map(Some)
                 .map_err(BridgeError::from)
         } else {
-            ai::StreamJob::open(&session.root, &session.workspace.config.ai, &context)
+            ai::StreamJob::open(&session.root, &ai_config, &context)
                 .map_err(BridgeError::from)
                 .and_then(|job| {
                     self.streams
@@ -1593,6 +1599,8 @@ impl AtlasBridge {
                 if record.title == submission.result.title
                     && record.markdown == submission.result.markdown
                     && existing == submission.result.citations.iter().cloned().collect()
+                    && record.overview.as_ref().map(|cache| &cache.diagram)
+                        == submission.result.architecture.as_ref()
                 {
                     return Ok(record.clone());
                 }
@@ -1633,22 +1641,26 @@ impl AtlasBridge {
         for anchor in &request.anchors {
             self.verify_anchor(session, project, anchor)?;
         }
+        let anchors: Vec<_> = request
+            .anchors
+            .iter()
+            .filter(|anchor| citations.contains(&ai::anchor_key(anchor)))
+            .cloned()
+            .collect();
+        let overview =
+            self.overview_cache(session, &request, &submission.result, &anchors, origin)?;
         let record = AnalysisRecord {
             id: stable_id("analysis", &request.id),
             request_id: request.id.clone(),
             kind: request.kind.clone(),
             title: submission.result.title.clone(),
             markdown: submission.result.markdown.clone(),
-            anchors: request
-                .anchors
-                .iter()
-                .filter(|anchor| citations.contains(&ai::anchor_key(anchor)))
-                .cloned()
-                .collect(),
+            anchors,
             graph_snapshot_id: request.graph_snapshot_id.clone(),
             origin: origin.into(),
             status: "saved".into(),
             created_at: request.created_at.clone(),
+            overview,
         };
         let mut next = session.workspace.clone();
         next.analyses.push(record.clone());
@@ -1678,7 +1690,8 @@ impl AtlasBridge {
         let _ = self.schedule_host_results(session);
         self.post(None, "progress", json!({"projectId":session.workspace.config.project_id,
             "snapshotId":request.graph_snapshot_id,
-            "request":session.workspace.requests.iter().find(|item| item.id == request.id),"analysis":record}))?;
+            "request":session.workspace.requests.iter().find(|item| item.id == request.id),"analysis":record,
+            "overview":self.overview_state(session)}))?;
         self.post(None, "state", self.state(session))?;
         Ok(record)
     }
@@ -2201,6 +2214,7 @@ fn validate_ui_context(session: &Session, message: &Message) -> Result<()> {
             | "save-reading"
             | "save-view"
             | "ai-request"
+            | "overview-request"
     );
     if !sensitive {
         return Ok(());

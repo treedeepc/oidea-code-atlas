@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod overview;
+pub use overview::*;
+
 pub const SCHEMA_VERSION: u32 = 1;
 /// 手动布局与分析图的节点规模一致，坐标保留负值以允许向任意方向移动。
 pub const MAX_NODE_POSITIONS: usize = 20_000;
@@ -294,6 +297,9 @@ pub struct AnalysisRecord {
     /// draft | saved | historical
     pub status: String,
     pub created_at: String,
+    /// 总览架构的独立缓存；旧解读记录缺省为 None，沿用同一个项目成果事务。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<ArchitectureOverview>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -325,6 +331,9 @@ pub struct AiRequest {
     /// 仅 pending 状态携带；发送前先持久化消耗，防止重复通知或重启造成二次发送。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_authorization: Option<ApiAuthorization>,
+    /// 总览请求绑定公开 API 配置和取样覆盖；不保存或读取真实密钥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview_binding: Option<ArchitectureBinding>,
     pub created_at: String,
     #[serde(default)]
     pub result_id: Option<String>,

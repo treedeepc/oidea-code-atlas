@@ -36,6 +36,27 @@ function sample(segment, t) {
     y: u ** 3 * a.y + 3 * u * u * t * b.y + 3 * u * t * t * c.y + t ** 3 * d.y
   };
 }
+// 用曲率而非控制点坐标衡量实际转弯，能抓住“切线虽对齐、视觉仍像折角”的退化。
+function minimumBendRadius(path) {
+  let minimum = Infinity;
+  for (const segment of path.filter(item => item.kind !== "L")) for (let i = 0; i <= 40; i++) {
+    const [a, b, c, d] = [segment.start, ...segment.points], t = i / 40, u = 1 - t;
+    let vx, vy, ax, ay;
+    if (segment.kind === "Q") {
+      vx = 2 * (u * (b.x - a.x) + t * (c.x - b.x));
+      vy = 2 * (u * (b.y - a.y) + t * (c.y - b.y));
+      ax = 2 * (c.x - 2 * b.x + a.x); ay = 2 * (c.y - 2 * b.y + a.y);
+    } else {
+      vx = 3 * (u * u * (b.x - a.x) + 2 * u * t * (c.x - b.x) + t * t * (d.x - c.x));
+      vy = 3 * (u * u * (b.y - a.y) + 2 * u * t * (c.y - b.y) + t * t * (d.y - c.y));
+      ax = 6 * (u * (c.x - 2 * b.x + a.x) + t * (d.x - 2 * c.x + b.x));
+      ay = 6 * (u * (c.y - 2 * b.y + a.y) + t * (d.y - 2 * c.y + b.y));
+    }
+    const turning = Math.abs(vx * ay - vy * ax);
+    if (turning > epsilon) minimum = Math.min(minimum, Math.hypot(vx, vy) ** 3 / turning);
+  }
+  return minimum;
+}
 function outsideCards(path, cards) {
   for (const segment of path) for (let i = 0; i <= 32; i++) {
     const point = sample(segment, i / 32);
@@ -84,6 +105,26 @@ describe("关系线与箭头的轴心连接", () => {
     }
   });
 
+  test("长横跨且竖向净间距很小时仍缓弯入箭，不把转弯挤到一个点", () => {
+    for (const sign of [-1, 1]) for (const reverse of [false, true]) {
+      const a = box(0, 124), b = box(sign * 1400, 0);
+      const from = reverse ? b : a, to = reverse ? a : b;
+      const path = segments(routeGraphEdge(edge, map(from, to)));
+      terminal(path, to, reverse ? "top" : "bottom");
+      outsideCards(path, [a, b]);
+      expect(path.some(segment => segment.kind === "C")).toBe(true);
+      expect(minimumBendRadius(path)).toBeGreaterThanOrEqual(18);
+    }
+  });
+
+  test("跨行侧向路线有障碍时保留行间通道，局部圆弯仍不刺穿节点", () => {
+    const a = box(0, 124), b = box(1400, 0), obstacle = box(500, 124);
+    const path = segments(routeGraphEdge(edge, map(a, b, [["block", obstacle]])));
+    terminal(path, b, "bottom");
+    outsideCards(path, [a, b, obstacle]);
+    expect(minimumBendRadius(path)).toBeGreaterThanOrEqual(3);
+  });
+
   test("短间距和贴边使用外侧通道，箭尾不缩短或倒折进端点", () => {
     const source = box(0, 0);
     for (const gap of [0, 1, 20, 57]) {
@@ -106,6 +147,7 @@ describe("关系线与箭头的轴心连接", () => {
       const path = segments(routeGraphEdge(edge, map(from, to, obstacles.map((item, i) => ["block-" + i, item]))));
       terminal(path, to, "top");
       outsideCards(path, [a, b, ...obstacles]);
+      expect(minimumBendRadius(path)).toBeGreaterThanOrEqual(18);
       const points = path.flatMap(segment => [segment.start, ...segment.points]);
       expect(Math.min(...points.map(point => point.y))).toBeLessThan(-70 - 32);
     }

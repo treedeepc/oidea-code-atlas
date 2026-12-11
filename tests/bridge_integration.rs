@@ -701,6 +701,7 @@ fn ai_context_budget_keeps_source_once_and_rejects_unknown_citations() {
     assert_eq!(context["sources"][0]["anchor"]["excerpt"], "");
     assert!(context["sources"][0]["excerpt"].as_str().unwrap().len() <= 8 * 1024);
     let invalid = ai::AiResult {
+        architecture: None,
         title: "标题".into(),
         markdown: "内容".into(),
         citations: vec!["invented".into()],
@@ -3005,4 +3006,302 @@ fn api_authorization_visible_native_action_rechecks_source_and_never_falls_back_
     );
     assert!(host.requests().is_empty());
     assert!(other.requests().is_empty());
+}
+
+fn analysis_note_completed_state(plugin: &mut Main, host: &MockHost, state: &Value) -> Value {
+    let state = host_ai(plugin, host, state);
+    let started = success(
+        plugin,
+        host,
+        "ai-request",
+        json!({
+            "nodeIds":[node(&state,"greet")["id"],node(&state,"helper")["id"]],
+            "kind":"explain","question":"解释调用与被调用两处源码","createdAt":"2026-12-11T00:00:00Z"
+        }),
+    );
+    let request = &started["request"];
+    let mut result = submission(request);
+    result["citations"] = json!(
+        request["anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|anchor| ai::anchor_key(
+                &serde_json::from_value::<SourceAnchor>(anchor.clone()).unwrap()
+            ))
+            .collect::<Vec<_>>()
+    );
+    plugin
+        .call("atlas_submit", &result.to_string(), &host.invocation())
+        .unwrap();
+    success(plugin, host, "ready", json!({}))
+}
+
+fn analysis_note_payload(state: &Value, source_index: usize) -> Value {
+    json!({
+        "projectId":state["projectId"],
+        "analysisId":state["workspace"]["analyses"][0]["id"],
+        "sourceIndex":source_index,"title":"我的理解","body":"## 核对记录\n保留 AI 原解读，并补充学习者自己的理解。",
+        "status":"draft","tags":["待核对"],"scope":"project-usage","author":"reader",
+        "createdAt":"2026-12-11T01:00:00Z","expectedRevision":state["workspace"]["revision"]
+    })
+}
+
+// 通过真实存储恢复已保存的旧解读，模拟本次运行已无法再读取的第三方库版本或旧记录。
+fn analysis_note_rewrite_saved(
+    plugin: &mut Main,
+    host: &MockHost,
+    edit: impl FnOnce(&mut openidea_plugin_treedeep_atlas::model::WorkspaceData),
+) -> Value {
+    use openidea_plugin_treedeep_atlas::{bridge::HostFiles, store::AtlasStore};
+    let project = host.invocation().project().unwrap();
+    let files = HostFiles { project: &project };
+    let store = AtlasStore::new(&files, ROOT);
+    let mut workspace = store.load().unwrap();
+    let revision = workspace.revision;
+    edit(&mut workspace);
+    store.save(&mut workspace, revision).unwrap();
+    success(plugin, host, "ready", json!({}))
+}
+
+#[test]
+fn analysis_note_save_creates_draft_bound_to_selected_analysis_source() {
+    let (host, mut plugin, state) = setup();
+    let state = analysis_note_completed_state(&mut plugin, &host, &state);
+    let original = state["workspace"]["analyses"][0].clone();
+    assert_eq!(original["anchors"].as_array().unwrap().len(), 2);
+    let payload = analysis_note_payload(&state, 1);
+    let reply = send_unbound(&mut plugin, &host, "save-analysis-note", payload.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    let saved = &reply["data"];
+    let note = &saved["workspace"]["notes"][0];
+    assert_eq!(saved["createdNoteId"], note["id"]);
+    assert_eq!(note["status"], "draft");
+    assert_eq!(note["revisions"][0]["body"], payload["body"]);
+    assert_eq!(
+        note["revisions"][0]["origin"],
+        format!("ai-analysis:{}", original["id"].as_str().unwrap())
+    );
+    assert_eq!(note["bindings"][0]["anchor"], original["anchors"][1]);
+    assert_eq!(saved["workspace"]["analyses"][0], original);
+    assert_eq!(
+        saved["workspace"]["revision"].as_u64().unwrap(),
+        state["workspace"]["revision"].as_u64().unwrap() + 1
+    );
+    assert!(host.requests().is_empty(), "添加笔记不能触发模型请求");
+    let mut restarted = Main::default();
+    let restored = success(&mut restarted, &host, "ready", json!({}));
+    assert_eq!(restored["workspace"]["notes"][0], *note);
+}
+
+#[test]
+fn analysis_note_save_preserves_historical_source_instead_of_current_file() {
+    let (host, mut plugin, state) = setup();
+    let state = analysis_note_completed_state(&mut plugin, &host, &state);
+    let original = state["workspace"]["analyses"][0]["anchors"][0].clone();
+    host.add_file(
+        "src/lib.rs",
+        "pub fn greet() { /* changed */ }\nfn helper() { /* changed */ }\n",
+    );
+    let current = success(&mut plugin, &host, "refresh", json!({}));
+    assert_ne!(current["graph"]["snapshotId"], state["graph"]["snapshotId"]);
+    let reply = send_unbound(
+        &mut plugin,
+        &host,
+        "save-analysis-note",
+        analysis_note_payload(&current, 0),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        reply["data"]["workspace"]["notes"][0]["bindings"][0]["anchor"],
+        original
+    );
+    assert_ne!(
+        original["contentHash"],
+        node(
+            &current,
+            original["symbol"]
+                .as_str()
+                .unwrap()
+                .rsplit("::")
+                .next()
+                .unwrap()
+        )["source"]["contentHash"]
+    );
+}
+
+#[test]
+fn analysis_note_save_keeps_library_version_and_original_source_identity() {
+    let (host, mut plugin, state) = setup();
+    analysis_note_completed_state(&mut plugin, &host, &state);
+    let state = analysis_note_rewrite_saved(&mut plugin, &host, |workspace| {
+        let mut anchor = workspace.analyses[0].anchors[0].clone();
+        anchor.package.id = "registry+https://example.invalid/index#demo-lib@1.2.3".into();
+        anchor.package.name = "demo-lib".into();
+        anchor.package.version = "1.2.3".into();
+        anchor.package.source = "registry+https://example.invalid/index".into();
+        anchor.package.checksum = Some("c".repeat(64));
+        anchor.package.workspace = false;
+        anchor.package.resolved = true;
+        anchor.package.features = vec!["async".into()];
+        anchor.package.manifest_path = "/old-cargo-cache/demo-lib-1.2.3/Cargo.toml".into();
+        anchor.path = "/old-cargo-cache/demo-lib-1.2.3/src/lib.rs".into();
+        anchor.snapshot_id = "external-fragment-original".into();
+        anchor.git_commit = None;
+        workspace.analyses[0].status = "historical".into();
+        workspace.analyses[0].anchors = vec![anchor.clone()];
+        workspace.requests[0].anchors = vec![anchor];
+    });
+    let original = state["workspace"]["analyses"][0]["anchors"][0].clone();
+    assert_ne!(original["snapshotId"], state["graph"]["snapshotId"]);
+    let mut payload = analysis_note_payload(&state, 0);
+    payload["scope"] = json!("library-source");
+    let reply = send_unbound(&mut plugin, &host, "save-analysis-note", payload);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let note = &reply["data"]["workspace"]["notes"][0];
+    assert_eq!(note["scope"], "library-source");
+    assert_eq!(note["bindings"][0]["anchor"], original);
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn analysis_note_save_rejects_forged_selection_overwrites_and_cross_project_messages() {
+    let (host, mut plugin, state) = setup();
+    let state = analysis_note_completed_state(&mut plugin, &host, &state);
+    for (field, value, expected) in [
+        ("analysisId", json!("missing"), "ANALYSIS_NOT_FOUND"),
+        ("sourceIndex", json!(-1), "INVALID_REQUEST"),
+        ("sourceIndex", json!(0.5), "INVALID_REQUEST"),
+        ("sourceIndex", json!("0"), "INVALID_REQUEST"),
+        ("sourceIndex", json!(99), "SOURCE_NOT_FOUND"),
+        ("noteId", json!("existing-note"), "INVALID_REQUEST"),
+        (
+            "nodeId",
+            node(&state, "greet")["id"].clone(),
+            "INVALID_REQUEST",
+        ),
+        ("anchor", json!({"projectId":"forged"}), "INVALID_REQUEST"),
+        ("anchors", json!([]), "INVALID_REQUEST"),
+        ("status", json!("verified"), "INVALID_REQUEST"),
+        ("projectId", json!("other-project"), "PROJECT_MISMATCH"),
+        ("body", json!("x".repeat(256 * 1024 + 1)), "STORAGE_ERROR"),
+    ] {
+        let mut payload = analysis_note_payload(&state, 0);
+        payload[field] = value;
+        let reply = send_unbound(&mut plugin, &host, "save-analysis-note", payload);
+        assert_eq!(reply["error"]["code"], expected, "{field}: {reply}");
+    }
+    let mut missing_project = analysis_note_payload(&state, 0);
+    missing_project.as_object_mut().unwrap().remove("projectId");
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "save-analysis-note", missing_project)["error"]["code"],
+        "PROJECT_CONTEXT_REQUIRED"
+    );
+    let unchanged = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(unchanged["workspace"], state["workspace"]);
+    host.set_project_root(None);
+    assert_eq!(
+        send_unbound(
+            &mut plugin,
+            &host,
+            "save-analysis-note",
+            analysis_note_payload(&state, 0)
+        )["error"]["code"],
+        "NO_PROJECT"
+    );
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn analysis_note_save_rejects_incomplete_or_inconsistent_saved_results() {
+    for (case, expected) in [
+        ("missing-request", "REQUEST_NOT_FOUND"),
+        ("unfinished", "REQUEST_NOT_COMPLETED"),
+        ("draft-result", "ANALYSIS_NOT_SAVED"),
+        ("result-id", "ANALYSIS_SOURCE_MISMATCH"),
+        ("kind", "ANALYSIS_SOURCE_MISMATCH"),
+        ("snapshot", "ANALYSIS_SOURCE_MISMATCH"),
+        ("source", "ANALYSIS_SOURCE_MISMATCH"),
+        ("foreign-request", "PROJECT_MISMATCH"),
+        ("foreign-anchor", "PROJECT_MISMATCH"),
+    ] {
+        let (host, mut plugin, state) = setup();
+        analysis_note_completed_state(&mut plugin, &host, &state);
+        let state = analysis_note_rewrite_saved(&mut plugin, &host, |workspace| match case {
+            "missing-request" => workspace.requests.clear(),
+            "unfinished" => workspace.requests[0].status = "handed-off".into(),
+            "draft-result" => workspace.analyses[0].status = "draft".into(),
+            "result-id" => workspace.requests[0].result_id = Some("another-analysis".into()),
+            "kind" => workspace.requests[0].kind = "architecture".into(),
+            "snapshot" => workspace.requests[0].graph_snapshot_id = "another-snapshot".into(),
+            "source" => workspace.analyses[0].anchors[0].content_hash = "a".repeat(64),
+            "foreign-request" => workspace.requests[0].project_id = "other-project".into(),
+            "foreign-anchor" => {
+                workspace.analyses[0].anchors[0].project_id = "other-project".into();
+                workspace.requests[0].anchors = workspace.analyses[0].anchors.clone();
+            }
+            _ => unreachable!(),
+        });
+        let reply = send_unbound(
+            &mut plugin,
+            &host,
+            "save-analysis-note",
+            analysis_note_payload(&state, 0),
+        );
+        assert_eq!(reply["error"]["code"], expected, "{case}: {reply}");
+        let unchanged = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(unchanged["workspace"], state["workspace"], "{case}");
+        assert!(host.requests().is_empty());
+    }
+}
+
+#[test]
+fn analysis_note_save_conflicts_preserve_existing_records_and_retry_creates_new_note() {
+    use openidea_plugin_treedeep_atlas::{bridge::HostFiles, store::AtlasStore};
+    let (host, mut plugin, state) = setup();
+    let state = analysis_note_completed_state(&mut plugin, &host, &state);
+    let project = host.invocation().project().unwrap();
+    let files = HostFiles { project: &project };
+    let store = AtlasStore::new(&files, ROOT);
+    let mut concurrent = store.load().unwrap();
+    let revision = concurrent.revision;
+    concurrent.view.query = "other-window".into();
+    store.save(&mut concurrent, revision).unwrap();
+    let original_payload = analysis_note_payload(&state, 0);
+    let conflict = send_unbound(
+        &mut plugin,
+        &host,
+        "save-analysis-note",
+        original_payload.clone(),
+    );
+    assert_eq!(conflict["error"]["code"], "STALE_REVISION");
+    assert!(store.load().unwrap().notes.is_empty());
+    let reloaded = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(reloaded["workspace"]["view"]["query"], "other-window");
+    let saved = success(
+        &mut plugin,
+        &host,
+        "save-analysis-note",
+        analysis_note_payload(&reloaded, 0),
+    );
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "save-analysis-note", original_payload)["error"]["code"],
+        "STALE_REVISION"
+    );
+    let again = success(
+        &mut plugin,
+        &host,
+        "save-analysis-note",
+        analysis_note_payload(&saved, 0),
+    );
+    assert_eq!(again["workspace"]["notes"].as_array().unwrap().len(), 2);
+    assert_ne!(again["createdNoteId"], saved["createdNoteId"]);
+    assert_eq!(
+        again["workspace"]["notes"][0],
+        saved["workspace"]["notes"][0]
+    );
+    assert_eq!(
+        again["workspace"]["analyses"],
+        state["workspace"]["analyses"]
+    );
 }

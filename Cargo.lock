@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-treedeep-atlas"
-version = "0.1.4"
+version = "0.1.7"
 dependencies = [
  "openidea-plugin",
  "proc-macro2",

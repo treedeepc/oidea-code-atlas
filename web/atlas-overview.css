@@ -1,0 +1,66 @@
+/* 总览架构独立于代码地图布局；沿用宿主主题与统一控件尺寸。 */
+.atlas-overview { min-width: 0; color: var(--fg); }
+.architecture-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 18px 20px; border-bottom: 1px solid var(--border); }
+.architecture-heading h2 { margin: 0; font-size: 16px; line-height: 1.4; font-weight: 650; }
+.architecture-heading p { margin: 5px 0 0; }
+.architecture-controls, .architecture-task-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.architecture-button { min-height: var(--control-height); border: 1px solid var(--border); border-radius: var(--radius); padding: 5px 11px; background: var(--surface); color: var(--fg); font: inherit; white-space: nowrap; cursor: pointer; }
+.architecture-button:hover:not(:disabled) { background: var(--hover); color: var(--strong); border-color: var(--muted); }
+.architecture-button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.architecture-button:disabled { opacity: .5; cursor: default; }
+.architecture-primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.architecture-primary:hover:not(:disabled) { background: color-mix(in srgb,var(--accent) 90%,var(--fg)); color: var(--on-accent); border-color: var(--accent); }
+.architecture-muted { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.architecture-notice { margin: 0; padding: 11px 20px; border-bottom: 1px solid var(--border); color: var(--muted); background: var(--subtle-fill); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.architecture-error { color: var(--danger); }
+.architecture-task { padding: 16px 20px; border-bottom: 1px solid var(--border); }
+.architecture-task strong { font-weight: 600; font-size: 13px; }
+.architecture-task p { margin: 5px 0 10px; }
+.architecture-empty { min-height: 300px; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 12px; padding: 40px max(24px,6%); }
+.architecture-empty h3 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.3px; }
+.architecture-empty p { max-width: 100%; margin: 0; color: var(--muted); line-height: 1.85; white-space: nowrap; overflow-x: auto; }
+.architecture-caption { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 16px 20px 10px; font-size: 12px; color: var(--muted); }
+.architecture-caption strong { color: var(--strong); font-size: 14px; font-weight: 600; }
+.architecture-caption time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.architecture-coverage { display: flex; flex-wrap: wrap; gap: 5px 12px; padding: 0 20px 13px; color: var(--muted); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
+.architecture-partial { color: var(--warning); }
+.architecture-viewport { max-height: 560px; min-height: 260px; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: var(--bg); }
+.architecture-svg { display: block; margin: 0 auto; max-width: none; font-family: var(--sans); }
+.architecture-layer-label { font-size: 12px; font-weight: 600; fill: var(--muted); letter-spacing: .4px; }
+.architecture-module { cursor: pointer; }
+.architecture-module rect { fill: var(--surface); stroke: var(--border); stroke-width: 1; }
+.architecture-module:hover rect { stroke: var(--muted); }
+.architecture-module.selected rect { stroke: var(--accent); stroke-width: 1.5; }
+.architecture-module:focus { outline: none; }
+.architecture-module:focus-visible rect { stroke: var(--focus); stroke-width: 2.5; }
+.architecture-module-title { fill: var(--strong); font-size: 14px; font-weight: 600; }
+.architecture-module-role { fill: var(--muted); font-size: 11px; }
+.architecture-connection { opacity: .5; }
+.architecture-connection.related { opacity: 1; }
+.architecture-edge { fill: none; stroke: var(--muted); stroke-width: 1.4; stroke-linecap: butt; }
+.architecture-arrow path { fill: var(--muted); stroke: none; }
+.architecture-legend { margin: 0; padding: 9px 20px; color: var(--muted); font-size: 11px; line-height: 1.6; border-bottom: 1px solid var(--border); }
+.architecture-detail { padding: 16px 20px; }
+.architecture-detail-heading { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.architecture-detail h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.architecture-responsibility { margin: 8px 0; line-height: 1.7; overflow-wrap: anywhere; }
+.architecture-dependencies { padding-left: 18px; margin: 8px 0 12px; line-height: 1.75; color: var(--muted); font-size: 12px; }
+.architecture-evidence-list { border-top: 1px solid var(--border); margin-top: 12px; }
+.architecture-source { padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
+.architecture-source summary { cursor: pointer; line-height: 1.7; }
+.architecture-source-path { font-family: var(--mono); margin-right: 8px; overflow-wrap: anywhere; }
+.architecture-source-body { padding: 4px 0 6px 16px; }
+.architecture-source-body p { margin: 4px 0 8px; }
+.architecture-source-excerpt { margin: 0 0 10px; padding: 12px; max-height: 240px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); font: 11px/1.7 var(--mono); white-space: pre; }
+.architecture-explanation { padding: 14px 20px; border-top: 1px solid var(--border); }
+.architecture-explanation > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.architecture-explanation .analysis-markdown { padding-top: 10px; font-size: 12px; }
+@media (max-width: 740px) {
+  .architecture-toolbar { flex-direction: column; gap: 12px; padding: 16px; }
+  .architecture-controls { width: 100%; }
+  .architecture-caption, .architecture-detail, .architecture-task { padding-left: 16px; padding-right: 16px; }
+  .architecture-heading h2 { font-size: 15px; }
+  .architecture-caption time { margin-left: 0; }
+  .architecture-empty { padding: 28px 20px; min-height: 260px; }
+  .architecture-coverage { padding-left: 16px; padding-right: 16px; }
+}

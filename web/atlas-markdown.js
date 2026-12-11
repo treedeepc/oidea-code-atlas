@@ -4,6 +4,107 @@ const MAX_RENDER_NODES = 20_000;
 const MAX_RENDER_DEPTH = 64;
 const valueOf = value => typeof value === "string" ? value : "";
 
+
+/**
+ * 模型协议返回的是 JSON，但阅读区只预览 title/markdown 的已接收部分。
+ * 逐字符识别顶层字段，容忍未闭合字符串；不执行文本，不用正则误取嵌套字段。
+ * 不完整转义和半个代理对留到下一批，避免闪现反斜线或破碎的 Unicode 字符。
+ */
+export function parseStreamingAnalysis(raw) {
+  const result = { title: "", markdown: "" };
+  let source = valueOf(raw).replace(/^\uFEFF/u, "").trimStart();
+  const fence = String.fromCharCode(96).repeat(3);
+  if (source.startsWith(fence + "json")) source = source.slice(7).trimStart();
+  else if (source.startsWith(fence)) source = source.slice(3).trimStart();
+  if (!source.startsWith("{") || source.length > 524288) return result;
+  const whitespace = at => { while (/\s/u.test(source[at] || "") && at < source.length) at++; return at; };
+  const quoted = start => {
+    if (source[start] !== '"') return null;
+    let value = "", at = start + 1;
+    while (at < source.length) {
+      const char = source[at];
+      if (char === '"') return { value, end: at + 1, complete: true };
+      if (char === "\\") {
+        if (at + 1 >= source.length) break;
+        const escape = source[at + 1];
+        const simple = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+        if (Object.hasOwn(simple, escape)) { value += simple[escape]; at += 2; continue; }
+        if (escape !== "u") return null;
+        if (at + 6 > source.length) break;
+        const digits = source.slice(at + 2, at + 6);
+        if (!/^[0-9a-f]{4}$/iu.test(digits)) return null;
+        const unit = Number.parseInt(digits, 16);
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+          // JSON 允许写代理对；等低位也到齐后再追加一个完整码点。
+          if (at + 12 > source.length) break;
+          const tail = source.slice(at + 6, at + 12);
+          if (!/^\\u[dD][c-fC-F][0-9a-fA-F]{2}$/u.test(tail)) return null;
+          const low = Number.parseInt(tail.slice(2), 16);
+          value += String.fromCodePoint(0x10000 + (unit - 0xd800) * 0x400 + low - 0xdc00);
+          at += 12; continue;
+        }
+        if (unit >= 0xdc00 && unit <= 0xdfff) return null;
+        value += String.fromCharCode(unit); at += 6; continue;
+      }
+      const unit = source.charCodeAt(at);
+      if (unit < 0x20) return null;
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (at + 1 >= source.length) break;
+        const low = source.charCodeAt(at + 1);
+        if (low < 0xdc00 || low > 0xdfff) return null;
+        value += source.slice(at, at + 2); at += 2; continue;
+      }
+      if (unit >= 0xdc00 && unit <= 0xdfff) return null;
+      value += char; at++;
+    }
+    return { value, end: at, complete: false };
+  };
+  const skipValue = start => {
+    const stack = [];
+    let at = start;
+    while (at < source.length) {
+      const char = source[at];
+      if (char === '"') {
+        const string = quoted(at);
+        if (!string?.complete) return null;
+        at = string.end; continue;
+      }
+      if (char === "{" || char === "[") stack.push(char === "{" ? "}" : "]");
+      else if (char === "}" || char === "]") {
+        if (!stack.length) return char === "}" ? at : null;
+        if (stack.pop() !== char) return null;
+      } else if (char === "," && !stack.length) return at;
+      at++;
+    }
+    return null;
+  };
+  let at = 1;
+  while (at < source.length) {
+    at = whitespace(at);
+    if (source[at] === "}") break;
+    const key = quoted(at);
+    if (!key?.complete) break;
+    at = whitespace(key.end);
+    if (source[at] !== ":") break;
+    at = whitespace(at + 1);
+    if (source[at] === '"') {
+      const value = quoted(at);
+      if (!value) break;
+      if (key.value === "title" || key.value === "markdown") result[key.value] = value.value;
+      if (!value.complete) break;
+      at = value.end;
+    } else {
+      const end = skipValue(at);
+      if (end === null) break;
+      at = end;
+    }
+    at = whitespace(at);
+    if (source[at] !== ",") break;
+    at++;
+  }
+  return result;
+}
+
 /**
  * AI 正文只借助 Markdown 词法树识别结构，页面元素由固定分支创建。
  * 模型提供的 HTML、属性和资源地址不会直接进入页面标记。

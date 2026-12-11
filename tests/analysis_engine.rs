@@ -1697,3 +1697,227 @@ fn typed(_value: Value) { imported_sink(); }
         assert_parent_edges(&graph, &selected);
     }
 }
+
+#[test]
+fn ordinary_comments_bind_file_struct_trait_and_methods_without_note_data() {
+    let source = r#"// 文件级职责：保存并读取条目。
+// 仅来自源码说明。
+
+// 存储条目的类型。
+#[derive(Debug)]
+#[doc(hidden)]
+#[doc(alias = "storage")]
+pub struct Store;
+
+/* 对外读取契约。
+ * 实现者负责提供条目。
+ */
+pub trait Read {
+    // 按编号读取条目。
+    fn read_entry(&self);
+}
+
+impl Store {
+    /* 保存当前条目。 */
+    #[allow(dead_code)]
+    pub fn save_entry(&self) {}
+}
+
+// 运行入口。
+pub fn run() {}
+"#;
+    let graph = analyze(&input(vec![manifest(), file("src/lib.rs", source)])).unwrap();
+    assert!(
+        graph.coverage.errors.is_empty(),
+        "{:?}",
+        graph.coverage.errors
+    );
+    assert_eq!(
+        node(&graph, "lib.rs", "file").documentation,
+        "文件级职责：保存并读取条目。\n仅来自源码说明。"
+    );
+    assert_eq!(
+        node(&graph, "Store", "struct").documentation,
+        "存储条目的类型。"
+    );
+    assert_eq!(
+        node(&graph, "Read", "trait").documentation,
+        "对外读取契约。\n实现者负责提供条目。"
+    );
+    assert_eq!(
+        node(&graph, "read_entry", "method").documentation,
+        "按编号读取条目。"
+    );
+    assert_eq!(
+        node(&graph, "save_entry", "method").documentation,
+        "保存当前条目。"
+    );
+    assert_eq!(node(&graph, "run", "function").documentation, "运行入口。");
+    assert_anchor_exact(&graph, "src/lib.rs", source);
+}
+
+#[test]
+fn source_documentation_precedes_ordinary_comments_and_first_item_is_not_file_header() {
+    let source = r#"//! 正式文件文档。
+// 辅助文件说明。
+
+// 普通类型说明。
+/// 正式类型文档。
+pub struct Documented;
+
+impl Documented {
+    // 普通方法说明。
+    #[doc = "正式方法文档。"]
+    pub fn documented_method(&self) {}
+}
+
+// 不能填补显式空文档。
+#[doc = ""]
+pub fn empty_documentation() {}
+"#;
+    let graph = analyze(&input(vec![manifest(), file("src/lib.rs", source)])).unwrap();
+    assert_eq!(
+        node(&graph, "lib.rs", "file").documentation,
+        "正式文件文档。"
+    );
+    assert_eq!(
+        node(&graph, "Documented", "struct").documentation,
+        "正式类型文档。"
+    );
+    assert_eq!(
+        node(&graph, "documented_method", "method").documentation,
+        "正式方法文档。"
+    );
+    assert!(
+        node(&graph, "empty_documentation", "function")
+            .documentation
+            .is_empty()
+    );
+    for (comment, expected) in [
+        ("// 首项说明。", "首项说明。"),
+        ("/// 首项文档。", "首项文档。"),
+        ("/* 首项块说明。 */", "首项块说明。"),
+        ("//// 分隔线\n// 真正说明。", "// 分隔线\n真正说明。"),
+        ("/*** 首项普通块。 */", "首项普通块。"),
+        ("/* **保留加粗** */", "**保留加粗**"),
+        ("/**/", ""),
+    ] {
+        let source = format!("{comment}\npub struct First;\n");
+        let graph = analyze(&input(vec![manifest(), file("src/lib.rs", &source)])).unwrap();
+        assert!(
+            node(&graph, "lib.rs", "file").documentation.is_empty(),
+            "{comment}"
+        );
+        assert_eq!(node(&graph, "First", "struct").documentation, expected);
+    }
+}
+
+#[test]
+fn ordinary_comments_do_not_cross_code_strings_bodies_blank_lines_or_indentation() {
+    let source = r###"pub fn earlier() {
+    // 函数体内说明。
+}
+pub fn after_body() {}
+
+pub fn previous() {} // 前一声明的尾注释。
+pub fn after_tail() {}
+
+pub fn previous_with_tail() {} // 仍然属于前一声明。
+// 后一声明自己的说明。
+pub fn after_tail_with_own() {}
+
+pub fn previous_with_block_tail() {} /* 前一声明的块尾注。 */
+// 后一声明自己的块尾注邻居说明。
+pub fn after_block_tail_with_own() {}
+
+const RAW: &str = r#"原始字符串开始
+// 原始字符串内的假注释。"#;
+pub fn after_raw() {}
+
+const TEXT: &str = "普通字符串开始
+// 普通字符串内的假注释。";
+pub fn after_string() {}
+
+// 已与声明断开的段落。
+
+pub fn after_blank() {}
+
+impl Carrier {
+// 缩进不属于此方法的说明。
+    pub fn wrong_indent(&self) {}
+}
+pub struct Carrier;
+"###;
+    let graph = analyze(&input(vec![manifest(), file("src/lib.rs", source)])).unwrap();
+    assert!(
+        graph.coverage.errors.is_empty(),
+        "{:?}",
+        graph.coverage.errors
+    );
+    for name in [
+        "after_body",
+        "after_tail",
+        "after_raw",
+        "after_string",
+        "after_blank",
+    ] {
+        assert!(
+            node(&graph, name, "function").documentation.is_empty(),
+            "{name}"
+        );
+    }
+    assert!(
+        node(&graph, "wrong_indent", "method")
+            .documentation
+            .is_empty()
+    );
+    assert_eq!(
+        node(&graph, "after_tail_with_own", "function").documentation,
+        "后一声明自己的说明。"
+    );
+    assert_eq!(
+        node(&graph, "after_block_tail_with_own", "function").documentation,
+        "后一声明自己的块尾注邻居说明。"
+    );
+}
+
+#[test]
+fn ordinary_comments_keep_bom_shebang_crlf_utf8_attributes_and_documentation_budget() {
+    let long_comment = "中文😀".repeat(600);
+    let source = format!(
+        "\u{feff}#!/usr/bin/env rust-script\r\n// 文件头中文😀。\r\n\r\n// {long_comment}\r\n#[allow(dead_code)]\r\npub struct LongComment;\r\n\r\n/* 外层说明 /* 内层补充 */ 结束。 */\r\npub fn nested_block() {{}}\r\n"
+    );
+    let graph = analyze(&input(vec![manifest(), file("src/lib.rs", &source)])).unwrap();
+    assert!(
+        graph.coverage.errors.is_empty(),
+        "{:?}",
+        graph.coverage.errors
+    );
+    assert_eq!(
+        node(&graph, "lib.rs", "file").documentation,
+        "文件头中文😀。"
+    );
+    let actual = &node(&graph, "LongComment", "struct").documentation;
+    assert!(!actual.is_empty() && actual.len() <= 4096);
+    assert!(long_comment.starts_with(actual));
+    assert!(
+        actual.len() >= 4092,
+        "UTF-8 安全裁剪应保留完整预算附近的内容"
+    );
+    assert_eq!(
+        node(&graph, "nested_block", "function").documentation,
+        "外层说明 /* 内层补充 */ 结束。"
+    );
+    // 文件摘要本来有独立 2048 字节摘录上限；核对长注释之后的声明锚点而非完整文件摘录。
+    let anchor = node(&graph, "LongComment", "struct")
+        .source
+        .as_ref()
+        .unwrap();
+    let start = byte_at_utf16(
+        &source,
+        anchor.range.start.line,
+        anchor.range.start.character,
+    );
+    let end = byte_at_utf16(&source, anchor.range.end.line, anchor.range.end.character);
+    assert_eq!(anchor.excerpt, source[start..end]);
+}

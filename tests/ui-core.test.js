@@ -1,7 +1,7 @@
 import { test, expect, describe } from "bun:test";
 import {
   normalizeGraph, indexGraph, initialExpanded, visibleGraph, ancestors, descendants, relations,
-  shortestPath, findNode, layoutGraph, sameAnchor, sameNoteSource, sameSourceFamily, matchingBinding,
+  shortestPath, findNode, layoutGraph, graphNodeContext, sourceCommentPreview, sameAnchor, sameNoteSource, sameSourceFamily, matchingBinding,
   relatedNote, noteBody, sourceLines, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate, label, canUpdateRequest,
   boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent,
   sanitizeNodePositions, positionLayout, graphPoint, draggedNodePosition, canOpenSource, viewForSave, MAX_NODE_POSITIONS, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths
@@ -14,6 +14,105 @@ const baseView = graph => ({ expanded: initialExpanded(graph), hidden: [], pinne
   selectedNode: null, focusedNode: null });
 const ids = nodes => nodes.map(node => node.id);
 const anchor = () => makeFixture().graph.nodes.find(n => n.id === "build").source;
+
+describe("节点卡片的真实包与目录上下文", () => {
+  const graph = { project: { root: "/repo" }, packages: [
+    { id: "alpha", name: "alpha_backend", version: "0.1.0", manifestPath: "crates/alpha/Cargo.toml" },
+    { id: "beta", name: "beta_service", version: "2.0.0", manifestPath: "/repo/crates/beta/Cargo.toml" }
+  ] };
+  const file = (id, pkg, path) => ({ id, kind: "file", name: "mod.rs", qualifiedName: id, packageId: pkg,
+    parentId: null, external: false, source: { path, package: { id: pkg } } });
+  test("跨包同名文件显示各自包身份，同包同名文件保留不同包内目录", () => {
+    expect(graphNodeContext(file("a", "alpha", "crates/alpha/src/auth/mod.rs"), graph)).toMatchObject({
+      packageLabel: "alpha_backend@0.1.0", directory: "src/auth", directoryScope: "package"
+    });
+    expect(graphNodeContext(file("b", "beta", "crates/beta/src/auth/mod.rs"), graph)).toMatchObject({
+      packageLabel: "beta_service@2.0.0", directory: "src/auth", directoryScope: "package"
+    });
+    expect(graphNodeContext(file("c", "alpha", "crates/alpha/src/orders/mod.rs"), graph)).toMatchObject({
+      packageLabel: "alpha_backend@0.1.0", directory: "src/orders", directoryScope: "package"
+    });
+  });
+  test("缺源码时按已有packageId回退，不从节点名字或qualifiedName猜包和目录", () => {
+    expect(graphNodeContext({ packageId: "alpha", name: "mod.rs" }, graph)).toMatchObject({
+      packageLabel: "alpha_backend@0.1.0", directory: "", directoryScope: ""
+    });
+    expect(graphNodeContext({ packageId: "missing", qualifiedName: "invented::mod.rs" }, graph)).toMatchObject({
+      packageName: "", packageVersion: "", packageLabel: "", directory: ""
+    });
+    const source = file("a", "alpha", "crates/alpha/src/mod.rs");
+    source.source.package = { id: "historical-alpha", name: "recorded_alpha", version: "0.9.0" };
+    expect(graphNodeContext(source, graph).packageLabel).toBe("recorded_alpha@0.9.0");
+  });
+  test("绝对路径与Windows分隔符按已记录根目录转换，前缀相似目录不能被误裁剪", () => {
+    expect(graphNodeContext(file("a", "alpha", "/repo/crates/alpha/src/auth/mod.rs"), graph).directory).toBe("src/auth");
+    expect(graphNodeContext(file("a", "alpha", "crates/alphabet/src/mod.rs"), graph)).toMatchObject({
+      directory: "crates/alphabet/src", directoryScope: "project"
+    });
+    const windows = { project: { root: "C:\\repo" }, packages: [
+      { id: "alpha", name: "alpha", version: "1", manifestPath: "C:\\repo\\crates\\alpha\\Cargo.toml" }
+    ] };
+    expect(graphNodeContext(file("a", "alpha", "crates\\alpha\\src\\auth\\mod.rs"), windows)).toMatchObject({
+      directory: "src/auth", directoryScope: "package"
+    });
+  });
+  test("三行文件卡片高度进入总览与范围布局，普通节点高度保持且卡片不重叠", () => {
+    const nodes = Array.from({ length: 12 }, (_, n) => file("f" + n, "alpha", "crates/alpha/src/n" + n + "/mod.rs"));
+    nodes.push({ ...nodes[0], id: "symbol", kind: "function" });
+    const input = { ...graph, nodes, edges: [] };
+    const layouts = [layoutGraph(nodes, input), layoutGraph(nodes, input, {}, { fileScope: {
+      kind: "directory", label: "src", centerIds: nodes.map(node => node.id), upstreamIds: [], downstreamIds: []
+    } })];
+    for (const layout of layouts) {
+      expect(layout.positions.get("f0").height).toBe(84);
+      expect(layout.positions.get("symbol").height).toBe(66);
+      const boxes = [...layout.positions.values()];
+      for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i], b = boxes[j];
+        expect(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y).toBe(true);
+      }
+    }
+  });
+});
+
+describe("源码注释预览与节点高度", () => {
+  test("只读取documentation，不把阅读笔记、AI摘要或节点summary当作源码注释", () => {
+    expect(sourceCommentPreview({ summary: "AI摘要", notes: [{ body: "阅读备注" }], documentation: " \r\n " }))
+      .toEqual({ text: "", summary: "" });
+    expect(sourceCommentPreview({ documentation: null, summary: "不能回退" })).toEqual({ text: "", summary: "" });
+  });
+  test("摘要取首个有意义文本行并去掉行级Markdown装饰，原注释文本保留", () => {
+    const documentation = "\r\n////////////////\r\n---\r\n## [创建客户端](https://example.invalid)\r\n\r\n后续说明。\r\n<script>alert(1)</script>";
+    expect(sourceCommentPreview({ documentation })).toEqual({
+      summary: "创建客户端", text: "////////////////\n---\n## [创建客户端](https://example.invalid)\n\n后续说明。\n<script>alert(1)</script>"
+    });
+    expect(sourceCommentPreview({ documentation: "   \n~~~rust\n**保留证据**再执行。\n第二行" }).summary).toBe("保留证据再执行。");
+  });
+  test("有注释时才增加一行，文件/类型/方法真实高度进入普通与范围布局", () => {
+    const nodes = [
+      { id: "file-comment", kind: "file", documentation: "文件职责。" },
+      { id: "file-plain", kind: "file", documentation: "" },
+      { id: "struct-comment", kind: "struct", documentation: "类型职责。" },
+      { id: "method-comment", kind: "method", documentation: "方法职责。" },
+      { id: "method-plain", kind: "method", summary: "不属于源码注释" }
+    ].map(node => ({ ...node, name: node.id, qualifiedName: node.id, parentId: null, external: false }));
+    const graph = { nodes, edges: [], packages: [] };
+    for (const layout of [layoutGraph(nodes, graph), layoutGraph(nodes, graph, {}, { fileScope: {
+      kind: "directory", label: "src", centerIds: nodes.map(node => node.id), upstreamIds: [], downstreamIds: []
+    } })]) {
+      expect(layout.positions.get("file-comment").height).toBe(102);
+      expect(layout.positions.get("file-plain").height).toBe(84);
+      expect(layout.positions.get("struct-comment").height).toBe(84);
+      expect(layout.positions.get("method-comment").height).toBe(84);
+      expect(layout.positions.get("method-plain").height).toBe(66);
+      const boxes = [...layout.positions.values()];
+      for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i], b = boxes[j];
+        expect(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y).toBe(true);
+      }
+    }
+  });
+});
 
 describe("图可见性与有界证据", () => {
   test("24个外部依赖按多列分区布局，节点不重叠且范围紧凑", () => {
@@ -402,6 +501,22 @@ describe("异步响应归属", () => {
     expect(gate.accepts({ requestId: id, type: "migrate-note", ok: false,
       error: { code: "STALE_SOURCE", message: "源码已变化" } }, later, "build")).toBe(true);
   });
+  test("总览生成回执绑定发送时快照，换图后只保留明确错误反馈", () => {
+    const state = makeFixture(), gate = new RequestGate();
+    const payload = boundPayload("overview-request", state, { expectedSnapshotId: "spoof" });
+    const id = gate.begin("overview-request", state, payload);
+    const response = { requestId: id, type: "overview-request", ok: true, data: {
+      projectId: state.projectId, snapshotId: state.graph.snapshotId,
+      request: { id: "overview-old", projectId: state.projectId, graphSnapshotId: state.graph.snapshotId, status: "streaming" },
+      overview: { requestId: "overview-old" }
+    } };
+    expect(payload.expectedSnapshotId).toBe(state.graph.snapshotId);
+    expect(gate.accepts(response, state)).toBe(true);
+    const later = clone(state); later.graph.snapshotId = "new-source-snapshot";
+    expect(gate.accepts(response, later)).toBe(false);
+    expect(gate.accepts({ requestId: id, type: "overview-request", ok: false,
+      error: { code: "STALE_SOURCE", message: "源码已变化" } }, later)).toBe(true);
+  });
   test("取消和完成之后的旧进度不能回退请求状态", () => {
     expect(canUpdateRequest({ status: "cancelled" }, { status: "completed" })).toBe(false);
     expect(canUpdateRequest({ status: "cancelled" }, { status: "streaming" })).toBe(false);
@@ -684,6 +799,85 @@ describe("文件中心直接关系", () => {
     expect(result.edges.find(edge => edge.sourceEdges?.some(source => source.id === "upstream-call"))).toMatchObject({
       from: "c", to: "a-fn", projected: true, originalFrom: "c-fn", originalTo: "a-fn"
     });
+  });
+
+  test("范围外使用者默认显示，关闭只移除入边来源并保留内部及下游", () => {
+    const { graph, view } = fixture(), before = JSON.stringify({ graph, view });
+    const shown = render(graph, view);
+    expect(shown.fileScope).toMatchObject({ externalUsersEnabled: true, externalUserCount: 1 });
+    const hidden = render(graph, { ...view, pinned: ["c-fn"], path: ["c"] }, { showExternalUsers: false });
+    expect(hidden.fileScope).toMatchObject({ externalUsersEnabled: false, externalUserCount: 1, upstreamIds: [] });
+    for (const id of ["c", "c-fn"]) expect(hidden.fileScope.scopeIds).not.toContain(id);
+    expect(hidden.fileScope.scopeIds).toEqual(expect.arrayContaining(["a", "a-fn", "a-method", "b", "b-fn", "dep", "dep-fn"]));
+    expect(hidden.edges.some(edge => edge.sourceEdges?.some(source => source.id === "upstream-call"))).toBe(false);
+    for (const id of ["internal-call", "downstream-call", "dependency-use"])
+      expect(hidden.edges.some(edge => edge.id === id || edge.sourceEdges?.some(source => source.id === id))).toBe(true);
+    // 全图没有“当前文件/目录之外”的边界；此选项只能影响已有的范围阅读模式。
+    expect(visibleGraph(graph, { ...view, focusedNode: null }, { showExternalUsers: false }))
+      .toEqual(visibleGraph(graph, { ...view, focusedNode: null }));
+    expect(JSON.stringify({ graph, view })).toBe(before);
+  });
+
+  test("范围外使用者按来源文件计数，遵守候选类型隐藏过滤而不受折叠和预算影响", () => {
+    const { graph, view, node } = fixture();
+    graph.nodes.push(node("c-other", "function", "c", "src/c.rs"));
+    graph.edges.push(
+      { id: "second-caller", from: "c-other", to: "a-method", kind: "references", confidence: "confirmed" },
+      { id: "candidate-caller", from: "d-fn", to: "a-fn", kind: "calls", confidence: "candidate" }
+    );
+    expect(render(graph, view).fileScope.externalUserCount).toBe(2);
+    expect(render(graph, { ...view, expanded: [], selectedNode: "a" },
+      { showExternalUsers: false, limit: 1 }).fileScope.externalUserCount).toBe(2);
+    expect(render(graph, view, { candidates: false }).fileScope.externalUserCount).toBe(1);
+    expect(render(graph, view, { edgeKind: "references" }).fileScope.externalUserCount).toBe(1);
+    expect(render(graph, { ...view, hidden: ["c"] }).fileScope.externalUserCount).toBe(1);
+    expect(render(graph, { ...view, hidden: ["a"] }).fileScope.externalUserCount).toBe(0);
+    expect(render(graph, view, { direction: "downstream" }).fileScope.externalUserCount).toBe(2);
+    // 同包同物理文件的另一个 target 仍保留独立图身份，但不重复增加来源文件计数。
+    graph.nodes.push(node("c-context", "file", "lib", graph.project.root + "/src/c.rs"),
+      node("c-context-fn", "function", "c-context", graph.project.root + "/src/c.rs"));
+    graph.edges.push({ id: "context-caller", from: "c-context-fn", to: "a-fn", kind: "calls", confidence: "confirmed" });
+    expect(render(graph, view).fileScope.externalUserCount).toBe(2);
+  });
+
+  test("范围外使用者同时是下游时保留下游身份与证据，不重复或误删节点", () => {
+    const { graph, view } = fixture();
+    graph.edges.push({ id: "reverse-usage", from: "b-fn", to: "a-method", kind: "uses-type", confidence: "confirmed" });
+    view.expanded.push("b");
+    const result = render(graph, view, { showExternalUsers: false });
+    expect(result.fileScope).toMatchObject({ externalUserCount: 2, upstreamIds: [], sharedIds: [] });
+    expect(result.fileScope.downstreamIds).toEqual(expect.arrayContaining(["b", "b-fn"]));
+    expect(result.edges.some(edge => edge.sourceEdges?.some(source => source.id === "reverse-usage"))).toBe(false);
+    expect(result.edges.find(edge => edge.id === "downstream-call")).toMatchObject({
+      from: "a-fn", to: "b-fn", projected: false
+    });
+    expect(new Set(ids(result.nodes)).size).toBe(result.nodes.length);
+  });
+
+  test("范围外使用者以当前目录或包为边界，同范围跨文件调用仍保留", () => {
+    const { graph, view } = fixture();
+    for (const node of graph.nodes) {
+      if (node.source?.path === "src/a.rs") node.source.path = "src/feature/a.rs";
+      if (node.source?.path === "src/b.rs") node.source.path = "src/feature/sub/b.rs";
+    }
+    for (const kind of ["directory", "package"]) {
+      const result = visibleGraph(graph, { ...view, expanded: [] }, {
+        scopeMode: "path-relations", analysisScope: { kind, path: "src/feature", label: "feature" },
+        showExternalUsers: false
+      });
+      expect(result.fileScope).toMatchObject({ externalUsersEnabled: false, externalUserCount: 1, upstreamIds: [] });
+      expect(result.fileScope.centerIds).toEqual(["a", "b"]);
+      expect(result.fileScope.downstreamIds).toEqual(["dep"]);
+      expect(result.edges.find(edge => edge.id === "downstream-call")).toMatchObject({ from: "a", to: "b" });
+      expect(result.fileScope.scopeIds).not.toContain("c");
+    }
+    const root = visibleGraph(graph, view, { scopeMode: "path-relations",
+      analysisScope: { kind: "directory", path: "" }, showExternalUsers: false });
+    expect(root.fileScope.externalUserCount).toBe(0);
+    expect(root.fileScope.scopeIds).toContain("c-fn");
+    const empty = visibleGraph(graph, view, { scopeMode: "path-relations",
+      analysisScope: { kind: "directory", path: "missing" }, showExternalUsers: false });
+    expect(empty.fileScope).toMatchObject({ externalUsersEnabled: false, externalUserCount: 0 });
   });
 
   test("折叠工作区文件仍投影函数关系，展开仅显示本次真实端点和所需容器", () => {

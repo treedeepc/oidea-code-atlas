@@ -60,9 +60,7 @@ impl AtlasBridge {
         });
         match result {
             Ok(Some(value)) => Ok(Some(if value["delivery"] == "permission-required" {
-                format!(
-                    "本次解读仍在等待网络授权。请在 Atlas 的“插件权限”中启用 net:ask，再从 IDE 动作搜索执行“{AUTHORIZE_TITLE}”。"
-                )
+                "本次解读仍在等待网络授权。请在 Atlas 的“插件权限”中检查 net:ask，再到 IDE 通知中心点击 Atlas 通知的“授权并继续”。".into()
             } else {
                 "AI 解读已开始。".into()
             })),
@@ -138,6 +136,7 @@ impl AtlasBridge {
                     "learn" => "随读学习",
                     "summary" => "阅读摘要",
                     "flow" => "静态流程讲解",
+                    "project-architecture" => "项目架构",
                     _ => "源码解读",
                 };
                 let source = request
@@ -207,16 +206,29 @@ impl AtlasBridge {
                 "此请求不属于等待授权的 API 解读",
             ));
         }
-        let config = &session.workspace.config.ai;
+        let saved = &session.workspace.config.ai;
+        let config = if request.kind == ai::overview::KIND {
+            ai::overview::api_config(saved).map_err(|_| {
+                BridgeError::new(
+                    "AI_CONFIG_CHANGED",
+                    "Atlas API 配置已变化，请重新生成项目架构。",
+                )
+            })?
+        } else {
+            saved.clone()
+        };
         if config.mode != "compatible-api"
-            || authorization.config_fingerprint != ai::config_fingerprint(config)
+            || authorization.config_fingerprint != ai::config_fingerprint(&config)
+            || request.overview_binding.as_ref().is_some_and(|binding| {
+                binding.config_fingerprint != ai::config_fingerprint(&config)
+            })
         {
             return Err(BridgeError::new(
                 "AI_CONFIG_CHANGED",
                 "AI 配置已变化，请重新发起解读",
             ));
         }
-        ai::validate_config(config)?;
+        ai::validate_config(&config)?;
         Ok(request)
     }
 
@@ -324,7 +336,10 @@ impl AtlasBridge {
             ));
         }
         item.api_authorization = Some(ApiAuthorization {
-            config_fingerprint: ai::config_fingerprint(&session.workspace.config.ai),
+            config_fingerprint: ai::config_fingerprint(&ai::request_config(
+                &session.workspace.config.ai,
+                &request.kind,
+            )?),
         });
         item.error = Some(message.into());
         let waiting = item.clone();
@@ -354,6 +369,7 @@ impl AtlasBridge {
             self.refresh(session, project)?;
         }
         let context = self.api_authorization_context(session, project, &request)?;
+        let config = ai::request_config(&session.workspace.config.ai, &request.kind)?;
         if !host::secret_is_set(ai::SECRET_NAME) {
             return Err(BridgeError::new(
                 "AI_SECRET_MISSING",
@@ -371,8 +387,8 @@ impl AtlasBridge {
         item.api_authorization = None;
         item.error = None;
         self.commit(session, project, next, session.workspace.revision)?;
-        let launched = ai::StreamJob::open(&session.root, &session.workspace.config.ai, &context)
-            .map_err(BridgeError::from);
+        let launched =
+            ai::StreamJob::open(&session.root, &config, &context).map_err(BridgeError::from);
         let job = match launched {
             Ok(job) => job,
             Err(error) if error.code == "AI_NETWORK_PERMISSION" => {

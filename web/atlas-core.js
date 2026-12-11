@@ -83,7 +83,7 @@ export function draggedNodePosition(point, offset, view) {
     y: clamp(location.y - offset.y, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT) };
 }
 // 最大描边 3.5 × 原有 7 单位箭头 = 24.5；末段保留 32 世界单位，让线从箭尾中心接入。
-const EDGE_TIP_GAP = 3, EDGE_END_STRAIGHT = 32, EDGE_START_STRAIGHT = 12, EDGE_CORNER = 14;
+const EDGE_TIP_GAP = 3, EDGE_END_STRAIGHT = 32, EDGE_START_STRAIGHT = 12, EDGE_CORNER = 28;
 function edgeRouteBox(value) {
   if (!value || !["x", "y", "width", "height"].every(key => Number.isFinite(value[key])) ||
       value.width <= 0 || value.height <= 0) return null;
@@ -106,6 +106,14 @@ function directEdgeRoute(start, end) {
     { x: first.x + start.nx * pull, y: first.y + start.ny * pull },
     { x: last.x + end.nx * pull, y: last.y + end.ny * pull }, last, end];
   if (!points.every(point => Number.isFinite(point.x) && Number.isFinite(point.y)) || pull <= 0) return "";
+  const transverse = Math.abs((last.x - first.x) * start.ny - (last.y - first.y) * start.nx);
+  if (transverse > pull * 4) {
+    // 很长的横跨不能共用一个纵深很小的贝塞尔：它虽在端点相切，转弯却几乎挤成尖角。
+    // 在真实行间空隙内分别转弯，中间保持直线；圆角只占局部空间，不随横跨长度退化。
+    return roundedEdgeRoute([start,
+      { x: first.x + start.nx * pull, y: first.y + start.ny * pull },
+      { x: last.x + end.nx * pull, y: last.y + end.ny * pull }, end]);
+  }
   // 贝塞尔末端切线与最后直线同向；箭头区域内没有弯曲，放大描边也不会显得偏心。
   const at = point => point.x + " " + point.y;
   return "M" + at(start) + " L" + at(first) + " C" + points.slice(2, 5).map(at).join(" ") + " L" + at(end);
@@ -120,12 +128,19 @@ function roundedEdgeRoute(points) {
     const dx = corner.x - before.x, dy = corner.y - before.y;
     const ex = after.x - corner.x, ey = after.y - corner.y;
     const incoming = Math.hypot(dx, dy), outgoing = Math.hypot(ex, ey);
-    const radius = Math.min(EDGE_CORNER, incoming / 2, outgoing / 2);
-    if (!Number.isFinite(incoming + outgoing) || !radius) return "";
+    // 首尾直线另留预算，圆角变大也不能侵入箭头占用的 32 单位末段。
+    const radius = Math.min(EDGE_CORNER,
+      i === 1 ? incoming - EDGE_START_STRAIGHT : incoming / 2,
+      i === path.length - 2 ? outgoing - EDGE_END_STRAIGHT : outgoing / 2);
+    if (!Number.isFinite(incoming + outgoing) || radius <= 0) return "";
     if (dx * ey === dy * ex) { route += " L" + at(corner); continue; }
     const enter = { x: corner.x - dx / incoming * radius, y: corner.y - dy / incoming * radius };
     const leave = { x: corner.x + ex / outgoing * radius, y: corner.y + ey / outgoing * radius };
-    route += " L" + at(enter) + " Q" + at(corner) + " " + at(leave);
+    // 四分之一圆的三次近似，让直线以同一切线进入缓弯，避免小二次曲线的紧促拐角。
+    const pull = radius * 0.5522847498307936;
+    const first = { x: enter.x + dx / incoming * pull, y: enter.y + dy / incoming * pull };
+    const last = { x: leave.x - ex / outgoing * pull, y: leave.y - ey / outgoing * pull };
+    route += " L" + at(enter) + " C" + [first, last, leave].map(at).join(" ");
   }
   return route + " L" + at(path.at(-1));
 }
@@ -168,8 +183,16 @@ export function routeGraphEdge(edge, positions) {
     return obstacles.length ? above(obstacles) : directEdgeRoute(
       edgeRoutePort(a, dx >= 0 ? "right" : "left"), edgeRoutePort(b, dx >= 0 ? "left" : "right"));
   }
-  if (gapY >= minimumGap) return directEdgeRoute(
-    edgeRoutePort(a, dy >= 0 ? "bottom" : "top"), edgeRoutePort(b, dy >= 0 ? "top" : "bottom"));
+  if (gapY >= minimumGap) {
+    const start = edgeRoutePort(a, dy >= 0 ? "bottom" : "top"), end = edgeRoutePort(b, dy >= 0 ? "top" : "bottom");
+    if (gapX >= minimumGap && Math.abs(dx) > gapY * 2 && !horizontalObstacles().length) {
+      // 邻近两行横向相隔很远时，从源节点侧边平顺出线，仍沿目标上下边的法线入箭。
+      // 有中间卡片时保留行间走廊，不为圆角大小把连线改成穿过源节点所在行。
+      const side = edgeRoutePort(a, dx >= 0 ? "right" : "left");
+      return roundedEdgeRoute([side, { x: end.x, y: side.y }, end]);
+    }
+    return directEdgeRoute(start, end);
+  }
   if (gapX >= 0) return above(horizontalObstacles());
   if (gapY >= 0) {
     const start = edgeRoutePort(a, "right"), end = edgeRoutePort(b, "right");
@@ -215,7 +238,7 @@ export function currentProject(state) {
 export function snapshot(state) { return text(state?.graph?.snapshotId); }
 export const SOURCE_BOUND_REQUESTS = new Set([
   "select-node", "open-source", "semantic", "expand-dependency", "save-note",
-  "migrate-note", "save-reading", "save-view", "ai-request"
+  "migrate-note", "save-reading", "save-view", "ai-request", "overview-request"
 ]);
 export function boundPayload(type, state, payload = {}) {
   // 身份由发送瞬间的可信工作区捕获；调用方传入同名字段也不能覆盖它。
@@ -432,6 +455,10 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   seeds.add(centerId);
   const scopeIds = new Set(seeds), branches = new Map(), relationEdges = [];
   const boundaryRoots = new Set([...seeds].filter(id => index.nodes.get(id)?.kind === "file"));
+  const hidden = new Set(array(view.hidden));
+  const blocked = id => hidden.has(id) || ancestors(id, index).some(parent => hidden.has(parent));
+  const externalUsersEnabled = options.showExternalUsers !== false, externalUsers = new Set();
+  const usageKinds = new Set(["calls", "references", "uses-type", "implements"]);
   const direction = options.direction || "both";
   const accepts = edge => !legacyDependencyContainment(edge, index.nodes) &&
     (options.candidates !== false || edge.confidence !== "candidate") &&
@@ -457,11 +484,23 @@ function visibleFileRelations(graph, view, options, index, centerId) {
       !index.nodes.has(edge.from) || !index.nodes.has(edge.to)) continue;
     const fromOwn = seeds.has(edge.from), toOwn = seeds.has(edge.to);
     if (!fromOwn && !toOwn) continue;
+    const caller = index.nodes.get(edge.from);
+    if (caller.kind === "project" || index.nodes.get(edge.to)?.kind === "project") continue;
+    // “范围外”相对当前文件/目录/包，不是 external 外库标记；只收已存在的源码使用关系。
+    // 关闭时只去掉入边，双向关联的同一节点仍可按其真实出边保留为下游。
+    const externalUser = !fromOwn && toOwn && !caller.external && usageKinds.has(edge.kind);
+    if (externalUser) {
+      if (!blocked(edge.from) && !blocked(edge.to)) {
+        const sourceFile = caller.source?.path ? caller :
+          ancestors(caller.id, index).map(id => index.nodes.get(id)).find(node => node?.kind === "file" && node.source?.path);
+        externalUsers.add(sourceFile ? JSON.stringify([packageKey(sourceFile), physicalPath(sourceFile.source.path)]) : caller.id);
+      }
+      if (!externalUsersEnabled) continue;
+    }
     const internal = fromOwn && toOwn;
     const upstream = toOwn && !fromOwn && direction !== "downstream";
     const downstream = fromOwn && !toOwn && direction !== "upstream";
     if (!internal && !upstream && !downstream) continue;
-    if (index.nodes.get(edge.from)?.kind === "project" || index.nodes.get(edge.to)?.kind === "project") continue;
     relationEdges.push(edge);
     if (upstream) addNeighbor(edge.from, "upstream");
     if (downstream) addNeighbor(edge.to, "downstream");
@@ -475,7 +514,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
       if (branch.upstream && branch.downstream) shared.add(id);
     }
   }
-  const hidden = new Set(array(view.hidden)), expanded = new Set(array(view.expanded));
+  const expanded = new Set(array(view.expanded));
   const pinned = new Set(array(view.pinned)), path = new Set(array(view.path));
   const query = text(view.query).trim(), kind = options.kind || "all";
   const matched = new Set(), context = new Set();
@@ -491,7 +530,6 @@ function visibleFileRelations(graph, view, options, index, centerId) {
       if (query || kind !== "all") for (const parent of localLineage(id)) context.add(parent);
     }
   }
-  const blocked = id => hidden.has(id) || ancestors(id, index).some(parent => hidden.has(parent));
   const nodes = [...index.nodes.values()].filter(node => {
     if (!scopeIds.has(node.id) || blocked(node.id)) return false;
     // 旧视图的路径和固定项只能在本次关联范围内生效，不能重新拉入无关文件。
@@ -514,6 +552,8 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     centerId, centerIds: groupIds("center"), upstreamIds: groupIds("upstream"), downstreamIds: groupIds("downstream"),
     sharedIds: displayed.filter(node => shared.has(node.id)).map(node => node.id),
     scopeIds: [...scopeIds],
+    // 统计已分析到的来源文件，遵守关系/候选/隐藏过滤；开关、方向、折叠和画布预算不改变计数。
+    externalUsersEnabled, externalUserCount: externalUsers.size,
     relationCount: relationEdges.filter(edge => !blocked(edge.from) && !blocked(edge.to)).length
   };
   return { nodes: displayed, allNodes: nodes, edges, total: nodes.length,
@@ -549,7 +589,8 @@ export function visibleGraph(graph, view, options = {}) {
     // 新快照可能尚未覆盖当前目录；空范围不能退回全图而让用户误以为分析成功。
     return { nodes: [], allNodes: [], edges: [], total: 0, truncated: false, matched: new Set(),
       fileScope: { kind: options.analysisScope?.kind || "directory", label: options.analysisScope?.label || options.analysisScope?.path || "当前范围",
-        centerId: null, centerIds: [], upstreamIds: [], downstreamIds: [], sharedIds: [], scopeIds: [], relationCount: 0 } };
+        centerId: null, centerIds: [], upstreamIds: [], downstreamIds: [], sharedIds: [], scopeIds: [],
+        externalUsersEnabled: options.showExternalUsers !== false, externalUserCount: 0, relationCount: 0 } };
   }
   if (options.scopeMode === "file-relations" && focused) {
     const fileView = visibleFileRelations(graph, view, options, index, focused);
@@ -639,10 +680,67 @@ export function edgeVisibleByDefault(edge, index, options = {}) {
   return Boolean(edge.kind === "contains" && from && to && from.external === to.external &&
     (!from.external || from.packageId === to.packageId) && (index.children.get(edge.from)?.length || 0) <= 6);
 }
+/** 卡片来源只取已记录的包身份与路径；同名文件不能靠 qualifiedName 推测所属包。 */
+export function graphNodeContext(node, graph) {
+  const source = node?.source, identity = source?.package;
+  const packageId = identity?.id || node?.packageId;
+  const recorded = array(graph?.packages).find(pkg => packageId && pkg.id === packageId);
+  const packageName = text(identity?.name || recorded?.name);
+  const packageVersion = text(identity?.version || recorded?.version);
+  const packageLabel = packageName + (packageName && packageVersion ? "@" + packageVersion : "");
+  const normalize = value => text(value).replace(/\\/g, "/").replace(/\/+$/, "");
+  const isAbsolute = value => value.startsWith("/") || /^[A-Za-z]:\//.test(value);
+  const relativeTo = (path, root) => root ? path.startsWith(root + "/") ? path.slice(root.length + 1) : null :
+    isAbsolute(path) ? null : path;
+  const parent = path => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  const path = normalize(source?.path), projectRoot = normalize(graph?.project?.root);
+  const manifest = normalize(identity?.manifestPath || recorded?.manifestPath);
+  let directory = "", directoryScope = "";
+  if (path) {
+    const fullPath = !isAbsolute(path) && projectRoot ? projectRoot + "/" + path : path;
+    const fullManifest = manifest && !isAbsolute(manifest) && projectRoot ? projectRoot + "/" + manifest : manifest;
+    const packagePath = manifest ? relativeTo(fullPath, parent(fullManifest)) : null;
+    const projectPath = isAbsolute(path) ? projectRoot ? relativeTo(path, projectRoot) : null : path;
+    const displayPath = packagePath ?? projectPath ?? path;
+    directory = parent(displayPath) || ".";
+    directoryScope = packagePath !== null ? "package" : projectPath !== null ? "project" : "source";
+  }
+  return { packageName, packageVersion, packageLabel, directory, directoryScope };
+}
+/** 源码注释是只读来源信息；不使用摘要、AI 解读或阅读笔记补全。 */
+export function sourceCommentPreview(node) {
+  const content = typeof node?.documentation === "string" ? node.documentation.replace(/\r\n?/g, "\n").trim() : "";
+  let summary = "";
+  for (const raw of content.split("\n")) {
+    let line = raw.trim();
+    if (!line || /^(?:\x60{3,}|~{3,})/.test(line) || /^[\s#>*_=\-|\/]+$/.test(line) ||
+      /^\[[^\]]+\]:\s/.test(line)) continue;
+    line = line.replace(/^#{1,6}\s+/, "").replace(/^(?:>\s*)+/, "")
+      .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+      .replace(/!?\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/(\x60+)(.*?)\1/g, "$2").replace(/(\*\*|__)(.*?)\1/g, "$2")
+      .replace(/\s+/g, " ").trim();
+    if (line) { summary = line; break; }
+  }
+  return { text: content, summary };
+}
+function nodeCardHeight(node) { return (node.kind === "file" ? 84 : 66) + (sourceCommentPreview(node).summary ? 18 : 0); }
+function placeNodeRows(list, columns, startX, top, positions, width, stepX) {
+  let y = top;
+  for (let offset = 0; offset < list.length; offset += columns) {
+    const row = list.slice(offset, offset + columns);
+    row.forEach((node, column) => positions.set(node.id, {
+      x: startX + column * stepX, y, width, height: nodeCardHeight(node)
+    }));
+    // 文件目录和源码注释按需增加行；同行取最高卡片，后续节点与连线使用真实高度。
+    y += Math.max(...row.map(nodeCardHeight)) + 36;
+  }
+  return y;
+}
 export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
   if (options.fileScope) return layoutFileRelations(nodes, graph, nodePositions, options.fileScope);
   const index = indexGraph(graph), positions = new Map(), groups = [];
-  const width = 220, height = 66, stepX = 252, stepY = 102;
+  const width = 220, stepX = 252;
   const sorted = list => list.slice().sort((a, b) =>
     text(a.qualifiedName || a.name).localeCompare(text(b.qualifiedName || b.name)) || a.id.localeCompare(b.id));
   const columnsFor = count => Math.min(6, Math.max(1, Math.ceil(Math.sqrt(count))));
@@ -677,10 +775,7 @@ export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
     for (const layer of layers) {
       const count = Math.min(maxColumns, layer.length);
       const startX = (canvasWidth - (count * stepX - (stepX - width))) / 2;
-      layer.forEach((node, n) => positions.set(node.id, {
-        x: startX + n % count * stepX, y: y + Math.floor(n / count) * stepY, width, height
-      }));
-      y += Math.ceil(layer.length / count) * stepY + 22;
+      y = placeNodeRows(layer, count, startX, y, positions, width, stepX) + 22;
     }
     return y - 22;
   };
@@ -700,10 +795,7 @@ export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
     if (collapsed.length) {
       const count = columnsFor(collapsed.length);
       const startX = (canvasWidth - (count * stepX - (stepX - width))) / 2;
-      collapsed.forEach((node, n) => positions.set(node.id, {
-        x: startX + n % count * stepX, y: cursorY + Math.floor(n / count) * stepY, width, height
-      }));
-      cursorY += Math.ceil(collapsed.length / count) * stepY;
+      cursorY = placeNodeRows(collapsed, count, startX, cursorY, positions, width, stepX);
     }
     cursorY += 14;
     groups.push({ kind: "external", label: "外部依赖 · " + packages.length + " 个包 · 按需展开",
@@ -716,7 +808,7 @@ export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
 /** 文件阅读按关系方向排布；分区只是阅读辅助，图中仍使用原始节点和边。 */
 function layoutFileRelations(nodes, graph, nodePositions, scope) {
   const index = indexGraph(graph), positions = new Map(), groups = [];
-  const width = 220, height = 66, stepX = 252, stepY = 102;
+  const width = 220, stepX = 252;
   const visible = new Map(nodes.map(node => [node.id, node]));
   const sorted = values => values.slice().sort((a, b) =>
     text(a.qualifiedName || a.name).localeCompare(text(b.qualifiedName || b.name)) || a.id.localeCompare(b.id));
@@ -734,12 +826,9 @@ function layoutFileRelations(nodes, graph, nodePositions, scope) {
   const canvasWidth = Math.max(620, columns * stepX - (stepX - width) + 96);
   let cursorY = 20;
   const place = (list, top) => {
-    const count = Math.min(columns, columnsFor(list.length)), rows = Math.ceil(list.length / count);
+    const count = Math.min(columns, columnsFor(list.length));
     const startX = (canvasWidth - (Math.min(count, list.length) * stepX - (stepX - width))) / 2;
-    list.forEach((node, n) => positions.set(node.id, {
-      x: startX + n % count * stepX, y: top + Math.floor(n / count) * stepY, width, height
-    }));
-    return top + rows * stepY;
+    return placeNodeRows(list, count, startX, top, positions, width, stepX);
   };
   for (const part of partitions) {
     if (!part.nodes.length) continue;

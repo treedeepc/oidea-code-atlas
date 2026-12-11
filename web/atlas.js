@@ -1,14 +1,16 @@
 import {
   NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, snapshot,
-  normalizeWorkspace, normalizeGraph, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent,
-  visibleGraph, layoutGraph, routeGraphEdge, shortestPath, findNode, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
+  normalizeWorkspace, normalizeGraph, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily,
+  visibleGraph, layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, shortestPath, findNode, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
 import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
-import { renderMarkdownPreview } from "./atlas-markdown.js";
+import { renderMarkdownPreview, parseStreamingAnalysis } from "./atlas-markdown.js";
+import { renderProjectOverview } from "./atlas-overview.js";
+import { installSourceCommentTooltip } from "./atlas-comments.js";
 
 const $ = id => document.getElementById(id);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -20,13 +22,17 @@ let state = { graph: null, workspace: normalizeWorkspace(null), projectRoot: "",
 let view = restoreView(null, null);
 let graphIndex = indexGraph(null);
 const ui = {
-  tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true,
-  direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
+  tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true, showExternalUsers: true,
+  direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, nodeDetailOpen: false, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
   layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
-  noteDrafts: new Map(), notePreferences: new Map(), readingDrafts: new Map(), reading: null,
+  noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), initialProject: null, commandSelection: null,
-  viewDirty: false, settingsDirty: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, bannerOwner: null
+  viewDirty: false, settingsDirty: false, settingsForOverview: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, bannerOwner: null
 };
+const sourceComments = installSourceCommentTooltip({
+  container: $("graph-nodes"), tooltip: $("source-comment-tooltip"), readNode: id => graphIndex.nodes.get(id),
+  isBlocked: () => ui.tab !== "map" || Boolean(ui.nodeMenu) || $("graph-viewport").matches(".dragging,.node-dragging")
+});
 const now = () => new Date().toISOString();
 const uid = prefix => prefix + "-" + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
 const selectedNode = () => graphIndex.nodes.get(view.selectedNode) || null;
@@ -219,7 +225,7 @@ async function receive(raw) {
     if (entry?.type === "select-node") { ui.sourceLoading = false; ui.sourceError = explanation; renderSource(); }
     if (entry?.type === "import") $("import-status").textContent = explanation;
     if (entry?.type === "save-config" || entry?.type === "set-secret") $("settings-status").textContent = explanation;
-    renderStatus();
+    renderStatus(); renderArchitectureOverview();
     return;
   }
   const data = message.data || {};
@@ -227,7 +233,7 @@ async function receive(raw) {
   if (responseHasState(data)) {
     acceptState(data, entry);
     if (message.requestId) finishRequest(message.requestId);
-    renderStatus();
+    renderStatus(); renderArchitectureOverview();
     return;
   }
   switch (entry?.type || message.type) {
@@ -247,10 +253,17 @@ async function receive(raw) {
           data.source?.available === false && data.source?.historical === true) recoverStaleSource(entry);
       }
       break;
+    case "overview-request":
+      if (data.request) mergeRequest(data.request);
+      if (data.analysis) mergeAnalysis(data.analysis);
+      if (data.overview) state.overview = data.overview;
+      toast(data.delivery === "permission-required" ?
+        "等待网络授权。请在通知中心找到 Atlas 通知并点击“授权并继续”。" : "项目架构图生成请求已提交。");
+      break;
     case "ai-request":
       if (data.request) mergeRequest(data.request);
       if (data.analysis) mergeAnalysis(data.analysis);
-      toast(data.delivery === "permission-required" ? "等待网络授权，尚未发送模型请求。请点击“打开授权入口”，再在 IDE 动作搜索运行“Atlas：授权并继续 AI 解读”。" :
+      toast(data.delivery === "permission-required" ? "等待网络授权，尚未发送模型请求。请打开通知中心，在 Atlas 通知中点击“授权并继续”。" :
         data.delivery === "host-prefill" ? "已将代码和问题带入 IDE Agent，请在 IDE 中确认后发送。分析结果回写后会显示在 Atlas。" :
           "AI 请求已提交，结果会绑定本次源码快照。");
       renderAnalysis();
@@ -293,6 +306,7 @@ async function receive(raw) {
         "宿主尚未确认窗口切换请求。", data.status === "requested" ? "" : "error");
       break;
     case "set-secret":
+      if (data.overview) state.overview = data.overview;
       $("config-secret-value").value = "";
       $("settings-status").textContent = "密钥已存入宿主秘密服务。";
       toast("密钥已保存到宿主秘密服务。"); break;
@@ -300,7 +314,7 @@ async function receive(raw) {
     default: break;
   }
   if (message.requestId) finishRequest(message.requestId);
-  renderStatus();
+  renderStatus(); renderArchitectureOverview();
 }
 function mergeRequest(request) {
   if (request.projectId !== currentProject(state)) return;
@@ -320,17 +334,25 @@ function receiveProgress(data) {
     showBanner(data.message || "AI 请求状态尚未写入项目，请检查保存错误后重试。", "warning");
     ui.lastErrorType = "ai-state-unsaved";
   }
-  if (data.request && state.workspace.requests.some(request => request.id === data.request.id && request.status === "cancelled")) return;
-  if (data.request) mergeRequest(data.request);
-  if (data.analysis) mergeAnalysis(data.analysis);
-  if (data.delta && data.request?.id) {
-    const previous = ui.requestStreams.get(data.request.id) || "";
-    ui.requestStreams.set(data.request.id, (previous + text(data.delta)).slice(-512000));
+  const previousRequest = data.request && state.workspace.requests.find(request => request.id === data.request.id);
+  if (data.request) {
+    // 终态、旧项目和旧快照的迟到分片不能追加到本次预览，也不能复活已停止的请求。
+    if (data.request.projectId !== currentProject(state) || data.request.graphSnapshotId !== snapshot(state) ||
+      previousRequest?.status === "cancelled" || !canUpdateRequest(previousRequest, data.request)) return;
+    mergeRequest(data.request);
   }
+  if (data.analysis) mergeAnalysis(data.analysis);
+  if (data.overview) state.overview = data.overview;
+  if (data.delta && data.request?.id && !["completed", "failed", "cancelled"].includes(previousRequest?.status)) {
+    const previous = ui.requestStreams.get(data.request.id) || "";
+    ui.requestStreams.set(data.request.id, (previous + text(data.delta)).slice(0, 524288));
+  }
+  if (data.request?.status === "completed") ui.requestStreams.delete(data.request.id);
   if (data.message) $("footer-coverage").textContent = text(data.message);
-  renderAnalysis(); renderStatus();
+  renderAnalysis(); renderStatus(); renderArchitectureOverview();
 }
 function acceptState(data, entry) {
+  sourceComments.hide();
   ui.cancelPanelResize?.();
   ui.cancelGraphDrag?.();
   const previousProject = currentProject(state);
@@ -356,6 +378,7 @@ function acceptState(data, entry) {
     ui.selectedEdgeId = null;
     ui.settingsDirty = false; ui.aiResult = null;
     $("config-secret-value").value = "";
+    closeNodeDetailDialog();
     for (const dialog of $$("dialog[open]")) dialog.close();
     view = restoreView(state.workspace.view, state.graph);
     ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "overview";
@@ -395,7 +418,7 @@ function acceptState(data, entry) {
     toast(message);
     if (ui.aiResult?.requestId === entry.payload.requestId) $("ai-result-status").textContent = message;
   }
-  if (entry?.type === "save-note") acknowledgeNoteSave(entry);
+  if (["save-note", "save-analysis-note"].includes(entry?.type)) acknowledgeNoteSave(entry, data.createdNoteId);
   if (entry?.type === "save-reading") {
     const draft = ui.readingDrafts.get(entry.readingKey);
     if (draft && readingFingerprint(draft) === entry.fingerprint) {
@@ -419,7 +442,7 @@ function acceptState(data, entry) {
     if (unchanged) ui.viewDirty = false;
     toast(unchanged ? "当前视图与阅读路径已保存。" : "提交时的视图已保存；之后的视角变化仍未保存。");
   }
-  if (entry?.type === "save-note") toast("笔记修订已保存，版本来源保持可追溯。");
+  if (["save-note", "save-analysis-note"].includes(entry?.type)) toast("笔记修订已保存，版本来源保持可追溯。");
   if (entry?.type === "save-reading") toast("阅读记录已保存。");
   if (entry?.type === "import") {
     $("import-dialog").close(); $("import-status").textContent = "";
@@ -516,6 +539,7 @@ function readFiltersFromView() {
   ui.kind = filters.find(f => f.startsWith("kind:"))?.slice(5) || "all";
   ui.edgeKind = filters.find(f => f.startsWith("edge:"))?.slice(5) || "all";
   ui.candidates = !filters.includes("confirmed-only");
+  ui.showExternalUsers = !filters.includes("hide-external-users");
   ui.allEdges = filters.includes("all-edges");
   ui.direction = filters.find(f => f.startsWith("direction:"))?.slice(10) || null;
   ui.inspectorPinned = filters.includes("inspector:pinned");
@@ -533,6 +557,7 @@ function readFiltersFromView() {
 function updateFilters() {
   view.filters = ["kind:" + ui.kind, "edge:" + ui.edgeKind, ...(ui.candidates ? [] : ["confirmed-only"]),
     ...(ui.direction ? ["direction:" + ui.direction] : []), ...(ui.allEdges ? ["all-edges"] : []),
+    ...(ui.showExternalUsers ? [] : ["hide-external-users"]),
     ...(ui.scopeMode === "file-relations" ? ["scope:file-relations"] : []),
     ...(ui.scopeMode === "path-relations" && ui.analysisScope ? ["scope:path-relations",
       "scope-kind:" + ui.analysisScope.kind, "scope-path:" + encodeURIComponent(ui.analysisScope.path)] : []),
@@ -544,7 +569,8 @@ function updateMapChrome() {
   document.querySelector(".app-shell").classList.toggle("canvas-maximized", maximized);
   const inspectorVisible = !maximized && (ui.inspectorPinned || ui.inspectorOpen);
   document.querySelector(".map-workspace").classList.toggle("inspector-hidden", !inspectorVisible);
-  $("inspector").hidden = !inspectorVisible;
+  const popupVisible = maximized && ui.nodeDetailOpen && $("node-detail-dialog").open;
+  $("inspector").hidden = !inspectorVisible && !popupVisible;
   $("inspector-pin").setAttribute("aria-pressed", String(ui.inspectorPinned));
   $("inspector-pin").title = ui.inspectorPinned ? "取消固定阅读面板" : "固定阅读面板";
   $("inspector-pin").setAttribute("aria-label", $("inspector-pin").title);
@@ -568,9 +594,33 @@ function setInspectorOpen(open) {
   if (ui.inspectorOpen === open) return;
   resizeMapDisplay(() => { ui.inspectorOpen = open; });
 }
+function openNodeDetailDialog() {
+  if (!ui.canvasMaximized || ui.tab !== "map" || !selectedNode()) return;
+  sourceComments.hide();
+  const dialog = $("node-detail-dialog");
+  if (ui.nodeDetailOpen && dialog.open) return;
+  // 移动同一阅读栏而非复制：既有监听、AI问题输入、笔记草稿和选中tab都保持。
+  $("node-detail-host").append($("inspector"));
+  ui.nodeDetailOpen = true; $("inspector").hidden = false;
+  dialog.showModal(); updateMapChrome();
+  $("inspector").querySelector(".inspector-tabs .active")?.focus({ preventScroll: true });
+}
+function closeNodeDetailDialog(restoreFocus = false) {
+  const dialog = $("node-detail-dialog"), inspector = $("inspector");
+  if (!ui.nodeDetailOpen && !dialog.open && inspector.parentElement !== $("node-detail-host")) return;
+  ui.nodeDetailOpen = false;
+  if (dialog.open) dialog.close();
+  // 同步归位；退出最大化、恢复视图和项目切换不能依赖随后才触发的close事件。
+  $("inspector-home").after(inspector);
+  updateMapChrome(); applyPanelWidths();
+  if (restoreFocus && ui.canvasMaximized && ui.tab === "map")
+    sourceComments.focusWithoutPreview(ui.graphNodes.get(view.selectedNode) || $("graph-viewport"));
+}
 function setCanvasMaximized(maximized) {
   if (ui.canvasMaximized === maximized) return;
+  sourceComments.hide();
   ui.cancelGraphDrag?.(); ui.cancelPanelResize?.();
+  if (!maximized) closeNodeDetailDialog();
   resizeMapDisplay(() => { ui.canvasMaximized = maximized; });
   $("maximize-map").focus({ preventScroll: true });
 }
@@ -585,6 +635,7 @@ function renderTabs() {
   }
 }
 function setTab(tab) {
+  sourceComments.hide();
   if (tab !== "map" && ui.canvasMaximized) setCanvasMaximized(false);
   ui.tab = tab; view.tab = tab; markViewDirty(); renderTabs(); updateMapChrome();
   if (tab === "map") { renderMap(); if (ui.fitPending) requestAnimationFrame(fitGraph); }
@@ -627,7 +678,7 @@ function renderStatus() {
   $("footer-revision").textContent = ".atlas/ · " + (revision() ? "r" + revision() : "尚未保存");
   const noteDirty = [...ui.noteDrafts.values()].some(d => d.projectId === currentProject(state) && d.dirty);
   $("footer-dirty").textContent = noteDirty || ui.reading?.dirty ? "有未保存草稿" : ui.viewDirty ? "视图未保存" : "";
-  $("save-note").disabled = !connected || !selectedNode()?.source || noteNeedsMigration() || isBusy("save-note");
+  $("save-note").disabled = !connected || !selectedNode()?.source || noteNeedsMigration() || isBusy("save-note") || isBusy("save-analysis-note");
   $("ai-send").disabled = !connected || !selectedNode()?.source || state.workspace.config.ai.mode === "disabled" || isBusy("ai-request");
   for (const control of $$("[data-ai-task-action]")) {
     const request = state.workspace.requests.find(item => item.id === control.dataset.requestId);
@@ -666,19 +717,7 @@ function renderOverview() {
     node.append(element("div", "metric-value", value), element("div", "metric-label", name));
     return node;
   }));
-  const packages = ownPackages.length ? ownPackages : graph.packages.filter(p => !p.source || p.source === "workspace");
-  $("package-list").replaceChildren(...packages.slice(0, 40).map(pkg => {
-    const node = graph.nodes.find(n => n.kind === "package" && n.packageId === pkg.id);
-    const row = button("", "package-row", () => { setTab("map"); if (node) { selectNode(node.id); focusNode(node.id); } });
-    const content = element("span", "package-row-content"), title = element("span", "package-row-title");
-    title.append(element("strong", "", pkg.name), element("span", "badge", pkg.version || "workspace"));
-    content.append(title, element("span", "package-row-path", pkg.manifestPath || pkg.source || "工作区包"));
-    row.append(element("span", "package-icon", "◇"), content, element("span", "subtle", "↗"));
-    return row;
-  }));
-  if (!packages.length) $("package-list").append(element("p", "list-empty", "未获得工作区包信息。可在地图中查看已解析节点。"));
-  const externals = graph.packages.filter(p => !p.workspace).length;
-  if (externals) $("package-list").append(element("div", "list-empty", externals + " 个外部依赖默认折叠；在地图中按需展开。"));
+  renderArchitectureOverview();
   const entries = graph.nodes.filter(n => n.entryPoint).slice(0, 8);
   $("entry-list").replaceChildren(...entries.map(node => {
     const row = button("", "", () => { setTab("map"); selectNode(node.id, true); });
@@ -700,8 +739,41 @@ function renderOverview() {
     "沿地图挑选节点，记录问题、证据与待验证的想法。";
 }
 
+function renderArchitectureOverview() {
+  const container = $("architecture-overview");
+  if (!container || !state.graph?.nodes.length) return;
+  const request = state.workspace.requests.find(item => item.id === state.overview?.requestId);
+  renderProjectOverview(container, {
+    state, connected, busy: isBusy("overview-request") || Boolean(request && aiTaskBusy(request.id)),
+    progress: ui.requestStreams,
+    onGenerate: () => {
+      // 总览只用 Atlas API；必须由明确点击触发，复用后端真实项目/快照/权限校验。
+      send("overview-request", { createdAt: now(), expectedSnapshotId: snapshot(state) });
+      renderArchitectureOverview();
+    },
+    onConfigure: () => openSettings({ forOverview: true }),
+    onCancel: requestId => {
+      const task = state.workspace.requests.find(item => item.id === requestId);
+      send("ai-cancel", { requestId }, { awaitingApiAuthorization: awaitingApiAuthorization(task) });
+      renderArchitectureOverview();
+    },
+    onAuthorize: () => send("open-notification-center"),
+    onResendAuthorization: requestId => send("show-api-authorization-notice", { requestId }),
+    onPermissions: () => send("open-plugin-permissions"),
+    onSelectSource: ({ nodeId, anchor, stale }) => {
+      const node = graphIndex.nodes.get(nodeId);
+      // 旧总览只能查看原证据；稳定 nodeId 不能把历史引用悄悄变成新版源码。
+      if (stale || anchor?.projectId !== currentProject(state) || anchor?.snapshotId !== snapshot(state) ||
+        !node || !sameAnchor(node.source, anchor)) {
+        toast("此架构图引用的源码版本已变化。请查看原路径与摘录，刷新架构图后再定位当前代码。");
+        return;
+      }
+      setTab("map"); selectNode(node.id, true); setInspector("source");
+    }
+  });
+}
 function graphOptions() {
-  return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction, scopeMode: ui.scopeMode, analysisScope: ui.analysisScope };
+  return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction, scopeMode: ui.scopeMode, analysisScope: ui.analysisScope, showExternalUsers: ui.showExternalUsers };
 }
 function renderMap() {
   closeNodeMenu();
@@ -711,6 +783,11 @@ function renderMap() {
   $("edge-filter").value = ui.edgeKind;
   $("show-candidates").checked = ui.candidates;
   $("show-all-edges").checked = ui.allEdges;
+  $("show-external-users").checked = ui.showExternalUsers;
+  $("show-external-users").disabled = !isRelationScope();
+  $("external-users-filter").title = isRelationScope() ?
+    "显示当前文件、目录或包之外调用或引用本范围的已分析源码；不影响下游和第三方依赖" :
+    "在文件、目录或包的分析范围内可筛选外部使用者";
   const workspace = document.querySelector(".map-workspace");
   workspace.classList.toggle("list-hidden", ui.listOverride === false);
   workspace.classList.toggle("list-visible", ui.listOverride === true);
@@ -731,6 +808,8 @@ function renderMap() {
     $("breadcrumbs").append(document.createTextNode(" / "), scope);
   }
   ui.visible = visibleGraph(state.graph, view, graphOptions());
+  $("external-user-count").hidden = !ui.visible.fileScope;
+  $("external-user-count").textContent = ui.visible.fileScope?.externalUserCount ?? 0;
   if (!ui.visible.edges.some(edge => edge.id === ui.selectedEdgeId)) ui.selectedEdgeId = null;
   ui.layout = layoutGraph(ui.visible.nodes, state.graph, view.nodePositions, { fileScope: ui.visible.fileScope });
   $("node-count").textContent = ui.visible.total;
@@ -837,6 +916,17 @@ function selectEdge(id) {
   const target = [...document.querySelectorAll(".graph-edge-hit")].find(hit => hit.dataset.edgeHit === ui.selectedEdgeId);
   (target || $("graph-viewport")).focus({ preventScroll: true });
 }
+function strokeRouteBeforeArrow(route) {
+  // routeGraphEdge 保证末段是轴向直线。6 单位处已在最细 7×1.1 箭身内，
+  // 也足以容纳最粗 3.5 单位描边；尖端仍由完整路径上的 marker 定位，不移动箭头。
+  const tail = route.match(/([-+\deE.]+)\s+([-+\deE.]+)\s+L([-+\deE.]+)\s+([-+\deE.]+)$/);
+  if (!tail) return route;
+  const [fromX, fromY, endX, endY] = tail.slice(1).map(Number);
+  const length = Math.hypot(endX - fromX, endY - fromY);
+  if (!Number.isFinite(length) || length < 12) return route;
+  return route.slice(0, route.lastIndexOf("L")) + "L" +
+    (endX + (fromX - endX) * 6 / length) + " " + (endY + (fromY - endY) * 6 / length);
+}
 function renderSvgGeometry() {
   const edges = document.createDocumentFragment();
   const groups = document.createDocumentFragment();
@@ -856,7 +946,7 @@ function renderSvgGeometry() {
     // 两端函数/方法已显示时，真实 calls 默认保留（包括跨文件）；其它远端关系按选择展开。
     if (!edgeVisibleByDefault(edge, graphIndex, { allEdges: ui.allEdges, nodeCount: ui.visible.nodes.length,
       selectedNode: view.selectedNode, path: view.path }) && edge.id !== ui.selectedEdgeId) continue;
-    // 几何模块保证末段沿箭头轴心直入；实际路径与宽点击带共用同一条线。
+    // 点击带和箭头保留完整几何；可见描边只缩短末端，收在箭身内部以免露出尖端。
     const route = routeGraphEdge(edge, positions);
     if (!route) continue;
     ui.drawnEdges++;
@@ -865,7 +955,9 @@ function renderSvgGeometry() {
     const classes = ["graph-edge", "edge-" + relationStyle, edge.projected ? "projected" : "",
       edge.confidence === "candidate" ? "candidate" : "", edge.id === ui.selectedEdgeId ? "edge-focused" : "",
       inPath ? "in-path" : edge.from === view.selectedNode || edge.to === view.selectedNode ? "selected-edge" : ""].join(" ");
-    const path = svgElement("path", { d: route, class: classes, "data-edge-id": edge.id, "marker-end": "url(#edge-arrow-" + relationStyle + ")" });
+    const path = svgElement("path", { d: strokeRouteBeforeArrow(route), class: classes, "data-edge-id": edge.id });
+    const arrow = svgElement("path", { d: route, class: classes.replace("graph-edge", "graph-arrow"),
+      "data-edge-arrow": edge.id, "marker-end": "url(#edge-arrow-" + relationStyle + ")", "aria-hidden": "true" });
     path.append(svgElement("title", {}, label(edge.kind, EDGE_LABELS) + " · " +
       (edge.confidence === "candidate" ? "候选关系，尚未语义确认" : "已确认关系") + "\n" + edge.evidence +
       (edge.projected || edge.sourceEdges?.length > 1 ? "\n按可见祖先展示 " + edge.sourceEdges.length + " 条原始关系：\n" +
@@ -879,7 +971,10 @@ function renderSvgGeometry() {
       if (["Enter", " "].includes(event.key)) { event.preventDefault(); event.stopPropagation(); selectEdge(edge.id); }
     });
     hit.addEventListener("click", event => { if (!event.detail) { event.stopPropagation(); selectEdge(edge.id); } });
-    edges.append(hit, path);
+    // 统一在组上合成透明度，避免线与箭身重叠后变深；marker 载体自身没有可见描边。
+    const relation = svgElement("g", { class: classes.replace("graph-edge", "graph-relation"), "data-relation-id": edge.id });
+    relation.append(hit, path, arrow);
+    edges.append(relation);
     if (edge.projected || edge.sourceEdges?.length > 1) edges.append(svgElement("text",
       { class: "edge-summary", x: (a.x + a.width / 2 + b.x + b.width / 2) / 2,
         y: (a.y + a.height / 2 + b.y + b.height / 2) / 2 - 5, "text-anchor": "middle" },
@@ -887,36 +982,77 @@ function renderSvgGeometry() {
   }
   $("graph-edges").replaceChildren(edges);
 }
+function fitNodeLabel(node, value, available, tail = false) {
+  const characters = Array.from(value);
+  node.textContent = value;
+  if (node.getComputedTextLength() <= available) return;
+  let low = 0, high = characters.length;
+  const shortened = length => tail ? "…" + (length ? characters.slice(-length).join("") : "") : characters.slice(0, length).join("") + "…";
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    node.textContent = shortened(middle);
+    if (node.getComputedTextLength() <= available) low = middle; else high = middle - 1;
+  }
+  node.textContent = shortened(low);
+}
 function renderSvg() {
+  sourceComments.hide();
   renderSvgGeometry();
   const edge = activeEdge(), endpoints = new Set(edge ? [edge.from, edge.to] : []);
-  const nodes = document.createDocumentFragment(), positions = ui.layout.positions;
+  const nodes = document.createDocumentFragment(), positions = ui.layout.positions, labelsToFit = [];
   ui.graphNodes.clear();
   for (const node of ui.visible.nodes) {
-    const p = positions.get(node.id);
+    const p = positions.get(node.id), context = graphNodeContext(node, state.graph), comment = sourceCommentPreview(node);
+    const isFile = node.kind === "file", children = graphIndex.children.get(node.id)?.length || 0;
+    const expandable = children || node.external && node.kind === "package", pinned = view.pinned.includes(node.id);
+    const directoryLabel = context.directory || "路径未记录";
+    const directoryScope = ({ package: "包内目录", project: "项目目录", source: "源码目录" })[context.directoryScope] || "目录";
+    const sourceContext = (context.packageLabel ? "所属 Cargo 包：" + context.packageLabel : isFile ? "包信息未记录" : "") +
+      (isFile ? "；" + directoryScope + "：" + directoryLabel : "");
     const className = "graph-node" + (node.id === view.selectedNode ? " selected" : "") +
       (node.external ? " external" : "") + (view.path.includes(node.id) ? " in-path" : "") +
       (endpoints.has(node.id) ? " edge-endpoint" : edge ? " relationship-dimmed" : "");
     const group = svgElement("g", { class: className, "data-node-id": node.id, "data-node-kind": node.kind, transform: "translate(" + p.x + " " + p.y + ")",
       tabindex: "0", role: "button", "aria-haspopup": "menu", "aria-controls": "node-context-menu",
-      "aria-label": label(node.kind) + " " + node.qualifiedName +
-        (node.external ? "，外部依赖，仅预览" : "") + (node.id === view.selectedNode ? "，已选择" : "") + "；可拖动；Enter 选择，空格展开，右键或 Shift+F10 打开节点菜单" });
-    // 类型文字与左侧导航共用语义颜色，版本和来源说明仍保留次级文字层级。
-    const meta = svgElement("text", { class: "node-meta", x: 14, y: 47 });
-    meta.append(svgElement("tspan", { class: "node-type" }, label(node.kind)),
-      svgElement("tspan", {}, (node.external ? " · 外部" : node.entryPoint ? " · 入口" : "") +
-        (node.source?.package?.version ? " · " + node.source.package.version : "")));
-    group.append(svgElement("title", {}, node.qualifiedName + "\n" + (node.source ? anchorSummary(node.source) : label(node.kind))),
+      "aria-label": label(node.kind) + " " + (node.qualifiedName || node.name) + (sourceContext ? "；" + sourceContext : "") +
+        (comment.summary ? "；源码注释：" + comment.summary : "") +
+        (node.external ? "，外部依赖，仅预览" : "") + (node.id === view.selectedNode ? "，已选择" : "") + "；可拖动；Enter 阅读节点，空格展开；最大化时双击查看详情；右键或 Shift+F10 打开节点菜单" });
+    const name = svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name);
+    const meta = svgElement("text", { class: "node-meta", x: 14, y: isFile ? 46 : 47 });
+    const type = svgElement("tspan", { class: "node-type" }, label(node.kind));
+    const packageLabel = node.kind === "project" ? "" : node.kind === "package" ? context.packageVersion :
+      context.packageLabel || (isFile ? "包信息未记录" : "");
+    const metadata = (node.external ? " · 外部" : node.entryPoint ? " · 入口" : "") + (packageLabel ? " · " + packageLabel : "");
+    const packageText = svgElement("tspan", { class: "node-package" }, metadata);
+    meta.append(type, packageText);
+    group.append(svgElement("title", {}, (node.qualifiedName || node.name) + (sourceContext ? "\n" + sourceContext : "") +
+      "\n" + (node.source ? anchorSummary(node.source) : label(node.kind))),
       svgElement("rect", { class: "node-box", width: p.width, height: p.height, rx: 5 }),
-      svgElement("rect", { class: "node-accent", x: 0, y: 14, width: 3, height: 38, rx: 1 }),
-      svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name.length > 24 ? node.name.slice(0, 22) + "…" : node.name),
-      meta);
-    if (view.pinned.includes(node.id)) group.append(svgElement("text", { class: "node-marker", x: 174, y: 17 }, "◆"));
-    const children = graphIndex.children.get(node.id)?.length || 0;
-    if (children && !view.expanded.includes(node.id)) group.append(svgElement("text", { class: "node-marker", x: 180, y: 48 }, "+" + children));
-    if (children || node.external && node.kind === "package") {
+      svgElement("rect", { class: "node-accent", x: 0, y: 14, width: 3, height: p.height - 28, rx: 1 }), name, meta);
+    const pin = pinned ? svgElement("text", { class: "node-marker node-pin", x: expandable ? p.width - 47 : p.width - 14,
+      y: 25, "text-anchor": "end" }, "◆") : null;
+    if (pin) group.append(pin);
+    const count = children && !view.expanded.includes(node.id) ? svgElement("text",
+      { class: "node-marker node-child-count", x: p.width - 14, y: isFile ? 66 : 47, "text-anchor": "end" }, "+" + children) : null;
+    if (count) group.append(count);
+    const countSpace = () => count ? count.getComputedTextLength() + 8 : 0;
+    labelsToFit.push({ node: name, value: node.name,
+      width: () => (pin ? pin.getBBox().x - 8 : expandable ? p.width - 40 : p.width - 14) - 14 },
+      { node: packageText, value: metadata, width: () => p.width - 28 - type.getComputedTextLength() - (isFile ? 0 : countSpace()) });
+    if (isFile) {
+      const directory = svgElement("text", { class: "node-directory", x: 14, y: 66,
+        "data-directory-scope": context.directoryScope }, directoryLabel);
+      group.append(directory);
+      labelsToFit.push({ node: directory, value: directoryLabel, width: () => p.width - 28 - countSpace(), tail: true });
+    }
+    if (comment.summary) {
+      const summary = svgElement("text", { class: "node-comment", x: 14, y: isFile ? 84 : 66 }, "源码注释 · " + comment.summary);
+      group.append(summary);
+      labelsToFit.push({ node: summary, value: "源码注释 · " + comment.summary, width: () => p.width - 28 });
+    }
+    if (expandable) {
       const expanded = view.expanded.includes(node.id);
-      const expand = svgElement("g", { class: "node-expand", "data-expand-node": node.id, transform: "translate(188 8)",
+      const expand = svgElement("g", { class: "node-expand", "data-expand-node": node.id, transform: "translate(" + (p.width - 32) + " 8)",
         tabindex: "0", role: "button", "aria-label": (expanded ? "折叠 " : "展开 ") + node.name, "aria-expanded": expanded });
       expand.append(svgElement("rect", { width: 24, height: 24, rx: 4 }),
         svgElement("text", { x: 12, y: 17, "text-anchor": "middle" }, expanded ? "−" : "+"));
@@ -932,15 +1068,20 @@ function renderSvg() {
     });
     group.addEventListener("keydown", event => {
       if (event.target !== group) return;
-      if (event.key === "Enter") { event.preventDefault(); selectNode(node.id); }
+      if (event.key === "Enter") {
+        event.preventDefault(); selectNode(node.id); if (ui.canvasMaximized) openNodeDetailDialog();
+      }
       if (event.key === " ") { event.preventDefault(); toggleExpansion(node.id); }
     });
     ui.graphNodes.set(node.id, group);
     nodes.append(group);
   }
   $("graph-nodes").replaceChildren(nodes);
+  // SVG 挂入页面后按真实字体宽度省略；目录保留末段，完整来源保留在 title 与 aria-label。
+  for (const item of labelsToFit) fitNodeLabel(item.node, item.value, item.width(), item.tail);
 }
 function applyTransform() {
+  sourceComments.hide();
   closeNodeMenu();
   $("graph-transform").setAttribute("transform", "translate(" + view.panX + " " + view.panY + ") scale(" + view.zoom + ")");
   $("zoom-label").textContent = view.zoom < .01 ? "<1%" : Math.round(view.zoom * 100) + "%";
@@ -1080,9 +1221,10 @@ function closeNodeMenu(restoreFocus = false) {
   if (!restoreFocus || !previous) return;
   const target = previous.surface === "graph" ? ui.graphNodes.get(previous.nodeId) :
     [...$("node-list").querySelectorAll(".node-item")].find(row => row.dataset.nodeId === previous.nodeId)?.querySelector(".node-select");
-  (target?.isConnected ? target : $(previous.surface === "graph" ? "graph-viewport" : "node-list")).focus({ preventScroll: true });
+  sourceComments.focusWithoutPreview(target?.isConnected ? target : $(previous.surface === "graph" ? "graph-viewport" : "node-list"));
 }
 function openNodeMenu(event, nodeElement, surface, keyboard = false) {
+  sourceComments.hide();
   const node = graphIndex.nodes.get(nodeElement.dataset.nodeId);
   if (!node) return;
   event.preventDefault(); event.stopPropagation();
@@ -1169,7 +1311,7 @@ function selectNode(id, reveal = false) {
   const node = graphIndex.nodes.get(id);
   if (!node) return;
   const changed = view.selectedNode !== id;
-  setInspectorOpen(true);
+  if (!ui.canvasMaximized) setInspectorOpen(true);
   ui.selectedEdgeId = null;
   ui.navigationCollapsed.delete(node.external ? "dependencies" : "workspace");
   ui.layoutAnchorId = null;
@@ -1362,6 +1504,8 @@ function noteNeedsMigration() {
   const source = selectedNode()?.source;
   const draft = activeDraft();
   if (!source || !draft) return false;
+  // 解读生成的新草稿首次保存由后端按 analysisId/sourceIndex 取可信原锚点；不能改绑当前节点。
+  if (draft.analysisOrigin && !draft.noteId) return false;
   const note = getNote(draft.noteId);
   return !sameNoteSource(draft.anchor, source, draft.scope) || Boolean(note && !matchingBinding(note, source));
 }
@@ -1396,7 +1540,9 @@ function renderNotes() {
   $("note-title").value = draft?.title || "";
   $("note-body").value = draft?.body || "";
   $("note-scope").value = draft?.scope || "library-source";
-  $("note-scope").disabled = !draft || Boolean(draft.noteId);
+  const fromAnalysis = Boolean(draft?.analysisOrigin && !draft.noteId);
+  $("note-scope").disabled = !draft || Boolean(draft.noteId) || fromAnalysis;
+  $("note-status").disabled = !draft || fromAnalysis;
   if (draft?.status && ![...$("note-status").options].some(option => option.value === draft.status)) {
     const option = element("option", "", draft.status); option.value = draft.status; $("note-status").append(option);
   }
@@ -1408,7 +1554,22 @@ function renderNotes() {
   $("note-state").textContent = !draft ? "选择具有源码锚点的节点后记录笔记。" : migration ?
     "笔记或草稿绑定的源码版本与当前节点不同。请核对来源后显式新增关联；正文不会自动迁移。" :
     draft.noteId ? "此修订绑定当前源码。修改正文会新增修订，历史版本保留。" : "新笔记将绑定当前包来源、源码哈希与快照。";
-  $("note-state").className = "inline-notice" + (migration ? " warning" : "");
+  if (fromAnalysis) {
+    const historical = !sameAnchor(draft.anchor, node?.source);
+    $("note-state").textContent = (historical ? "历史版本草稿" : "AI 解读草稿") +
+      " · 首次保存将保留解读原始来源（#" + shortHash(draft.anchor.contentHash) +
+      "，snapshot " + shortHash(draft.anchor.snapshotId) + "），不会改绑当前代码。请核对后编辑。";
+  }
+  $("note-state").className = "inline-notice" + (migration || fromAnalysis && !sameAnchor(draft.anchor, node?.source) ? " warning" : "");
+  const originContext = $("note-analysis-context");
+  originContext.hidden = !draft?.analysisOrigin;
+  originContext.replaceChildren();
+  if (draft?.analysisOrigin) {
+    originContext.append(element("summary", "", "解读来源与引用（" + array(draft.analysisReferences).length + "）"),
+      element("p", "help-text", "来源解读：" + draft.analysisOrigin.analysisId + " · 来源 " + (draft.analysisOrigin.sourceIndex + 1)),
+      element("p", "help-text", "笔记绑定：" + anchorSummary(draft.anchor)));
+    for (const anchor of array(draft.analysisReferences)) originContext.append(element("p", "help-text", anchorSummary(anchor)));
+  }
   $("note-dirty").textContent = draft?.dirty ? "未保存的修改" : draft?.noteId ? "已保存" : "新笔记";
   $("note-dirty").classList.toggle("dirty", Boolean(draft?.dirty));
   const note = getNote(draft?.noteId);
@@ -1454,18 +1615,22 @@ function saveNote(event) {
   readNoteForm();
   if (!draft.title.trim() || !draft.body.trim()) return toast("请填写笔记标题和正文。", "error");
   if (noteNeedsMigration()) return openMigration();
-  // 保存发出后继续允许编辑；只有确认正文仍等于已提交版本时，才清除“未保存”标记。
-  send("save-note", { ...(draft.noteId ? { noteId: draft.noteId } : {}), nodeId: node.id,
-    title: draft.title.trim(), body: draft.body, status: draft.status,
+  const fromAnalysis = draft.analysisOrigin && !draft.noteId;
+  // 首次 AI 草稿只传记录索引，不发送网页锚点；历史/library 来源完全由已保存解读决定。
+  const identity = fromAnalysis ? { analysisId: draft.analysisOrigin.analysisId, sourceIndex: draft.analysisOrigin.sourceIndex } :
+    { ...(draft.noteId ? { noteId: draft.noteId } : {}), nodeId: node.id };
+  send(fromAnalysis ? "save-analysis-note" : "save-note", { ...identity,
+    title: draft.title.trim(), body: draft.body, status: fromAnalysis ? "draft" : draft.status,
     tags: draft.tags.split(/[,，]/).map(s => s.trim()).filter(Boolean),
     scope: draft.scope, author: draft.author, expectedRevision: revision(), createdAt: now() },
-    { draftKey: draftKey(), fingerprint: noteFingerprint(draft), anchor: node.source,
-      knownNoteIds: state.workspace.notes.map(note => note.id) });
+    { draftKey: draftKey(), activeNoteId: ui.activeNoteId, fingerprint: noteFingerprint(draft),
+      anchor: fromAnalysis ? draft.anchor : node.source, knownNoteIds: state.workspace.notes.map(note => note.id) });
 }
-function acknowledgeNoteSave(entry) {
+function acknowledgeNoteSave(entry, createdNoteId) {
   const draft = ui.noteDrafts.get(entry.draftKey);
   if (!draft) return;
-  const saved = entry.payload.noteId ? getNote(entry.payload.noteId) : state.workspace.notes.find(note =>
+  const wasActive = draftKey() === entry.draftKey;
+  const saved = createdNoteId ? getNote(createdNoteId) : entry.payload.noteId ? getNote(entry.payload.noteId) : state.workspace.notes.find(note =>
     !entry.knownNoteIds.includes(note.id) && note.title === entry.payload.title &&
     latestRevision(note)?.body === entry.payload.body && matchingBinding(note, entry.anchor));
   const unchanged = noteFingerprint(draft) === entry.fingerprint;
@@ -1475,10 +1640,13 @@ function acknowledgeNoteSave(entry) {
     const newKey = draft.projectId + ":" + draft.nodeId + ":" + saved.id;
     ui.noteDrafts.set(newKey, draft);
     if (newKey !== entry.draftKey) ui.noteDrafts.delete(entry.draftKey);
-    ui.notePreferences.set(draft.projectId + ":" + draft.nodeId, saved.id);
-    if (view.selectedNode === draft.nodeId) ui.activeNoteId = saved.id;
+    const preferenceKey = draft.projectId + ":" + draft.nodeId;
+    if (wasActive || ui.notePreferences.get(preferenceKey) === entry.activeNoteId) ui.notePreferences.set(preferenceKey, saved.id);
+    if (wasActive) ui.activeNoteId = saved.id;
+    if (draft.analysisOrigin) ui.analysisNoteLinks.set(draft.projectId + ":" + draft.analysisOrigin.analysisId +
+      ":" + draft.analysisOrigin.sourceIndex, saved.id);
   }
-  if (unchanged) draft.dirty = false;
+  if (unchanged && saved) draft.dirty = false;
 }
 function openMigration() {
   const draft = activeDraft(), source = selectedNode()?.source;
@@ -1609,6 +1777,42 @@ function visitAnchor(anchor) {
   return true;
 }
 
+// 同一解读可能同时引用多个节点；只选精确或唯一同源锚点，不能拿第一个来源凑数。
+function analysisNoteSourceIndex(analysis, node = selectedNode()) {
+  if (!node?.source) return -1;
+  const anchors = array(analysis.anchors);
+  const exact = anchors.map((anchor, index) => sameAnchor(anchor, node.source) ? index : -1).filter(index => index >= 0);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return -1;
+  const family = anchors.map((anchor, index) => analysisFamily(anchor, node.source) ? index : -1).filter(index => index >= 0);
+  return family.length === 1 ? family[0] : -1;
+}
+function addAnalysisNote(analysisId) {
+  const analysis = state.workspace.analyses.find(item => item.id === analysisId), node = selectedNode();
+  if (!analysis || !node?.source) return;
+  const sourceIndex = analysisNoteSourceIndex(analysis, node);
+  if (sourceIndex < 0) return toast("无法唯一匹配解读来源，请先选择对应源码节点。", "error");
+  const anchor = array(analysis.anchors)[sourceIndex];
+  const originKey = currentProject(state) + ":" + analysis.id + ":" + sourceIndex;
+  const savedId = ui.analysisNoteLinks.get(originKey);
+  const saved = getNote(savedId) || state.workspace.notes.find(note =>
+    array(note.revisions).some(revision => revision.origin === "ai-analysis:" + analysis.id) &&
+    array(note.bindings).some(binding => sameAnchor(binding.anchor, anchor)));
+  const id = saved?.id || "analysis-draft:" + analysis.id + ":" + sourceIndex, key = draftKey(id);
+  if (!saved && !ui.noteDrafts.has(key)) {
+    // 独立键保留手写草稿和其他解读草稿；重复点击复用编辑中的正文。
+    ui.noteDrafts.set(key, {
+      projectId: currentProject(state), nodeId: node.id, noteId: null,
+      title: analysis.title || "AI 解读", body: analysis.markdown || "", status: "draft",
+      scope: !anchor.package?.workspace && /^(registry|git)\+/.test(anchor.package?.source || "") ? "library-source" : "project-usage",
+      tags: "AI 解读", author: "", anchor: structuredClone(anchor), dirty: true, savedUpdatedAt: "",
+      analysisOrigin: { analysisId: analysis.id, sourceIndex }, analysisReferences: structuredClone(array(analysis.anchors))
+    });
+  }
+  ui.inspector = "notes"; if (!ui.canvasMaximized) ui.inspectorOpen = true;
+  chooseNote(id); renderInspector(); updateMapChrome();
+  $("note-title").focus();
+}
 function awaitingApiAuthorization(request) {
   return request?.status === "pending" && Boolean(request.apiAuthorization);
 }
@@ -1618,7 +1822,7 @@ function renderAnalysis() {
     "独立兼容 API · " + (config.model || "模型尚未指定") :
     config.mode === "disabled" ? "本项目已关闭 AI。" : "将所选代码和问题带入新任务，请在 IDE 中确认后发送。" + (config.providerId ? " 当前 Agent：" + config.providerId : " 请先在设置中选择 Agent。");
   $("ai-send").textContent = config.mode === "host-agent" ? "在 IDE Agent 中解读" : config.mode === "disabled" ? "AI 已关闭" : "AI 解读";
-  const ownRequests = state.workspace.requests.filter(request => request.projectId === currentProject(state));
+  const ownRequests = state.workspace.requests.filter(request => request.projectId === currentProject(state) && request.kind !== "project-architecture");
   const requests = (node ? recordsForSource(ownRequests, node.source) : ownRequests).slice().reverse().slice(0, 8);
   $("ai-request-list").replaceChildren(...requests.map(request => {
     const item = element("section", "request-card"), header = element("div", "request-card-header");
@@ -1643,16 +1847,26 @@ function renderAnalysis() {
       else if (request.hostAgent?.mcpAvailable === false) item.append(element("p", "", "此任务通过当前项目的结果文件回传，也可手动接收 JSON。"));
     }
     if (needsAuthorization) {
-      item.append(element("p", "", "尚未发送到模型。完成网络授权后，此请求才会继续。"));
-      // 标准原生入口和完整命令始终留在请求卡中；入口不可用时，手动操作指引也不会消失。
-      const alternative = element("p", "authorization-help", "点击“打开授权入口”，在 IDE 动作搜索中运行 ");
-      alternative.append(element("strong", "", "Atlas：授权并继续 AI 解读"),
-        document.createTextNode("。入口不可用时，也可手动打开 IDE 动作搜索。"));
+      item.append(element("p", "", "尚未发送到模型。打开通知中心，在 Atlas 授权通知中点击“授权并继续”。未找到通知时，可重新发送通知。"));
+      // 原生通知入口是主流程；手动动作搜索只作为通知不可用时的备用指引。
+      const alternative = element("p", "authorization-help", "备用：在 IDE 动作搜索运行 ");
+      alternative.append(element("strong", "", "Atlas：授权并继续 AI 解读"), document.createTextNode("。"));
       item.append(alternative);
     }
     if (request.error) item.append(element("p", "", request.error));
     const stream = ui.requestStreams.get(request.id);
-    if (stream && request.status === "streaming") item.append(element("p", "stream-text", stream));
+    const partial = parseStreamingAnalysis(stream);
+    const incomplete = ["cancelled", "failed"].includes(request.status);
+    if (request.status === "streaming" || incomplete && partial.markdown) {
+      const preview = element("div", "stream-preview");
+      // 分片只在本页预览；未闭合的协议 JSON 不显示，也不会提前成为可保存的正式解读。
+      preview.append(element("p", "stream-state", incomplete ? "未完成 · 仅保留本页已接收内容，尚未保存为解读。" :
+        partial.markdown ? "正在生成 · 内容尚未完成" : "已连接模型，等待正文…"));
+      if (partial.title) preview.append(element("h4", "stream-title", partial.title));
+      if (partial.markdown) preview.append(renderMarkdownPreview(partial.markdown,
+        { openLink: url => send("open-external-link", { url }) }));
+      item.append(preview);
+    }
     const actions = element("div", "request-actions");
     if (request.status === "handed-off") {
       actions.append(aiTaskButton(request, "check", "检查结果", () => send("ai-check-result", { requestId: request.id })),
@@ -1662,8 +1876,8 @@ function renderAnalysis() {
       // WebView 只请求通知/界面入口；真正续发由用户在原生通知或 IDE 动作搜索中触发。
       const notifications = aiTaskButton(request, "notifications", "通知中心", () => send("open-notification-center"));
       notifications.title = "打开或关闭 IDE 通知中心";
-      actions.append(aiTaskButton(request, "authorization", "打开授权入口", () =>
-        send("open-authorization-actions", { requestId: request.id })), notifications,
+      actions.append(notifications, aiTaskButton(request, "authorization", "重新发送通知", () =>
+        send("show-api-authorization-notice", { requestId: request.id })),
       aiTaskButton(request, "permissions", "插件权限", () => send("open-plugin-permissions")));
     }
     if (ACTIVE_REQUESTS.has(request.status)) actions.append(aiTaskButton(request, "cancel", needsAuthorization ? "取消请求" : "停止接收",
@@ -1671,10 +1885,11 @@ function renderAnalysis() {
     if (actions.childElementCount) item.append(actions);
     return item;
   }));
-  const analyses = recordsForSource(state.workspace.analyses, node?.source).slice().reverse();
+  const analyses = recordsForSource(state.workspace.analyses.filter(analysis => analysis.kind !== "project-architecture"), node?.source).slice().reverse();
   $("analysis-count").textContent = analyses.length;
   $("analysis-list").replaceChildren(...analyses.slice(0, 25).map(analysis => {
     const item = element("article", "analysis-item"), meta = element("div", "analysis-meta");
+    item.dataset.analysisId = analysis.id;
     const hostRecord = array(ui.detail?.analyses).find(record => record.id === analysis.id);
     const current = hostRecord?.status !== "historical" &&
       analysisIsCurrent(analysis, node?.source, snapshot(state), Boolean(ui.detail?.source?.historical));
@@ -1687,6 +1902,12 @@ function renderAnalysis() {
     for (const anchor of array(analysis.anchors)) citations.append(button(anchor.symbol + " · #" + shortHash(anchor.contentHash),
       "text-button", () => { if (!visitAnchor(anchor)) toast("此来源未包含在当前图中，保留原始引用。"); }, anchorSummary(anchor)));
     item.append(citations);
+    const addNote = button("添加到笔记", "text-button", () => addAnalysisNote(analysis.id));
+    const request = state.workspace.requests.find(request => request.id === analysis.requestId);
+    addNote.disabled = analysisNoteSourceIndex(analysis, node) < 0 || Boolean(request && request.status !== "completed");
+    if (addNote.disabled) addNote.title = "解读需已完成，且当前节点必须唯一匹配解读来源";
+    item.append(element("div", "analysis-actions"));
+    item.lastChild.append(addNote);
     return item;
   }));
   if (!analyses.length) $("analysis-list").append(element("p", "panel-empty", "这里将显示明确回写的 AI 解读。源码事实以锚点与关系证据为准。"));
@@ -1750,25 +1971,34 @@ function requestAi(kindOverride) {
 }
 
 function configFingerprint(config) { return JSON.stringify(config); }
-function openSettings() {
+function openSettings(options = {}) {
+  ui.settingsForOverview = options?.forOverview === true;
   if (!ui.settingsDirty) {
     const config = state.workspace.config, ai = config.ai, analysis = config.analysis || {};
     $("config-mode").value = ai.mode || "host-agent";
     $("config-provider").value = ai.providerId || "";
     $("config-endpoint").value = ai.endpoint || "";
     $("config-model").value = ai.model || "";
-    $("config-secret-name").value = ai.secretName || "atlas-model-key";
     $("config-metadata").checked = Boolean(analysis.useCargoMetadata);
     $("config-max-files").value = analysis.maxFiles || 800;
     $("config-max-nodes").value = analysis.maxNodes || 6000;
   }
   renderConfigMode();
+  if (ui.settingsForOverview) $("settings-status").textContent = $("config-mode").value === "disabled" ?
+    "本项目 AI 已关闭。若要生成项目架构图，请先在上方明确选择启用方式，再配置独立 API。" :
+    "正在配置项目架构图使用的独立 API；节点解读方式保持上方当前选择。";
   $("settings-dialog").showModal();
+  if (ui.settingsForOverview) $("config-endpoint").focus();
 }
 function renderConfigMode() {
   const mode = $("config-mode").value;
-  $("host-config").hidden = mode !== "host-agent";
-  $("api-config").hidden = mode !== "compatible-api";
+  $("host-config").hidden = mode !== "host-agent" || ui.settingsForOverview;
+  const hasApi = Boolean(state.workspace.config.ai.endpoint || state.workspace.config.ai.model ||
+    $("config-endpoint").value.trim() || $("config-model").value.trim());
+  // 总览已配置后隐藏快捷入口；普通设置仍可修改其 API，同时保留节点的 IDE Agent 配置。
+  $("api-config").hidden = mode !== "compatible-api" && !ui.settingsForOverview && !(mode === "host-agent" && hasApi);
+  // 隐藏的 URL 字段不能阻止用户切换模型后端；再次显示时恢复原生校验。
+  $("config-endpoint").disabled = $("api-config").hidden;
   $("disabled-config").hidden = mode !== "disabled";
 }
 function readConfigForm() {
@@ -1776,14 +2006,15 @@ function readConfigForm() {
     projectId: currentProject(state),
     ai: { mode: $("config-mode").value, providerId: $("config-provider").value.trim(),
       endpoint: $("config-endpoint").value.trim(), model: $("config-model").value.trim(),
-      secretName: $("config-secret-name").value.trim() || "atlas-model-key" },
+      secretName: "atlas-model-key" },
     analysis: { ...state.workspace.config.analysis, maxFiles: Number($("config-max-files").value),
       maxNodes: Number($("config-max-nodes").value), useCargoMetadata: $("config-metadata").checked } };
 }
 function saveConfig(event) {
   event.preventDefault();
   const config = readConfigForm();
-  if (config.ai.mode === "compatible-api") {
+  const editingApi = !$("api-config").hidden && Boolean(config.ai.endpoint || config.ai.model);
+  if (config.ai.mode === "compatible-api" || ui.settingsForOverview || editingApi) {
     let url;
     try { url = new URL(config.ai.endpoint); } catch { $("settings-status").textContent = "请输入完整的模型 API 地址（Chat Completions 或 Responses）。"; return; }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !config.ai.model) {
@@ -1801,9 +2032,10 @@ function setSecret() {
   const value = $("config-secret-value").value;
   if (!value.trim()) { $("settings-status").textContent = "请输入要存入宿主的密钥。"; return; }
   const draft = readConfigForm();
-  if (state.workspace.config.ai.mode !== "compatible-api" ||
-    state.workspace.config.ai.secretName !== draft.ai.secretName || ui.settingsDirty) {
-    $("settings-status").textContent = "请先保存独立 API 配置和密钥名称，再存入密钥。"; return;
+  const saved = state.workspace.config.ai;
+  if (!saved.endpoint?.trim() || !saved.model?.trim() || saved.endpoint !== draft.ai.endpoint ||
+    saved.model !== draft.ai.model || (saved.secretName || "atlas-model-key") !== draft.ai.secretName || ui.settingsDirty) {
+    $("settings-status").textContent = "请先保存 API 地址和模型配置，再存入密钥。"; return;
   }
   // 密钥只发送给宿主秘密服务，不进入配置 JSON、笔记、日志或前端持久存储。
   send("set-secret", { value });
@@ -1857,6 +2089,7 @@ function saveView() {
 }
 function restoreSavedView() {
   ui.cancelGraphDrag?.();
+  closeNodeDetailDialog();
   view = restoreView(state.workspace.view, state.graph);
   readFiltersFromView();
   if (ui.inspectorPinned || view.selectedNode) ui.inspectorOpen = true;
@@ -1874,6 +2107,13 @@ function setupEvents() {
   for (const node of $$("[data-go]")) node.addEventListener("click", () => setTab(node.dataset.go));
   for (const node of $$("[data-inspector]")) node.addEventListener("click", () => setInspector(node.dataset.inspector));
   for (const node of $$("[data-close-dialog]")) node.addEventListener("click", () => node.closest("dialog").close());
+  $("close-node-detail").addEventListener("click", () => closeNodeDetailDialog(true));
+  $("node-detail-dialog").addEventListener("cancel", event => {
+    event.preventDefault(); event.stopPropagation(); closeNodeDetailDialog(true);
+  });
+  $("node-detail-dialog").addEventListener("close", () => {
+    if (!$("node-detail-dialog").open) closeNodeDetailDialog(true);
+  });
   $("refresh").addEventListener("click", () => send("refresh"));
   $("empty-analyze").addEventListener("click", () => send("refresh"));
   $("settings-open").addEventListener("click", openSettings);
@@ -1916,6 +2156,14 @@ function setupEvents() {
   $("edge-filter").addEventListener("change", () => { ui.edgeKind = $("edge-filter").value; markViewDirty(); renderMap(); });
   $("show-candidates").addEventListener("change", () => { ui.candidates = $("show-candidates").checked; markViewDirty(); renderMap(); });
   $("show-all-edges").addEventListener("change", () => { ui.allEdges = $("show-all-edges").checked; markViewDirty(); renderMap(); });
+  $("show-external-users").addEventListener("change", () => {
+    ui.showExternalUsers = $("show-external-users").checked;
+    markViewDirty(); renderMap();
+    // 收起纯上游时转回中心，不丢该来源的笔记草稿；双向节点仍可作为下游保留。
+    const scope = ui.visible.fileScope;
+    if (scope && !scope.scopeIds.includes(view.selectedNode) && scope.centerId) selectNode(scope.centerId, true);
+    fitGraph();
+  });
   $("focus-node").addEventListener("click", () => focusNode(view.selectedNode));
   $("upstream").addEventListener("click", () => focusDirection("upstream"));
   $("downstream").addEventListener("click", () => focusDirection("downstream"));
@@ -1997,8 +2245,12 @@ function setupEvents() {
     if (event.key === "/" && !editing && !document.querySelector("dialog[open]")) {
       event.preventDefault(); setCanvasMaximized(false); setTab("map"); $("node-search").focus();
     }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !document.querySelector("dialog[open]")) {
+    const dialogs = $$("dialog[open]");
+    const detailOnly = dialogs.length === 1 && dialogs[0] === $("node-detail-dialog");
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && (!dialogs.length || detailOnly)) {
       event.preventDefault();
+      // 只有阅读详情是顶层弹窗时保存笔记；其上的设置、迁移及结果弹窗不触发底层保存。
+      if (detailOnly) { if (ui.inspector === "notes") saveNote(event); return; }
       if (ui.tab === "records") saveReading(event);
       else if (ui.tab === "map" && ui.inspector === "notes" && !$("inspector").hidden) saveNote(event);
       else saveView();
@@ -2106,7 +2358,7 @@ function setupPanelResizing() {
 }
 function setupGraphGestures() {
   const viewport = $("graph-viewport");
-  let drag = null, suppressClickUntil = 0;
+  let drag = null, suppressClickUntil = 0, nodeClicks = null;
   const localPoint = event => {
     const rect = viewport.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
@@ -2136,24 +2388,36 @@ function setupGraphGestures() {
         view.panX = completed.panX; view.panY = completed.panY; applyTransform();
       }
     } else if (completed.moved) markViewDirty();
+    if (cancelled || completed.moved || !completed.nodeId) nodeClicks = null;
     // 先清空手势再释放捕获，避免 lostpointercapture 将正常结束误判为取消。
     if (viewport.hasPointerCapture(completed.pointer)) viewport.releasePointerCapture(completed.pointer);
     if (!cancelled && !completed.moved) {
       if (completed.nodeId) {
+        const key = currentProject(state) + ":" + snapshot(state), at = performance.now();
+        const repeated = nodeClicks?.id === completed.nodeId && nodeClicks.key === key &&
+          at - nodeClicks.at <= 500 && Math.hypot(completed.x - nodeClicks.x, completed.y - nodeClicks.y) < 8;
+        const nextClicks = repeated ? null : { id: completed.nodeId, key, at, x: completed.x, y: completed.y };
         selectNode(completed.nodeId);
-        ui.graphNodes.get(completed.nodeId)?.focus({ preventScroll: true });
+        // selectNode 重绘会清理手势；在重绘后恢复本次有效点击，下一次才可确认双击。
+        nodeClicks = nextClicks;
+        // 选中会替换 SVG 节点，原生 dblclick 的目标不稳定；在同一手势状态机确认双击。
+        if (ui.canvasMaximized && repeated) openNodeDetailDialog();
+        if (!ui.nodeDetailOpen) ui.graphNodes.get(completed.nodeId)?.focus({ preventScroll: true });
       } else {
         selectEdge(completed.edgeId || null);
         // 只在未移动的空白点击收起阅读栏；平移、拖节点、点连线均不会触发。
-        if (!completed.edgeId && !ui.inspectorPinned) setInspectorOpen(false);
+        if (!completed.edgeId && !ui.inspectorPinned && !ui.canvasMaximized) setInspectorOpen(false);
       }
     }
   };
-  ui.cancelGraphDrag = () => finishDrag(null, true);
+  ui.cancelGraphDrag = () => { nodeClicks = null; finishDrag(null, true); };
+  document.addEventListener("pointerdown", event => { if (!viewport.contains(event.target)) nodeClicks = null; }, true);
   viewport.addEventListener("pointerdown", event => {
     suppressClickUntil = 0;
     // macOS 的 Ctrl + 单击会打开上下文菜单，不能先进入左键拖动/选择状态。
-    if (event.button !== 0 || event.ctrlKey || event.isPrimary === false || drag || event.target.closest("button,.node-expand")) return;
+    if (event.button !== 0 || event.ctrlKey || event.isPrimary === false || drag || event.target.closest("button,.node-expand")) {
+      nodeClicks = null; return;
+    }
     const nodeElement = event.target.closest(".graph-node"), nodeId = nodeElement?.dataset.nodeId;
     const edgeElement = event.target.closest(".graph-edge-hit"), edgeId = edgeElement?.dataset.edgeHit;
     const position = nodeId ? ui.layout?.positions.get(nodeId) : null;
@@ -2192,7 +2456,7 @@ function setupGraphGestures() {
   viewport.addEventListener("lostpointercapture", event => finishDrag(event, true));
   window.addEventListener("pointerup", event => finishDrag(event));
   window.addEventListener("pointercancel", event => finishDrag(event, true));
-  window.addEventListener("blur", () => finishDrag(null, true));
+  window.addEventListener("blur", () => { nodeClicks = null; finishDrag(null, true); });
   viewport.addEventListener("click", event => {
     if (event.detail && performance.now() < suppressClickUntil) {
       event.preventDefault(); event.stopPropagation();
@@ -2206,7 +2470,7 @@ function setupGraphGestures() {
   };
   viewport.addEventListener("wheel", event => {
     event.preventDefault();
-    finishDrag(null, true);
+    nodeClicks = null; finishDrag(null, true);
     const rect = viewport.getBoundingClientRect(), intent = wheelIntent(event, rect);
     if (intent.kind === "zoom") {
       // WebKit 同时发出 gesture 和 ctrl-wheel 时只处理 gesture，避免一次捏合放大两次。
@@ -2218,7 +2482,7 @@ function setupGraphGestures() {
     }
   }, { passive: false });
   viewport.addEventListener("gesturestart", event => {
-    event.preventDefault(); finishDrag(null, true); gesture.active = true; gesture.scale = Number(event.scale) || 1;
+    event.preventDefault(); nodeClicks = null; finishDrag(null, true); gesture.active = true; gesture.scale = Number(event.scale) || 1;
   }, { passive: false });
   viewport.addEventListener("gesturechange", event => {
     if (!gesture.active) return;

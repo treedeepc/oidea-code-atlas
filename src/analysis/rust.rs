@@ -5,9 +5,14 @@ use super::{
     source::{SourceFile, directory, join_relative},
 };
 use crate::model::*;
+mod comments;
+
 use proc_macro2::Span;
 use quote::ToTokens;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    rc::Rc,
+};
 use syn::spanned::Spanned;
 use syn::{
     Attribute, Item,
@@ -30,6 +35,7 @@ struct Context {
     self_type: Option<Vec<String>>,
     generics: BTreeSet<String>,
     owner_symbol: Option<String>,
+    comments: Option<Rc<comments::CommentIndex>>,
 }
 
 impl Context {
@@ -597,6 +603,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             self_type: None,
             generics: BTreeSet::new(),
             owner_symbol: None,
+            comments: None,
         };
         self.file(context, &mut vec![]);
     }
@@ -667,6 +674,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             self_type: None,
             generics: BTreeSet::new(),
             owner_symbol: None,
+            comments: None,
         };
         self.file(context, &mut vec![]);
     }
@@ -737,6 +745,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             }
         };
         if let Some(ast) = &ast {
+            context.comments = Some(Rc::new(comments::CommentIndex::new(&file, ast)));
             context
                 .conditions
                 .extend(self.attribute_conditions(&ast.attrs));
@@ -762,7 +771,16 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
                 conditions: context.conditions.clone(),
                 documentation: ast
                     .as_ref()
-                    .map(|a| documentation(&a.attrs))
+                    .map(|a| {
+                        if has_documentation(&a.attrs) {
+                            documentation(&a.attrs)
+                        } else {
+                            context
+                                .comments
+                                .as_ref()
+                                .map_or_else(String::new, |index| index.file_header(&file))
+                        }
+                    })
                     .unwrap_or_default(),
                 summary: if ast.is_none() {
                     "语法解析失败；保留原始文件与版本锚点".into()
@@ -799,6 +817,14 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
         symbol_path: Option<Vec<String>>,
     ) -> Option<String> {
         let bytes = file.span_bytes(span);
+        let node_documentation = if has_documentation(attrs) {
+            documentation(attrs)
+        } else {
+            context
+                .comments
+                .as_ref()
+                .map_or_else(String::new, |index| index.leading(file, bytes.start))
+        };
         let mut conditions = context.conditions.clone();
         conditions.extend(self.attribute_conditions(attrs));
         conditions.sort();
@@ -844,7 +870,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             ),
             visibility,
             signature,
-            documentation: documentation(attrs),
+            documentation: node_documentation,
             external: self.engine.external.is_some(),
             entry_point,
             conditions: conditions.clone(),
@@ -2321,6 +2347,11 @@ fn conditions(attrs: &[Attribute]) -> Vec<String> {
         })
         .map(|attribute| attribute.meta.to_token_stream().to_string())
         .collect()
+}
+fn has_documentation(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attribute| {
+        attribute.path().is_ident("doc") && matches!(attribute.meta, syn::Meta::NameValue(_))
+    })
 }
 fn documentation(attrs: &[Attribute]) -> String {
     attrs

@@ -566,6 +566,7 @@ fn validate_workspace(data: &WorkspaceData) -> Result<(), String> {
         }
     }
     for record in &data.analyses {
+        crate::ai::overview::validate_cache(record)?;
         if record.markdown.len() > 1024 * 1024 || record.anchors.len() > 128 {
             return Err("AI 解读内容超过上限".into());
         }
@@ -574,6 +575,7 @@ fn validate_workspace(data: &WorkspaceData) -> Result<(), String> {
         }
     }
     for request in &data.requests {
+        crate::ai::overview::validate_request(request)?;
         if request.anchors.len() > 128 || request.question.len() > 256 * 1024 {
             return Err("AI 请求上下文超过上限".into());
         }
