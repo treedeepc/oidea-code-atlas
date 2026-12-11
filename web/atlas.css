@@ -213,6 +213,12 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .map-subbar-actions { display: flex; gap: 2px; flex-wrap: wrap; justify-content: flex-end; }
 .map-subbar-actions .text-button { padding-inline: 7px; }
 
+/* 固定浮层不参与画布的拖动/空白点击；主题色沿用宿主 token，尺寸与其它操作一致。 */
+.node-context-menu { position: fixed; z-index: 80; width: 184px; padding: 4px; overflow: auto; background: var(--surface); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+.node-context-menu > button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: var(--control-height); padding: 5px 8px; border: 0; border-radius: 2px; background: transparent; color: inherit; text-align: left; }
+.node-context-menu > button:hover:not(:disabled), .node-context-menu > button:focus-visible { background: var(--hover); color: var(--strong); outline-offset: -2px; }
+.node-context-menu > button:disabled { color: var(--muted); opacity: .65; }
+
 .map-workspace { --navigation-width: 260px; --inspector-width: 380px; display: grid; grid-template-columns: var(--navigation-width) 6px minmax(190px,1fr) 6px var(--inspector-width); min-height: 0; flex: 1; overflow: hidden; }
 .panel-splitter { width: 6px; min-width: 6px; cursor: col-resize; background: var(--surface); position: relative; touch-action: none; z-index: 2; }
 .panel-splitter::after { content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; background: var(--border); transition: background 100ms; }
@@ -322,6 +328,8 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 0 2px; min-height: 36px; padding: 1px 6px 2px; background: var(--surface); border-top: 1px solid var(--border); flex: 0 0 auto; min-width: 0; }
 .graph-edge { opacity: .65; pointer-events: none; }
 .graph-edge-hit { fill: none; stroke: transparent; stroke-width: 14px; vector-effect: non-scaling-stroke; pointer-events: stroke; cursor: pointer; outline: none; }
+/* SVG 路径的原生 outline 是外接矩形，会被误读为连线；以实线加粗和两端高亮显示键盘焦点。 */
+.graph-edge-hit:focus-visible { outline: none; }
 .graph-edge-hit:focus-visible + .graph-edge { stroke-width: 3.5; opacity: 1; }
 .graph-edge.edge-focused { stroke-width: 3.3; opacity: 1; }
 .graph-node.edge-endpoint .node-box { stroke: var(--edge-call); stroke-width: 2.5; fill: color-mix(in srgb, var(--edge-call) 12%, var(--surface)); }

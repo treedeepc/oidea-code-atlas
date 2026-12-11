@@ -82,6 +82,114 @@ export function draggedNodePosition(point, offset, view) {
   return { x: clamp(location.x - offset.x, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT),
     y: clamp(location.y - offset.y, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT) };
 }
+// 最大描边 3.5 × 原有 7 单位箭头 = 24.5；末段保留 32 世界单位，让线从箭尾中心接入。
+const EDGE_TIP_GAP = 3, EDGE_END_STRAIGHT = 32, EDGE_START_STRAIGHT = 12, EDGE_CORNER = 14;
+function edgeRouteBox(value) {
+  if (!value || !["x", "y", "width", "height"].every(key => Number.isFinite(value[key])) ||
+      value.width <= 0 || value.height <= 0) return null;
+  const box = { x: value.x, y: value.y, width: value.width, height: value.height,
+    right: value.x + value.width, bottom: value.y + value.height,
+    cx: value.x + value.width / 2, cy: value.y + value.height / 2 };
+  return Object.values(box).every(Number.isFinite) ? box : null;
+}
+function edgeRoutePort(box, side) {
+  if (side === "top") return { x: box.cx, y: box.y - EDGE_TIP_GAP, nx: 0, ny: -1 };
+  if (side === "bottom") return { x: box.cx, y: box.bottom + EDGE_TIP_GAP, nx: 0, ny: 1 };
+  if (side === "left") return { x: box.x - EDGE_TIP_GAP, y: box.cy, nx: -1, ny: 0 };
+  return { x: box.right + EDGE_TIP_GAP, y: box.cy, nx: 1, ny: 0 };
+}
+function directEdgeRoute(start, end) {
+  const first = { x: start.x + start.nx * EDGE_START_STRAIGHT, y: start.y + start.ny * EDGE_START_STRAIGHT };
+  const last = { x: end.x + end.nx * EDGE_END_STRAIGHT, y: end.y + end.ny * EDGE_END_STRAIGHT };
+  const pull = ((last.x - first.x) * start.nx + (last.y - first.y) * start.ny) / 2;
+  const points = [start, first,
+    { x: first.x + start.nx * pull, y: first.y + start.ny * pull },
+    { x: last.x + end.nx * pull, y: last.y + end.ny * pull }, last, end];
+  if (!points.every(point => Number.isFinite(point.x) && Number.isFinite(point.y)) || pull <= 0) return "";
+  // 贝塞尔末端切线与最后直线同向；箭头区域内没有弯曲，放大描边也不会显得偏心。
+  const at = point => point.x + " " + point.y;
+  return "M" + at(start) + " L" + at(first) + " C" + points.slice(2, 5).map(at).join(" ") + " L" + at(end);
+}
+function roundedEdgeRoute(points) {
+  const path = points.filter((point, index) => !index || point.x !== points[index - 1].x || point.y !== points[index - 1].y);
+  if (path.length < 2 || !path.every(point => Number.isFinite(point.x) && Number.isFinite(point.y))) return "";
+  const at = point => point.x + " " + point.y;
+  let route = "M" + at(path[0]);
+  for (let i = 1; i < path.length - 1; i++) {
+    const before = path[i - 1], corner = path[i], after = path[i + 1];
+    const dx = corner.x - before.x, dy = corner.y - before.y;
+    const ex = after.x - corner.x, ey = after.y - corner.y;
+    const incoming = Math.hypot(dx, dy), outgoing = Math.hypot(ex, ey);
+    const radius = Math.min(EDGE_CORNER, incoming / 2, outgoing / 2);
+    if (!Number.isFinite(incoming + outgoing) || !radius) return "";
+    if (dx * ey === dy * ex) { route += " L" + at(corner); continue; }
+    const enter = { x: corner.x - dx / incoming * radius, y: corner.y - dy / incoming * radius };
+    const leave = { x: corner.x + ex / outgoing * radius, y: corner.y + ey / outgoing * radius };
+    route += " L" + at(enter) + " Q" + at(corner) + " " + at(leave);
+  }
+  return route + " L" + at(path.at(-1));
+}
+/**
+ * 只计算一条可见关系的局部路线，不改节点或布局。
+ * 起止点在真实卡片边界外 3 单位；缺失/非法端点返回空串，由渲染器跳过。
+ * 短间距改用外侧通道，不把固定长度的箭尾直线倒折进节点。
+ */
+export function routeGraphEdge(edge, positions) {
+  if (!edge || typeof positions?.get !== "function" || typeof positions?.[Symbol.iterator] !== "function") return "";
+  const a = edgeRouteBox(positions.get(edge.from)), b = edgeRouteBox(positions.get(edge.to));
+  if (!a || !b) return "";
+  const clearance = EDGE_TIP_GAP + EDGE_END_STRAIGHT + EDGE_CORNER;
+  const left = Math.min(a.x, b.x) - clearance, right = Math.max(a.right, b.right) + clearance;
+  const top = Math.min(a.y, b.y) - clearance, bottom = Math.max(a.bottom, b.bottom) + clearance;
+  const selfRoute = () => {
+    const start = { ...edgeRoutePort(a, "top"), x: a.x + a.width * 0.75 }, end = edgeRoutePort(b, "right");
+    return roundedEdgeRoute([start, { x: start.x, y: top }, { x: right, y: top }, { x: right, y: end.y }, end]);
+  };
+  if (edge.from === edge.to) return selfRoute();
+  const dx = b.cx - a.cx, dy = b.cy - a.cy;
+  const gapX = dx >= 0 ? b.x - a.right : a.x - b.right;
+  const gapY = dy >= 0 ? b.y - a.bottom : a.y - b.bottom;
+  const minimumGap = EDGE_TIP_GAP * 2 + EDGE_START_STRAIGHT + EDGE_END_STRAIGHT + 8;
+  const sameRow = Math.max(a.y, b.y) < Math.min(a.bottom, b.bottom);
+  const horizontalObstacles = () => [...positions].filter(([id, value]) => {
+    if (id === edge.from || id === edge.to) return false;
+    const box = edgeRouteBox(value);
+    return box && box.x < Math.max(a.cx, b.cx) && box.right > Math.min(a.cx, b.cx) &&
+      box.y <= Math.max(a.cy, b.cy) + EDGE_TIP_GAP && box.bottom >= Math.min(a.cy, b.cy) - EDGE_TIP_GAP;
+  }).map(([, value]) => edgeRouteBox(value));
+  const above = obstacles => {
+    // 同排跨节点仍走上方，但通道同时让开较高的中间卡片。
+    const lane = obstacles.reduce((y, box) => Math.min(y, box.y - clearance), top);
+    const start = edgeRoutePort(a, "top"), end = edgeRoutePort(b, "top");
+    return roundedEdgeRoute([start, { x: start.x, y: lane }, { x: end.x, y: lane }, end]);
+  };
+  if ((sameRow || gapY < minimumGap) && gapX >= minimumGap) {
+    const obstacles = horizontalObstacles();
+    return obstacles.length ? above(obstacles) : directEdgeRoute(
+      edgeRoutePort(a, dx >= 0 ? "right" : "left"), edgeRoutePort(b, dx >= 0 ? "left" : "right"));
+  }
+  if (gapY >= minimumGap) return directEdgeRoute(
+    edgeRoutePort(a, dy >= 0 ? "bottom" : "top"), edgeRoutePort(b, dy >= 0 ? "top" : "bottom"));
+  if (gapX >= 0) return above(horizontalObstacles());
+  if (gapY >= 0) {
+    const start = edgeRoutePort(a, "right"), end = edgeRoutePort(b, "right");
+    return roundedEdgeRoute([start, { x: right, y: start.y }, { x: right, y: end.y }, end]);
+  }
+  // 手工拖到重叠处时，使用两端向外的边绕过整体包围框，避免在重叠区反向折返。
+  // 完全包含的卡片不存在同时外露的端口，仍保留真实边界；被遮住的部分由卡片自身覆盖。
+  if (!dx && !dy) return selfRoute();
+  if (Math.abs(dx) / Math.max(a.width, b.width) >= Math.abs(dy) / Math.max(a.height, b.height)) {
+    const start = edgeRoutePort(a, dx >= 0 ? "left" : "right"), end = edgeRoutePort(b, dx >= 0 ? "right" : "left");
+    const startLane = dx >= 0 ? left : right, endLane = dx >= 0 ? right : left;
+    return roundedEdgeRoute([start, { x: startLane, y: start.y }, { x: startLane, y: top },
+      { x: endLane, y: top }, { x: endLane, y: end.y }, end]);
+  }
+  const start = edgeRoutePort(a, dy >= 0 ? "top" : "bottom"), end = edgeRoutePort(b, dy >= 0 ? "bottom" : "top");
+  const startLane = dy >= 0 ? top : bottom, endLane = dy >= 0 ? bottom : top;
+  return roundedEdgeRoute([start, { x: start.x, y: startLane }, { x: right, y: startLane },
+    { x: right, y: endLane }, { x: end.x, y: endLane }, end]);
+}
+
 export function canOpenSource(node) {
   // Cargo workspace 成员与 IDE 项目内源码不是同一概念：仓库可把独立 crate 放在 backend/。
   // 原生打开以分析器的 external 边界判断，后端仍校验当前项目路径、快照和源码指纹。

@@ -2368,10 +2368,13 @@ fn api_network_capabilities(host: MockHost, allow_origin: bool) -> MockHost {
 #[test]
 fn api_authorization_waits_without_http_and_only_native_action_can_resume() {
     let (host, mut plugin, _, request) = api_pending_fixture();
-    let notices = host.project_notifications();
+    let notices = host.notifications_with_actions();
     assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].0, ROOT);
-    let notice = &notices[0].1;
+    assert!(
+        host.project_notifications().is_empty(),
+        "通知必须绑定当前调用窗口"
+    );
+    let notice = &notices[0];
     assert!(notice.notification.body.contains("尚未发送"));
     assert!(notice.notification.body.contains("model.example"));
     assert!(!notice.notification.body.contains(SOURCE));
@@ -2405,8 +2408,11 @@ fn api_authorization_waits_without_http_and_only_native_action_can_resume() {
         "show-api-authorization-notice",
         json!({"requestId":request["id"]}),
     );
-    assert_eq!(shown["shown"], true);
-    assert_eq!(host.project_notifications().len(), 2);
+    assert_eq!(shown["status"], "submitted");
+    assert_eq!(shown["visibility"], "unknown");
+    assert!(shown.get("shown").is_none());
+    assert_eq!(shown["authorizationCommand"], "Atlas：授权并继续 AI 解读");
+    assert_eq!(host.notifications_with_actions().len(), 2);
     assert!(host.requests().is_empty());
     success(&mut plugin, &host, "open-plugin-permissions", json!({}));
     assert_eq!(host.opened_permissions(), 1);
@@ -2478,7 +2484,7 @@ fn api_authorization_denial_stays_pending_then_cancel_blocks_late_actions() {
         "pending"
     );
     assert!(request_from_state(&waiting, &request["id"])["apiAuthorization"].is_object());
-    assert_eq!(host.project_notifications().len(), 1);
+    assert_eq!(host.notifications_with_actions().len(), 1);
     assert!(host.requests().is_empty());
 
     let cancelled = success(
@@ -2615,7 +2621,7 @@ fn api_authorization_pending_ticket_survives_reload_without_sending() {
     assert_eq!(restored["status"], "pending");
     assert_eq!(restored["apiAuthorization"], request["apiAuthorization"]);
     assert!(host.requests().is_empty());
-    assert_eq!(host.project_notifications().len(), 1);
+    assert_eq!(host.notifications_with_actions().len(), 1);
     let host = api_network_capabilities(host, true);
     reloaded
         .run_command(
@@ -2715,7 +2721,7 @@ fn api_authorization_redirect_denial_after_initial_send_is_terminal_and_not_repl
     let failed = request_from_state(&state, &request["id"]);
     assert_eq!(failed["status"], "failed");
     assert!(failed.get("apiAuthorization").is_none());
-    assert_eq!(host.project_notifications().len(), 1);
+    assert_eq!(host.notifications_with_actions().len(), 1);
     assert!(
         plugin
             .run_command(
@@ -2739,4 +2745,264 @@ fn api_authorization_redirect_denial_after_initial_send_is_terminal_and_not_repl
             .is_err()
     );
     assert_eq!(host.requests().len(), 1);
+}
+
+#[test]
+fn api_authorization_ui_actions_only_open_native_surfaces_and_fail_recoverably() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    let action_calls = Rc::new(RefCell::new(0));
+    let center_calls = Rc::new(RefCell::new(0));
+    let actions = action_calls.clone();
+    host.on_command("navigate.findAction", move |argument| {
+        assert!(argument.is_none(), "Find Action 没有受支持的预填参数");
+        *actions.borrow_mut() += 1;
+        Ok(None)
+    });
+    let centers = center_calls.clone();
+    host.on_command("view.notifications", move |argument| {
+        assert!(argument.is_none());
+        *centers.borrow_mut() += 1;
+        Ok(None)
+    });
+    for (operation, code) in [
+        (
+            "open-authorization-actions",
+            "AUTHORIZATION_ACTIONS_UNAVAILABLE",
+        ),
+        (
+            "open-notification-center",
+            "NOTIFICATION_CENTER_UNAVAILABLE",
+        ),
+    ] {
+        let reply = send(
+            &mut plugin,
+            &host,
+            operation,
+            json!({"requestId":request["id"]}),
+        );
+        assert_eq!(reply["error"]["code"], code);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Atlas：授权并继续 AI 解读")
+        );
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ide.commands")
+        );
+    }
+    assert_eq!(*action_calls.borrow(), 0);
+    assert_eq!(*center_calls.borrow(), 0);
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&state, &request["id"])["apiAuthorization"],
+        request["apiAuthorization"]
+    );
+    assert_eq!(
+        request_from_state(&state, &request["id"])["status"],
+        "pending"
+    );
+    let mut caps = CAPS.to_vec();
+    caps.extend(["net:ask", "secrets", "ide.commands"]);
+    let host = host.with_capabilities(&caps);
+    let opened = success(
+        &mut plugin,
+        &host,
+        "open-authorization-actions",
+        json!({"requestId":request["id"]}),
+    );
+    assert_eq!(opened["status"], "requested");
+    assert_eq!(opened["authorizationCommand"], "Atlas：授权并继续 AI 解读");
+    let center = success(&mut plugin, &host, "open-notification-center", json!({}));
+    assert_eq!(center["status"], "requested");
+    assert_eq!(center["mayToggle"], true);
+    assert_eq!(*action_calls.borrow(), 1);
+    assert_eq!(*center_calls.borrow(), 1);
+    let rejected = send(&mut plugin, &host, "authorize-api-request", json!({}));
+    assert_eq!(rejected["error"]["code"], "UNKNOWN_OPERATION");
+    assert!(
+        host.requests().is_empty(),
+        "打开 UI 不能代替用户点击原生授权命令"
+    );
+
+    host.on_command("view.notifications", |_| {
+        Err(openidea_plugin::Error::NotFound(
+            "view.notifications".into(),
+        ))
+    });
+    assert_eq!(
+        send(&mut plugin, &host, "open-notification-center", json!({}))["error"]["code"],
+        "NOTIFICATION_CENTER_UNAVAILABLE"
+    );
+    success(
+        &mut plugin,
+        &host,
+        "ai-cancel",
+        json!({"requestId":request["id"]}),
+    );
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "open-authorization-actions",
+            json!({"requestId":request["id"]})
+        )["error"]["code"],
+        "REQUEST_CANCELLED"
+    );
+    assert_eq!(*action_calls.borrow(), 1);
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn api_authorization_visible_native_action_resumes_one_once_and_is_published() {
+    let manifest: toml::Value = toml::from_str(include_str!("../plugin.toml")).unwrap();
+    let commands = manifest["contributes"]["commands"].as_array().unwrap();
+    let visible = commands
+        .iter()
+        .find(|command| command["id"].as_str() == Some("authorize-api-request"))
+        .unwrap();
+    assert_eq!(visible["title"].as_str(), Some("Atlas：授权并继续 AI 解读"));
+    assert_eq!(visible["hidden"].as_bool(), Some(false));
+    let hidden = commands
+        .iter()
+        .find(|command| command["id"].as_str() == Some("continue-api-request"))
+        .unwrap();
+    assert_eq!(hidden["hidden"].as_bool(), Some(true));
+
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    assert!(
+        plugin
+            .run_command(
+                "authorize-api-request",
+                &host.invocation(),
+                request["id"].as_str()
+            )
+            .is_err()
+    );
+    assert!(host.requests().is_empty());
+    let host = api_network_capabilities(host, true);
+    plugin
+        .run_command("authorize-api-request", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(host.requests().len(), 1);
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&state, &request["id"])["status"],
+        "streaming"
+    );
+    assert!(
+        plugin
+            .run_command("authorize-api-request", &host.invocation(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("NO_API_AUTHORIZATION")
+    );
+    assert!(
+        plugin
+            .run_command("continue-api-request", &host.invocation(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("INVALID_REQUEST")
+    );
+    assert_eq!(host.requests().len(), 1);
+}
+
+#[test]
+fn api_authorization_visible_picker_cancellation_and_choice_preserve_other_requests() {
+    let (host, mut plugin, _, first) = api_pending_fixture();
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    let second = start_ai(&mut plugin, &host, &state)["request"].clone();
+    assert_ne!(first["id"], second["id"]);
+    host.answer_next_prompt(None);
+    assert!(
+        plugin
+            .run_command("authorize-api-request", &host.invocation(), None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.requests().is_empty());
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&state, &first["id"])["status"],
+        "pending"
+    );
+    assert_eq!(
+        request_from_state(&state, &second["id"])["status"],
+        "pending"
+    );
+
+    let host = api_network_capabilities(host, true);
+    host.answer_next_prompt(Some(&[second["id"].as_str().unwrap()]));
+    plugin
+        .run_command("authorize-api-request", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(host.requests().len(), 1);
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        request_from_state(&state, &second["id"])["status"],
+        "streaming"
+    );
+    assert_eq!(
+        request_from_state(&state, &first["id"])["status"],
+        "pending"
+    );
+    success(
+        &mut plugin,
+        &host,
+        "ai-cancel",
+        json!({"requestId":first["id"]}),
+    );
+    assert!(
+        plugin
+            .run_command("authorize-api-request", &host.invocation(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("NO_API_AUTHORIZATION")
+    );
+    assert_eq!(host.requests().len(), 1);
+}
+
+#[test]
+fn api_authorization_visible_native_action_rechecks_source_and_never_falls_back_to_other_project() {
+    let (host, mut plugin, _, request) = api_pending_fixture();
+    let host = api_network_capabilities(host, true);
+    host.add_file(
+        "src/lib.rs",
+        "pub fn greet() { /* changed before native action */ }\n",
+    );
+    assert!(
+        plugin
+            .run_command("authorize-api-request", &host.invocation(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("STALE_SOURCE")
+    );
+    assert!(host.requests().is_empty());
+
+    // 同一插件保留原项目会话，但独立项目 fixture 中没有这张授权票据。
+    let other = api_network_capabilities(MockHost::install(), true);
+    other.set_project_root(Some("/other-authorization-project"));
+    other.add_project(ROOT);
+    let error = plugin
+        .run_command("authorize-api-request", &other.invocation(), None)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("NO_API_AUTHORIZATION"),
+        "{error}"
+    );
+    let (project_id, _) = latest_binding(&other);
+    assert!(project_id.is_empty() || project_id != request["projectId"].as_str().unwrap());
+    other.set_project_root(None);
+    assert!(
+        plugin
+            .run_command("authorize-api-request", &other.invocation(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("NO_PROJECT")
+    );
+    assert!(host.requests().is_empty());
+    assert!(other.requests().is_empty());
 }

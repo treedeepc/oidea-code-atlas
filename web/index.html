@@ -84,7 +84,7 @@
           <aside class="node-sidebar" id="node-sidebar" aria-label="源码导航">
             <div class="sidebar-heading" title="跟随当前地图范围"><div><strong>源码导航</strong></div><span id="node-count" class="count">0</span></div>
             <div class="node-list" id="node-list" role="group" aria-label="按源码层级与依赖分组的节点导航"></div>
-            <div class="sidebar-footer">单击查看源码 · 箭头展开下一层</div>
+            <div class="sidebar-footer">单击预览 · 右键跳转 Source</div>
           </aside>
           <div class="panel-splitter" id="navigation-splitter" role="separator" aria-label="调整源码导航宽度" aria-orientation="vertical" tabindex="0" title="拖动调整源码导航宽度；双击恢复默认"></div>
           <div class="graph-column">
@@ -93,8 +93,8 @@
               <div class="graph-legend" aria-label="关系图例"><span><i class="structure" aria-hidden="true"></i>结构</span><span><i class="call" aria-hidden="true"></i>调用 → 被调</span><span><i class="dependency" aria-hidden="true"></i>依赖</span><span><i class="candidate" aria-hidden="true"></i>候选关系</span></div>
               <div class="edge-selection" id="edge-selection" hidden><span id="edge-selection-text"></span><button class="text-button" id="clear-edge-selection" aria-label="取消连线选择">取消选择</button></div>
             </div>
-            <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击工作区源码节点可在编辑器定位。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
-              <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
+            <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击节点在 Atlas 中阅读，右键节点选择「跳转 Source」可在编辑器定位。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
+              <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
               <div class="graph-empty" id="graph-empty"><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>
             </div>
             <div class="graph-footer" aria-label="地图操作">
@@ -129,7 +129,7 @@
             <div class="inspector-content">
               <section id="source-panel" class="inspector-panel">
                 <div id="source-empty" class="panel-empty"><span class="empty-line"></span><p>选择地图或列表中的节点，查看绑定的来源、源码与关系证据。</p></div>
-                <div id="source-content" hidden><div id="source-notice" class="inline-notice" hidden></div><details id="source-description" class="source-description" hidden><summary>签名与文档</summary><pre class="signature" id="source-signature"></pre><div id="source-docs" class="source-docs"></div></details><div class="source-toolbar"><span id="source-file"></span><div class="source-toolbar-actions"><button id="open-source" class="text-button" title="在宿主编辑器中打开源码" disabled>打开源码</button><button class="text-button" id="source-wrap" aria-pressed="false">换行</button></div></div><div id="source-code" class="source-code" tabindex="0" aria-label="源码预览"></div><div id="source-conditions" class="tag-row"></div><details class="evidence-details"><summary>关系与证据<span id="evidence-count" class="count">0</span></summary><div id="evidence-list"></div></details><div class="semantic-actions"><span class="subtle">宿主语义补充</span><button class="text-button" data-semantic="definitions">定义</button><button class="text-button" data-semantic="references">引用</button><button class="text-button" data-semantic="implementations">实现</button></div></div>
+                <div id="source-content" hidden><div id="source-notice" class="inline-notice" hidden></div><details id="source-description" class="source-description" hidden><summary>签名与文档</summary><pre class="signature" id="source-signature"></pre><div id="source-docs" class="source-docs"></div></details><div class="source-toolbar"><span id="source-file"></span><div class="source-toolbar-actions"><button class="text-button" id="source-wrap" aria-pressed="false">换行</button></div></div><div id="source-code" class="source-code" tabindex="0" aria-label="源码预览"></div><div id="source-conditions" class="tag-row"></div><details class="evidence-details"><summary>关系与证据<span id="evidence-count" class="count">0</span></summary><div id="evidence-list"></div></details><div class="semantic-actions"><span class="subtle">宿主语义补充</span><button class="text-button" data-semantic="definitions">定义</button><button class="text-button" data-semantic="references">引用</button><button class="text-button" data-semantic="implementations">实现</button></div></div>
               </section>
               <section id="analysis-panel" class="inspector-panel" hidden>
                 <div class="ai-compose"><div class="ai-heading"><strong>带着问题读源码</strong><button class="text-button" id="ai-settings">设置</button></div><p class="help-text" id="ai-backend-description">将所选代码和问题带入新任务，请在 IDE 中确认后发送。</p><label class="field"><span>解读方向</span><select id="ai-kind"><option value="explain">源码解读</option><option value="architecture">架构梳理</option><option value="pattern">模式分析</option><option value="learn">随读学习</option><option value="summary">阅读摘要</option><option value="flow">静态流程讲解</option></select></label><textarea id="ai-question" rows="3" placeholder="例如：这个模块如何处理错误？哪些结论仍需要验证？" aria-label="向 AI 提出的问题"></textarea><label class="check"><input type="checkbox" id="ai-use-path"><span>将当前阅读路径作为上下文</span></label><button class="button primary full-width" id="ai-send">在 IDE Agent 中解读</button><p class="help-text">仅发送所选节点与局部证据。AI 解读单独标识，结果回写后才会成为项目记录。</p></div>
@@ -209,6 +209,8 @@
       <div class="form-actions"><span class="help-text" id="ai-result-status" aria-live="polite"></span><button class="button primary" type="submit" id="confirm-ai-result">接收并保存</button></div>
     </form>
   </dialog>
+
+  <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="节点操作" tabindex="-1" hidden><button id="node-context-source" type="button" role="menuitem" tabindex="-1">跳转 Source</button></div>
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 </body>

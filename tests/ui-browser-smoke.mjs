@@ -35,6 +35,246 @@ const includes = async (page, id, expected) => {
   return true;
 };
 
+async function nodeMenu(page, surface, id) {
+  const selector = surface === "graph" ? '.graph-node[data-node-id="' + id + '"]' :
+    '.node-item[data-node-id="' + id + '"] .node-select';
+  await page.locator(selector).focus();
+  await page.keyboard.press("Shift+F10");
+  await page.locator("#node-context-menu").waitFor({ state: "visible" });
+  return page.locator("#node-context-source");
+}
+
+/** 实际鼠标/键盘事件只使用合成源码；导航发送由内存宿主记录，不操作本机编辑器。 */
+async function verifyNodeMenu(page) {
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const opens = () => page.evaluate(() => window.__ATLAS_TEST__.messages.filter(message => message.type === "open-source"));
+  const selected = () => page.locator(".graph-node.selected").getAttribute("data-node-id");
+  const row = id => page.locator('.node-item[data-node-id="' + id + '"] .node-select');
+  const box = id => page.locator('.graph-node[data-node-id="' + id + '"] .node-box');
+  const position = id => page.locator('.graph-node[data-node-id="' + id + '"]').evaluate(node => {
+    const m = node.transform.baseVal.consolidate().matrix; return { x: m.e, y: m.f };
+  });
+  await page.locator("#format-map").click(); await settle();
+  await page.evaluate(() => {
+    // 追加到产品监听器之后；原生事件可在捕获监听器之间清空微任务，不能提前读取 defaultPrevented。
+    for (const id of ["graph-viewport", "node-list"]) document.getElementById(id).addEventListener("contextmenu", event => {
+      window.__ATLAS_TEST__.contextPrevented = event.defaultPrevented;
+    });
+  });
+  check(await page.locator("#open-source").count() === 0 &&
+    (await page.locator(".sidebar-footer").textContent()).includes("单击预览 · 右键跳转 Source"),
+    "源码跳转仅保留节点菜单入口，导航提示区分预览与跳转");
+
+  await row("center").click(); await includes(page, "inspector-title", "center.rs");
+  check(await page.locator("#inspector").isVisible() && (await opens()).length === 0,
+    "左侧源码导航单击仅选中并显示 Atlas 阅读面板");
+  await page.locator('.node-item[data-node-id="center"] .expand-button').click(); await settle();
+  check(await page.locator('.graph-node[data-node-id="center-entry"]').count() === 1 && (await opens()).length === 0,
+    "源码导航展开箭头不打开编辑器或目录");
+  await row("center-work").dblclick(); await includes(page, "inspector-title", "center_work");
+  await row("center-entry").focus(); await page.keyboard.press("Enter");
+  await includes(page, "inspector-title", "center_entry");
+  check((await opens()).length === 0, "源码导航双击和 Enter 只预览，不发送源码跳转");
+
+  await page.locator("#zoom-fit").click(); await box("center-work").click();
+  await includes(page, "inspector-title", "center_work");
+  await box("center-entry").dblclick(); await includes(page, "inspector-title", "center_entry");
+  await page.locator('.graph-node[data-node-id="center-work"]').focus(); await page.keyboard.press("Enter");
+  await page.locator('.graph-node[data-node-id="center-entry"]').dispatchEvent("click", { detail: 0, bubbles: true });
+  check((await selected()) === "center-entry" && (await opens()).length === 0,
+    "图节点单击、双击、Enter 和辅助技术 click 均只选中预览");
+  await page.locator('[data-expand-node="center"]').click(); await settle();
+  await page.locator('[data-expand-node="center"]').click(); await settle();
+  check((await opens()).length === 0, "图节点展开与折叠不打开源码");
+
+  await page.locator("#zoom-fit").click(); await settle();
+  const beforeDrag = await position("center-work"), bounds = await box("center-work").boundingBox();
+  const start = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+  await page.mouse.move(start.x, start.y); await page.mouse.down();
+  await page.mouse.move(start.x + 25, start.y + 18, { steps: 5 }); await page.mouse.up();
+  const afterDrag = await position("center-work");
+  check(Math.hypot(afterDrag.x - beforeDrag.x, afterDrag.y - beforeDrag.y) > 10 && (await opens()).length === 0,
+    "节点实际拖动改变位置，但不发送源码跳转");
+  await page.locator("#zoom-fit").click(); await settle();
+
+  const selectedBeforeMenu = await selected();
+  await row("caller").click({ button: "right" });
+  await page.locator("#node-context-menu").waitFor({ state: "visible" });
+  check(await page.evaluate(() => window.__ATLAS_TEST__.contextPrevented) &&
+    await selected() === selectedBeforeMenu && await page.locator("#inspector").isVisible() &&
+    (await opens()).length === 0,
+    "列表右键阻止浏览器默认菜单，不更改当前阅读选择，也不提前跳转");
+  await page.locator("#node-context-source").click();
+  const first = await opens();
+  check(first.length === 1 && first[0].payload.nodeId === "caller" &&
+    await page.evaluate(payload => payload.projectId === window.__ATLAS_TEST__.state.graph.project.id &&
+      payload.expectedSnapshotId === window.__ATLAS_TEST__.state.graph.snapshotId, first[0].payload) &&
+    await selected() === selectedBeforeMenu && await page.locator("#node-context-menu").isHidden(),
+    "列表菜单点击跳转只发送一次，并绑定右键目标、项目和源码快照");
+
+  await box("callee").click({ button: "right" }); await page.locator("#node-context-menu").waitFor({ state: "visible" });
+  check((await opens()).length === 1 && await page.locator("#graph-viewport").evaluate(node =>
+    !node.classList.contains("dragging") && !node.classList.contains("node-dragging")),
+    "图节点右键不启动拖动，也不隐式打开源码");
+  await page.locator("#node-context-source").dblclick();
+  check((await opens()).length === 2 && (await opens()).at(-1).payload.nodeId === "callee" &&
+    await page.locator("#inspector").isVisible() && await selected() === selectedBeforeMenu,
+    "图节点菜单双击只发送一次跳转，第二下不穿透画布或收起阅读面板");
+
+  await nodeMenu(page, "navigation", "center-work");
+  await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowUp");
+  check(await page.locator("#node-context-source").evaluate(node => document.activeElement === node),
+    "列表 Shift+F10 打开菜单后，方向键保持可操作的菜单焦点");
+  await page.keyboard.press("Enter");
+  check((await opens()).length === 3 && (await opens()).at(-1).payload.nodeId === "center-work",
+    "键盘 Enter 执行菜单项，只跳转右键菜单绑定的节点");
+  await nodeMenu(page, "graph", "center-entry"); await page.keyboard.press("Tab");
+  check(await page.locator("#node-context-menu").isHidden() && (await opens()).length === 3,
+    "Tab 离开菜单关闭浮层，不触发源码跳转");
+
+  await nodeMenu(page, "graph", "root");
+  check(await page.locator("#node-context-source").isDisabled(), "没有源码锚点的项目节点显示禁用的跳转项");
+  await page.keyboard.press("Enter"); await page.keyboard.press("Escape");
+  await nodeMenu(page, "graph", "dep");
+  check(await page.locator("#node-context-source").isDisabled() && (await opens()).length === 3,
+    "外部依赖不会绕过现有源码定位边界");
+  await page.keyboard.press("Escape");
+  await nodeMenu(page, "graph", "center");
+  await page.locator("#zoom-fit").click();
+  check(await page.locator("#node-context-menu").isHidden() && (await opens()).length === 3,
+    "菜单外点击正常关闭，地图工具不会变成隐式跳转");
+
+  const ctrlPoint = await box("center").boundingBox();
+  await page.locator('.graph-node[data-node-id="center"]').dispatchEvent("pointerdown", {
+    pointerId: 17, button: 0, ctrlKey: true, isPrimary: true, clientX: ctrlPoint.x + 20, clientY: ctrlPoint.y + 20,
+    bubbles: true, cancelable: true
+  });
+  await page.locator('.graph-node[data-node-id="center"]').evaluate((node, point) => {
+    node.dispatchEvent(new MouseEvent("contextmenu", {
+      button: 0, ctrlKey: true, clientX: point.x + 20, clientY: point.y + 20, bubbles: true, cancelable: true
+    }));
+  }, ctrlPoint);
+  await page.locator("#graph-viewport").dispatchEvent("pointerup", { pointerId: 17, button: 0, ctrlKey: true, bubbles: true });
+  check(await page.locator("#node-context-menu").isVisible() && await selected() === selectedBeforeMenu &&
+    (await opens()).length === 3 && await page.locator("#graph-viewport").evaluate(node => !node.classList.contains("dragging")),
+    "macOS Ctrl+单击菜单不会残留拖动，也不会在 pointerup 重选或跳转");
+  await page.keyboard.press("Escape");
+
+  await page.locator("#maximize-map").click(); await settle(); await page.locator("#zoom-fit").click();
+  await nodeMenu(page, "graph", "center"); await page.keyboard.press("Escape");
+  check(await page.locator("#maximize-map").getAttribute("aria-pressed") === "true" &&
+    await page.locator("#node-context-menu").isHidden() && (await opens()).length === 3,
+    "最大化时 Escape 仅关闭节点菜单，不同时退出最大化");
+  await page.keyboard.press("Escape");
+
+  for (const [width, dark] of [[1360, false], [600, true]]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.evaluate(dark => window.__ATLAS_TEST__.applyTheme({ dark, vars: {} }), dark);
+    await page.locator("#zoom-fit").click(); await settle();
+    const viewport = await page.locator("#graph-viewport").boundingBox();
+    await page.locator('.graph-node[data-node-id="center"]').evaluate((node, viewport) => {
+      node.dispatchEvent(new MouseEvent("contextmenu", {
+        clientX: viewport.x + viewport.width - 1, clientY: viewport.y + viewport.height - 1,
+        button: 2, bubbles: true, cancelable: true
+      }));
+    }, viewport);
+    const menuBox = await page.locator("#node-context-menu").boundingBox();
+    check(menuBox.x >= viewport.x && menuBox.y >= viewport.y &&
+      menuBox.x + menuBox.width <= viewport.x + viewport.width &&
+      menuBox.y + menuBox.height <= viewport.y + viewport.height &&
+      Math.abs(menuBox.x + menuBox.width - (viewport.x + viewport.width - 6)) <= 1 &&
+      Math.abs(menuBox.y + menuBox.height - (viewport.y + viewport.height - 6)) <= 1 &&
+      await page.locator("#node-context-source").evaluate(node => {
+        const style = getComputedStyle(node); return parseFloat(style.minHeight) >= 32 && style.color !== style.backgroundColor;
+      }),
+      width + "px " + (dark ? "深色" : "浅色") + "菜单不溢出画布，操作高度与主题文字可读");
+    await page.screenshot({ path: screenshots + "/node-menu-" + width + "-" + (dark ? "dark" : "light") + ".png", fullPage: true });
+    await page.keyboard.press("Escape");
+  }
+  await page.setViewportSize({ width: 1360, height: 900 }); await settle(); await page.locator("#zoom-fit").click();
+  await nodeMenu(page, "graph", "center");
+  await page.evaluate(() => window.__ATLAS_TEST__.pushState());
+  check(await page.locator("#node-context-menu").isHidden() && (await opens()).length === 3,
+    "图状态重绘关闭旧菜单，旧目标不会延后发送导航");
+  check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message =>
+    ["execute-command", "open-directory", "open-file", "set-window-mode"].includes(message.type))),
+    "全部节点交互没有旁路命令、目录打开或宿主窗口副作用");
+}
+
+function makeEdgeAlignmentFixture() {
+  const fixture = makeFileFocusFixture();
+  const ids = new Set(["caller-entry", "center-entry", "center-work", "callee-run"]);
+  fixture.graph.nodes = fixture.graph.nodes.filter(node => ids.has(node.id)).map(node => ({ ...node, parentId: null }));
+  fixture.graph.edges = [
+    { id: "axis-short", from: "caller-entry", to: "center-entry", kind: "calls", confidence: "confirmed" },
+    { id: "axis-long", from: "caller-entry", to: "center-work", kind: "calls", confidence: "candidate" },
+    { id: "axis-horizontal", from: "center-work", to: "callee-run", kind: "references", confidence: "confirmed" },
+    { id: "axis-self", from: "callee-run", to: "callee-run", kind: "calls", confidence: "candidate" }
+  ].map(edge => ({ ...edge, evidence: "箭头轴心合成夹具", conditions: [] }));
+  fixture.workspace.view = { ...fixture.workspace.view, selectedNode: null, focusedNode: null, expanded: [],
+    filters: ["kind:all", "edge:all", "all-edges", "layout:compact-v2"], path: [],
+    nodePositions: { "caller-entry": { x: 70, y: 70 }, "center-entry": { x: 325, y: 70 },
+      "center-work": { x: 580, y: 330 }, "callee-run": { x: 70, y: 330 } } };
+  return fixture;
+}
+
+/** 检查真实 SVG 末段与 marker 轴心；箭头大小、单位和选中后的粗细沿用既有设置。 */
+async function verifyEdgeAlignment(page) {
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.locator("#zoom-fit").click(); await settle();
+  const measure = () => page.evaluate(() => {
+    const graph = window.__ATLAS_TEST__.state.graph;
+    const positions = new Map([...document.querySelectorAll(".graph-node")].map(node => {
+      const m = node.transform.baseVal.consolidate().matrix, box = node.querySelector(".node-box");
+      return [node.dataset.nodeId, { x: m.e, y: m.f, width: +box.getAttribute("width"), height: +box.getAttribute("height") }];
+    }));
+    return [...document.querySelectorAll(".graph-edge")].map(path => {
+      const edge = graph.edges.find(edge => edge.id === path.dataset.edgeId), box = positions.get(edge.to);
+      const length = path.getTotalLength(), end = path.getPointAtLength(length), p16 = path.getPointAtLength(length - 16),
+        p31 = path.getPointAtLength(length - 31);
+      const vertical = Math.abs(end.x - p31.x) < .03, horizontal = Math.abs(end.y - p31.y) < .03;
+      const straight = vertical && Math.abs(end.x - p16.x) < .03 || horizontal && Math.abs(end.y - p16.y) < .03;
+      const gap = Math.min(Math.abs(end.x - box.x), Math.abs(end.x - box.x - box.width),
+        Math.abs(end.y - box.y), Math.abs(end.y - box.y - box.height));
+      const outside = end.x < box.x || end.x > box.x + box.width || end.y < box.y || end.y > box.y + box.height;
+      const marker = document.querySelector(path.getAttribute("marker-end").slice(4, -1));
+      return { id: edge.id, straight, outside, gap, lastLength: Math.hypot(end.x - p31.x, end.y - p31.y),
+        width: +marker.getAttribute("markerWidth"), height: +marker.getAttribute("markerHeight"),
+        units: marker.getAttribute("markerUnits") || "strokeWidth", refX: +marker.getAttribute("refX"), refY: +marker.getAttribute("refY"),
+        stroke: +getComputedStyle(path).strokeWidth.replace("px", ""), dash: getComputedStyle(path).strokeDasharray };
+    });
+  });
+  const results = [];
+  for (const dark of [false, true]) {
+    await page.evaluate(dark => window.__ATLAS_TEST__.applyTheme({ dark, vars: {} }), dark);
+    if (await page.locator("#clear-edge-selection").isVisible()) await page.locator("#clear-edge-selection").click();
+    await page.locator("#zoom-fit").click(); await settle();
+    const plain = await measure();
+    check(plain.length === 4 && plain.every(row => row.straight && row.outside && Math.abs(row.gap - 3) < .05 &&
+      Math.abs(row.lastLength - 31) < .05), (dark ? "深色" : "浅色") + "短距离、长斜线、横线和自环末段沿边法线直入，端点停在边框外");
+    check(plain.every(row => row.width === 7 && row.height === 7 && row.units === "strokeWidth" && row.refX === 7 && row.refY === 3.5),
+      (dark ? "深色" : "浅色") + "marker保持原7×7与strokeWidth单位，轴心和尖端引用点准确");
+    await page.screenshot({ path: screenshots + "/edge-axis-" + (dark ? "dark" : "light") + "-unselected.png", fullPage: true });
+    await page.locator('[data-edge-hit="axis-long"]').focus(); await page.keyboard.press("Enter");
+    const focused = await measure(), arrow = focused.find(row => row.id === "axis-long");
+    check(arrow.straight && arrow.stroke === 3.5 && arrow.stroke * arrow.width < 31 && arrow.dash !== "none" &&
+      await page.locator(".graph-node.edge-endpoint").count() === 2 &&
+      await page.locator('[data-edge-hit="axis-long"]').evaluate(node => getComputedStyle(node).outlineStyle === "none"),
+      (dark ? "深色" : "浅色") + "键盘选边保留加粗、虚线和端点高亮，尾部中心直入且没有外接矩形");
+    await page.screenshot({ path: screenshots + "/edge-axis-" + (dark ? "dark" : "light") + "-selected.png", fullPage: true });
+    const tip = await page.locator('[data-edge-id="axis-long"]').evaluate(path => {
+      const p = path.getPointAtLength(path.getTotalLength()), point = new DOMPoint(p.x, p.y).matrixTransform(path.getScreenCTM());
+      return { x: point.x, y: point.y };
+    });
+    await page.screenshot({ path: screenshots + "/edge-axis-" + (dark ? "dark" : "light") + "-tip.png",
+      clip: { x: Math.max(0, Math.min(1160, tip.x - 100)), y: Math.max(0, Math.min(660, tip.y - 180)), width: 200, height: 240 } });
+    results.push({ dark, plain, focused });
+  }
+  check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "open-source")),
+    "选边高亮和箭头检查没有触发编辑器跳转");
+  await writeFile(screenshots + "/edge-axis-measurements.json", JSON.stringify(results, null, 2));
+}
+
 /** 本轮仅验证 Agent 交接接收、错误保留与地址配置；可用同一夹具单独运行。 */
 async function verifyAgentResultFlow(page) {
   await page.locator('[data-inspector="analysis"]').click();
@@ -377,7 +617,7 @@ async function verifyApiPermissions(page) {
   check((await restored.textContent()).includes("等待网络授权") && (await restored.textContent()).includes("尚未发送到模型") &&
     !(await restored.textContent()).includes("fixture-permission-fingerprint") &&
     await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message =>
-      ["ai-request", "open-plugin-permissions", "show-api-authorization-notice", "continue-api-request"].includes(message.type))),
+      ["ai-request", "open-plugin-permissions", "show-api-authorization-notice", "open-authorization-actions", "open-notification-center", "continue-api-request", "authorize-api-request"].includes(message.type))),
     "首次 ready 恢复等待授权卡片时明确尚未发送，不展示指纹，也不自动授权或重发");
   await page.locator("#ai-settings").click();
   check((await page.locator("#api-config").textContent()).includes("API 地址（基础地址或完整端点）") &&
@@ -393,13 +633,47 @@ async function verifyApiPermissions(page) {
   await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
   check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.endpoint === "https://api.deepseek.com"),
     "基础地址可原样提交配置，由后端统一规范化端点");
-  await restored.getByRole("button", { name: "显示授权通知", exact: true }).click();
+  check((await restored.locator(".authorization-help").textContent()).includes("Atlas：授权并继续 AI 解读"),
+    "等待卡始终提供 IDE 动作搜索命令名，不依赖原生通知是否可见");
+  check(await restored.getByRole("button").count() === 4 &&
+    await restored.getByRole("button", { name: "显示授权通知", exact: true }).count() === 0,
+    "打开授权入口替换旧通知按钮，卡片保持四个明确动作");
+  await restored.getByRole("button", { name: "打开授权入口", exact: true }).click();
+  await includes(page, "toast-region", "已请求打开 IDE 动作搜索");
+  check(await page.evaluate(() => window.__ATLAS_TEST__.authorizationActionRequests === 1 &&
+    window.__ATLAS_TEST__.messages.some(message => message.type === "open-authorization-actions" &&
+      message.payload.requestId === "fixture-restored-permission" && message.payload.projectId === "ui-test-project")) &&
+    (await page.locator("#toast-region").textContent()).includes("Atlas：授权并继续 AI 解读"),
+    "授权入口发送绑定本项目等待请求的界面操作，回执只说明已请求");
+  await page.evaluate(() => { window.__ATLAS_TEST__.authorizationActionsError = true; });
+  await restored.getByRole("button", { name: "打开授权入口", exact: true }).click();
+  await includes(page, "banner", "AUTHORIZATION_ACTIONS_UNAVAILABLE");
+  check((await restored.locator(".authorization-help").textContent()).includes("Atlas：授权并继续 AI 解读") &&
+    await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.requests[0].status === "pending") &&
+    await restored.getByRole("button", { name: "打开授权入口", exact: true }).isEnabled(),
+    "原生入口失败保留完整手动指引和等待状态，可重试而不发送模型");
+  await page.locator("#banner-dismiss").click();
+  await restored.getByRole("button", { name: "通知中心", exact: true }).click();
+  await includes(page, "toast-region", "已请求切换 IDE 通知中心");
+  check(await page.evaluate(() => window.__ATLAS_TEST__.notificationCenterRequests === 1 &&
+    window.__ATLAS_TEST__.state.workspace.requests[0].status === "pending" &&
+    !window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request")),
+    "通知中心按钮只请求界面切换，不宣告已打开，也不续发模型请求");
+  await page.evaluate(() => { window.__ATLAS_TEST__.notificationCenterError = true; });
+  await restored.getByRole("button", { name: "通知中心", exact: true }).click();
+  await includes(page, "banner", "NOTIFICATION_CENTER_UNAVAILABLE");
+  check((await restored.locator(".authorization-help").textContent()).includes("Atlas：授权并继续 AI 解读") &&
+    (await restored.textContent()).includes("等待网络授权") &&
+    await restored.getByRole("button", { name: "通知中心", exact: true }).isEnabled(),
+    "通知中心失败不隐藏动作搜索指引、不改变等待请求，也不锁死重试入口");
+  await page.screenshot({ path: screenshots + "/api-notification-fallback-light.png", fullPage: true });
+  await page.locator("#banner-dismiss").click();
   await restored.getByRole("button", { name: "插件权限", exact: true }).click();
-  check(await page.evaluate(() => window.__ATLAS_TEST__.permissionNotices === 1 && window.__ATLAS_TEST__.permissionOpens === 2 &&
+  check(await page.evaluate(() => window.__ATLAS_TEST__.authorizationActionRequests === 2 && window.__ATLAS_TEST__.permissionNotices === 0 && window.__ATLAS_TEST__.permissionOpens === 2 &&
     window.__ATLAS_TEST__.state.workspace.requests[0].status === "pending" &&
     !window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request")) &&
     (await restored.textContent()).includes("尚未发送到模型"),
-    "等待卡片只重显原生授权通知或打开权限页，点击这些按钮不启动任务");
+    "等待卡片只打开原生授权入口或权限页，点击这些按钮不启动任务");
   await restored.getByRole("button", { name: "取消请求", exact: true }).click();
   await includes(page, "toast-region", "已取消尚未发送的 API 请求");
   await page.evaluate(() => {
@@ -409,7 +683,7 @@ async function verifyApiPermissions(page) {
     memory.emit({ type: "progress", data: { projectId: request.projectId, snapshotId: request.graphSnapshotId, request } });
   });
   check((await restored.textContent()).includes("已停止接收") &&
-    await restored.getByRole("button", { name: "显示授权通知", exact: true }).count() === 0 &&
+    await restored.getByRole("button", { name: "打开授权入口", exact: true }).count() === 0 &&
     !(await restored.textContent()).includes("尚未发送到模型"),
     "取消等待授权请求后恢复状态或迟到进度都不复活授权入口");
   await page.evaluate(() => { window.__ATLAS_TEST__.requireApiAuthorization = true; });
@@ -440,7 +714,7 @@ async function verifyApiPermissions(page) {
   }, request.id);
   check((await card.textContent()).includes("正在生成") &&
     (await card.textContent()).includes("合成进度") &&
-    await card.getByRole("button", { name: "显示授权通知", exact: true }).count() === 0,
+    await card.getByRole("button", { name: "打开授权入口", exact: true }).count() === 0,
     "原生授权后的宿主 streaming 更新沿用同一请求，移除等待授权入口");
   await page.evaluate(id => {
     const memory = window.__ATLAS_TEST__, request = memory.state.workspace.requests.find(request => request.id === id);
@@ -455,12 +729,12 @@ async function verifyApiPermissions(page) {
   }, request.id);
   check((await card.textContent()).includes("已回写") &&
     await page.locator("#analysis-list strong").filter({ hasText: "合成结果" }).count() === 1 &&
-    await card.getByRole("button", { name: "显示授权通知", exact: true }).count() === 0,
+    await card.getByRole("button", { name: "打开授权入口", exact: true }).count() === 0,
     "同一授权请求的完成状态和 Markdown 预览继续正常显示");
   check(await page.evaluate(() => {
     const messages = window.__ATLAS_TEST__.messages;
     return messages.filter(message => message.type === "ai-request").length === 1 &&
-      !messages.some(message => ["continue-api-request", "execute-command"].includes(message.type));
+      !messages.some(message => ["continue-api-request", "authorize-api-request", "execute-command"].includes(message.type));
   }), "前端只发送一次明确发起的 AI 请求，从不伪装原生通知继续命令");
 }
 
@@ -490,8 +764,8 @@ async function verifyCanvasPanel(page) {
   await page.locator("#format-map").click(); await settle();
   check(await page.locator("#inspector-pin").getAttribute("aria-pressed") === "false" &&
     await page.locator(".inspector-header #open-source").count() === 0 &&
-    await page.locator(".source-toolbar #open-source").count() === 1,
-    "阅读栏默认未固定，头部使用固定图标，原打开源码动作保留在源码工具条");
+    await page.locator(".source-toolbar #open-source").count() === 0,
+    "阅读栏默认未固定，头部使用固定图标，源码跳转集中到节点菜单");
   await page.locator('[data-inspector="notes"]').click();
   await page.locator("#related-notes .related-note").filter({ hasText: "A 的已有笔记" }).click();
   await page.locator("#note-title").fill("面板开合测试草稿");
@@ -775,8 +1049,9 @@ async function verifyRealEntry(page) {
     report.visibleNodes < report.totalNodes && report.breadcrumbs.includes("关系"),
     "真实源码状态经 ready 回放显示所选起点的局部关系，节点与边均能追溯到后端完整图");
   check(report.visibleCalls > 0, "真实源码局部图实际绘出函数调用边，不只有文件包含关系");
-  check(await page.locator("#open-source").isEnabled(), "真实独立 crate 的项目内文件允许请求编辑器定位");
-  await page.locator("#open-source").click();
+  const sourceAction = await nodeMenu(page, "graph", initial.nodeId);
+  check(await sourceAction.isEnabled(), "真实独立 crate 的项目内文件允许从节点菜单请求编辑器定位");
+  await sourceAction.click();
   check(await page.evaluate(initial => window.__ATLAS_TEST__.messages.some(message => message.type === "open-source" &&
     message.payload.nodeId === initial.nodeId && message.payload.projectId === initial.projectId &&
     message.payload.expectedSnapshotId === initial.snapshotId), initial),
@@ -1602,10 +1877,10 @@ try {
   await empty.screenshot({ path: screenshots + "/empty.png", fullPage: true });
   await empty.close();
 
-  const page = await createPage();
+  const page = await createPage(process.env.ATLAS_UI_ONLY === "edge-alignment" ? { deviceScaleFactor: 2 } : {});
   await page.addInitScript(fixture => {
     const memory = {
-      state: fixture, initialFileFocus: structuredClone(fixture.pendingFileFocus || null), permissionOpens: 0, permissionNotices: 0, messages: [], callbacks: [], holdNote: false, holdSelect: false, pendingNotes: [], pendingSelect: [],
+      state: fixture, initialFileFocus: structuredClone(fixture.pendingFileFocus || null), permissionOpens: 0, permissionNotices: 0, notificationCenterRequests: 0, notificationCenterError: false, authorizationActionRequests: 0, authorizationActionsError: false, messages: [], callbacks: [], holdNote: false, holdSelect: false, pendingNotes: [], pendingSelect: [],
       failNext: null, staleNext: null, stalePreviewNext: false, windowError: null, resultFiles: {}, nextResultCheck: null, exports: [], imported: [], secretSet: false, dialogs: 0, transfers: new Map()
     };
     const copy = value => structuredClone(value);
@@ -1732,7 +2007,24 @@ try {
               message: payload.mode === "window" ? "已请求宿主打开独立窗口。" : "已请求宿主停靠窗口。" });
             break;
           case "open-plugin-permissions": memory.permissionOpens++; respond(message, { status: "requested" }); break;
-          case "show-api-authorization-notice": memory.permissionNotices++; respond(message, { status: "requested" }); break;
+          case "show-api-authorization-notice":
+            memory.permissionNotices++;
+            respond(message, { status: "submitted", visibility: "unknown", requestId: payload.requestId,
+              projectId: payload.projectId, authorizationCommand: "Atlas：授权并继续 AI 解读" }); break;
+          case "open-authorization-actions":
+            memory.authorizationActionRequests++;
+            if (memory.authorizationActionsError) queueMicrotask(() => emit({ requestId: message.requestId,
+              type: message.type, ok: false, error: { code: "AUTHORIZATION_ACTIONS_UNAVAILABLE",
+                message: "无法打开 IDE 动作搜索；请手动运行“Atlas：授权并继续 AI 解读”。" } }));
+            else respond(message, { status: "requested", authorizationCommand: "Atlas：授权并继续 AI 解读",
+              requestId: payload.requestId, projectId: payload.projectId });
+            break;
+          case "open-notification-center":
+            memory.notificationCenterRequests++;
+            if (memory.notificationCenterError) queueMicrotask(() => emit({ requestId: message.requestId,
+              type: message.type, ok: false, error: { code: "NOTIFICATION_CENTER_UNAVAILABLE", message: "当前宿主没有提供通知中心入口。" } }));
+            else respond(message, { status: "requested", mayToggle: true, projectId: payload.projectId });
+            break;
           case "ai-request": {
             const request = { id: "fixture-ai-" + memory.state.workspace.requests.length, projectId: memory.state.workspace.config.projectId,
               kind: payload.kind, question: payload.question, graphSnapshotId: memory.state.graph.snapshotId,
@@ -1781,17 +2073,22 @@ try {
     };
   }, process.env.ATLAS_UI_ONLY === "real-entry" ? JSON.parse(await readFile(process.env.ATLAS_UI_STATE, "utf8")) :
     process.env.ATLAS_UI_ONLY?.startsWith("compact-") ? makeCompactLayoutFixture() :
+    process.env.ATLAS_UI_ONLY === "edge-alignment" ? makeEdgeAlignmentFixture() :
     process.env.ATLAS_UI_ONLY === "api-permissions" ? makeApiPermissionFixture() :
     process.env.ATLAS_UI_ONLY === "path-focus" ? makePathFocusFixture() :
     ["focus-notes", "canvas-panel"].includes(process.env.ATLAS_UI_ONLY) ? makeFocusNotesFixture() :
     process.env.ATLAS_UI_ONLY === "file-command" ? makeFileCommandFixture() :
-    process.env.ATLAS_UI_ONLY === "file-focus" ? makeFileFocusFixture() : makeFixture());
+    ["file-focus", "node-menu"].includes(process.env.ATLAS_UI_ONLY) ? makeFileFocusFixture() : makeFixture());
   await page.goto(origin);
   if (process.env.ATLAS_UI_ONLY === "real-entry") {
     await page.waitForFunction(() => document.getElementById("project-name").textContent === window.__ATLAS_TEST__.state.graph.project.name);
   } else await includes(page, "project-name", "atlas-ui-fixture");
   if (process.env.ATLAS_UI_ONLY === "real-entry") {
     await verifyRealEntry(page);
+  } else if (process.env.ATLAS_UI_ONLY === "edge-alignment") {
+    await verifyEdgeAlignment(page);
+  } else if (process.env.ATLAS_UI_ONLY === "node-menu") {
+    await verifyNodeMenu(page);
   } else if (process.env.ATLAS_UI_ONLY === "markdown") {
     await verifyMarkdownPreview(page);
   } else if (process.env.ATLAS_UI_ONLY === "api-permissions") {
@@ -1949,10 +2246,13 @@ try {
       const matrix = group.transform.baseVal.consolidate().matrix;
       return { x: matrix.e, y: matrix.f, width: 220, height: 66 };
     };
-    const onBoundary = (point, bounds) => point.x >= bounds.x - .1 && point.x <= bounds.x + bounds.width + .1 &&
-      point.y >= bounds.y - .1 && point.y <= bounds.y + bounds.height + .1 &&
-      Math.min(Math.abs(point.x - bounds.x), Math.abs(point.x - bounds.x - bounds.width),
-        Math.abs(point.y - bounds.y), Math.abs(point.y - bounds.y - bounds.height)) < .2;
+    const onBoundary = (point, bounds) => {
+      const horizontal = point.y >= bounds.y && point.y <= bounds.y + bounds.height &&
+        Math.min(Math.abs(point.x - bounds.x + 3), Math.abs(point.x - bounds.x - bounds.width - 3)) < .2;
+      const vertical = point.x >= bounds.x && point.x <= bounds.x + bounds.width &&
+        Math.min(Math.abs(point.y - bounds.y + 3), Math.abs(point.y - bounds.y - bounds.height - 3)) < .2;
+      return horizontal || vertical;
+    };
     const structure = document.querySelector('[data-edge-id="contains-build"]');
     return { directed: onBoundary(path.getPointAtLength(0), box("build")) &&
       onBoundary(path.getPointAtLength(path.getTotalLength()), box("write")),
@@ -2067,15 +2367,15 @@ try {
     return point;
   };
   const listNavigation = await page.evaluate(() => window.__ATLAS_TEST__.messages.filter(message =>
-    ["select-node", "open-source"].includes(message.type) && message.payload.nodeId === "build").slice(-2));
-  check(listNavigation.map(message => message.type).join(",") === "select-node,open-source" &&
+    ["select-node", "open-source"].includes(message.type) && message.payload.nodeId === "build").slice(-1));
+  check(listNavigation.map(message => message.type).join(",") === "select-node" &&
     listNavigation.every(message => message.payload.projectId === "ui-test-project" &&
-      message.payload.expectedSnapshotId === "snapshot-dependencies"), "节点列表单击同时选择并定位工作区源码，身份与快照一致");
+      message.payload.expectedSnapshotId === "snapshot-dependencies"), "节点列表单击只读取工作区源码预览，身份与快照一致");
   const beforeClick = await navigationCounts();
   await page.locator('.graph-node[data-node-id="build"] .node-box').click();
   const afterClick = await navigationCounts();
-  check(afterClick.select === beforeClick.select + 1 && afterClick.open === beforeClick.open + 1,
-    "图节点普通单击只触发一次选择与源码定位");
+  check(afterClick.select <= beforeClick.select + 1 && afterClick.open === beforeClick.open,
+    "图节点普通单击只选择和读取预览，不触发源码跳转");
   const beforeDrag = await nodePosition("build"), dragView = await transform(), navBeforeDrag = await navigationCounts();
   const edgeBeforeDrag = await page.locator('[data-edge-id="contains-build"]').getAttribute("d");
   const dragPoint = await beginPointer("build");
@@ -2101,7 +2401,7 @@ try {
   await page.mouse.move(smallPoint.x + 2, smallPoint.y + 2); await page.mouse.up();
   const smallAfter = await nodePosition("build"), smallAfterNav = await navigationCounts();
   check(smallAfter.x === smallBefore.x && smallAfter.y === smallBefore.y &&
-    smallAfterNav.open === smallNav.open + 1 && smallAfterNav.select === smallNav.select + 1,
+    smallAfterNav.open === smallNav.open && smallAfterNav.select <= smallNav.select + 1,
     "轻微抖动仍视为单击，不生成手工位移");
 
   const canvasBefore = await transform(), nodeBeforePan = await nodePosition("build"), canvasNav = await navigationCounts();
@@ -2143,15 +2443,19 @@ try {
   check(expandAfter.open === expandNav.open && expandAfter.select === expandNav.select, "图内展开按钮不误触选择与源码导航");
   const noSourceNav = await navigationCounts();
   await page.locator('.graph-node[data-node-id="root"] .node-box').click();
-  check((await navigationCounts()).open === noSourceNav.open && await page.locator("#open-source").isDisabled(),
+  const missingSourceAction = await nodeMenu(page, "graph", "root");
+  check((await navigationCounts()).open === noSourceNav.open && await missingSourceAction.isDisabled(),
     "无源码节点仅选中预览，不发送失败导航请求");
+  await page.keyboard.press("Escape");
   await page.locator("#node-search").fill("test_log::emit");
   await page.locator(".node-select").filter({ hasText: "emit" }).waitFor();
   const externalNav = await navigationCounts();
   await page.locator(".node-select").filter({ hasText: "emit" }).click();
   await includes(page, "source-notice", "外部依赖");
-  check((await navigationCounts()).open === externalNav.open && await page.locator("#open-source").isDisabled(),
+  const externalSourceAction = await nodeMenu(page, "navigation", "dep-fn");
+  check((await navigationCounts()).open === externalNav.open && await externalSourceAction.isDisabled(),
     "外部受限节点保持Atlas预览并明确原生跳转边界");
+  await page.keyboard.press("Escape");
   await page.locator("#node-search").fill("build");
   await page.locator(".node-select").filter({ hasText: "build" }).waitFor();
   await page.locator(".node-select").filter({ hasText: "build" }).click();

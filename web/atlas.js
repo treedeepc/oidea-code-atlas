@@ -2,7 +2,7 @@ import {
   NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, snapshot,
   normalizeWorkspace, normalizeGraph, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent,
-  visibleGraph, layoutGraph, shortestPath, findNode, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
+  visibleGraph, layoutGraph, routeGraphEdge, shortestPath, findNode, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
@@ -22,7 +22,7 @@ let graphIndex = indexGraph(null);
 const ui = {
   tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true,
   direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
-  layout: null, visible: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
+  layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), initialProject: null, commandSelection: null,
   viewDirty: false, settingsDirty: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, bannerOwner: null
@@ -250,7 +250,7 @@ async function receive(raw) {
     case "ai-request":
       if (data.request) mergeRequest(data.request);
       if (data.analysis) mergeAnalysis(data.analysis);
-      toast(data.delivery === "permission-required" ? "等待网络授权，尚未发送模型请求。请在 IDE 通知中点击“授权并继续”。" :
+      toast(data.delivery === "permission-required" ? "等待网络授权，尚未发送模型请求。请点击“打开授权入口”，再在 IDE 动作搜索运行“Atlas：授权并继续 AI 解读”。" :
         data.delivery === "host-prefill" ? "已将代码和问题带入 IDE Agent，请在 IDE 中确认后发送。分析结果回写后会显示在 Atlas。" :
           "AI 请求已提交，结果会绑定本次源码快照。");
       renderAnalysis();
@@ -267,8 +267,14 @@ async function receive(raw) {
       break;
     case "show-api-authorization-notice":
       if (data.request) mergeRequest(data.request);
-      toast("已请求显示 IDE 授权通知。请在通知中点击“授权并继续”。");
+      toast("通知请求已提交。未看到通知时，请在 IDE 动作搜索运行“Atlas：授权并继续 AI 解读”。");
       renderAnalysis();
+      break;
+    case "open-authorization-actions":
+      toast("已请求打开 IDE 动作搜索。请运行“Atlas：授权并继续 AI 解读”完成授权。");
+      break;
+    case "open-notification-center":
+      toast("已请求切换 IDE 通知中心。未看到授权通知时，请在 IDE 动作搜索运行“Atlas：授权并继续 AI 解读”。");
       break;
     case "open-plugin-permissions":
       toast("已请求打开插件权限。");
@@ -278,7 +284,7 @@ async function receive(raw) {
       else toast("宿主未返回导出内容；请检查默认导出目录。", "error");
       break;
     case "open-source":
-      if (!entry?.automatic) toast("已请求在宿主编辑器中打开源码。");
+      toast("已请求在宿主编辑器中打开源码。");
       break;
     case "set-window-mode":
       // requested 只代表宿主接受命令；原生窗口创建/回退由宿主负责，前端不伪造当前模式。
@@ -431,7 +437,7 @@ function acceptState(data, entry) {
     if (ui.bannerOwner === "stale-source") showBanner("");
     const retry = recovery.cause === "ai-request" ? "请再次发起解读。" :
       ["save-note", "save-reading", "migrate-note"].includes(recovery.cause) ? "请核对版本后再次保存；草稿已保留。" :
-      recovery.cause === "open-source" ? "如需在编辑器打开，请再次点击节点。" : "当前节点预览正在重新读取。";
+      recovery.cause === "open-source" ? "如需在编辑器打开，请右键节点，选择「跳转 Source」。" : "当前节点预览正在重新读取。";
     toast("地图已更新。" + retry);
   }
   if (state.status === "stale") {
@@ -627,9 +633,10 @@ function renderStatus() {
     const request = state.workspace.requests.find(item => item.id === control.dataset.requestId);
     const action = control.dataset.aiTaskAction;
     const allowed = action === "cancel" ? ACTIVE_REQUESTS.has(request?.status) :
-      ["authorization", "permissions"].includes(action) ? awaitingApiAuthorization(request) : request?.status === "handed-off";
+      ["authorization", "notifications", "permissions"].includes(action) ? awaitingApiAuthorization(request) : request?.status === "handed-off";
     control.disabled = !connected || !allowed || aiTaskBusy(control.dataset.requestId) ||
-      action === "permissions" && isBusy("open-plugin-permissions");
+      action === "permissions" && isBusy("open-plugin-permissions") ||
+      action === "notifications" && isBusy("open-notification-center");
   }
   const resultRequest = aiResultRequest();
   $("confirm-ai-result").disabled = !connected || !resultRequest || resultRequest.status !== "handed-off" ||
@@ -697,6 +704,7 @@ function graphOptions() {
   return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction, scopeMode: ui.scopeMode, analysisScope: ui.analysisScope };
 }
 function renderMap() {
+  closeNodeMenu();
   ui.cancelGraphDrag?.();
   $("node-search").value = view.query;
   $("kind-filter").value = ui.kind;
@@ -780,8 +788,10 @@ function renderNodeList() {
         toggle.setAttribute("aria-label", (expanded ? "折叠 " : "展开 ") + node.name);
         toggle.setAttribute("aria-expanded", String(expanded));
       } else { toggle.setAttribute("aria-hidden", "true"); toggle.tabIndex = -1; }
-      const select = button("", "node-select", () => selectNode(node.id, false, true),
+      const select = button("", "node-select", () => selectNode(node.id),
         [node.qualifiedName, typeLabel, detail].filter(Boolean).join("\n"));
+      select.setAttribute("aria-haspopup", "menu");
+      select.setAttribute("aria-controls", "node-context-menu");
       if (node.id === view.selectedNode) select.setAttribute("aria-current", "true");
       const content = element("span", "node-copy"), title = element("span", "node-title");
       title.append(element("span", "node-label", node.name), element("span", "node-type", typeLabel));
@@ -846,33 +856,10 @@ function renderSvgGeometry() {
     // 两端函数/方法已显示时，真实 calls 默认保留（包括跨文件）；其它远端关系按选择展开。
     if (!edgeVisibleByDefault(edge, graphIndex, { allEdges: ui.allEdges, nodeCount: ui.visible.nodes.length,
       selectedNode: view.selectedNode, path: view.path }) && edge.id !== ui.selectedEdgeId) continue;
+    // 几何模块保证末段沿箭头轴心直入；实际路径与宽点击带共用同一条线。
+    const route = routeGraphEdge(edge, positions);
+    if (!route) continue;
     ui.drawnEdges++;
-    let route;
-    if (edge.from === edge.to) {
-      // 递归调用绕节点外侧绘制，起点和箭头仍分别落在调用者/被调者边界。
-      route = "M" + (a.x + a.width - 36) + " " + a.y + " C" + (a.x + a.width - 36) + " " + (a.y - 42) +
-        " " + (a.x + a.width + 44) + " " + (a.y - 42) + " " + (a.x + a.width + 44) + " " + (a.y + a.height / 2) +
-        " L" + (a.x + a.width) + " " + (a.y + a.height / 2);
-    } else if (Math.abs(a.y - b.y) < a.height) {
-      const right = b.x >= a.x;
-      const startX = a.x + (right ? a.width : 0), endX = b.x + (right ? 0 : b.width);
-      const centerY = a.y + a.height / 2, bend = (startX + endX) / 2;
-      const blocked = [...positions].some(([id, box]) => id !== edge.from && id !== edge.to &&
-        box.x < Math.max(startX, endX) && box.x + box.width > Math.min(startX, endX) &&
-        box.y <= centerY && box.y + box.height >= centerY);
-      if (blocked) {
-        // 同排跨节点关系走上方通道，避免连线和点击带被中间卡片遮住。
-        const lane = Math.min(a.y, b.y) - 28, from = a.x + a.width / 2, to = b.x + b.width / 2;
-        route = "M" + from + " " + a.y + " C" + from + " " + lane + " " + from + " " + lane + " " + (from + (right ? 24 : -24)) + " " + lane +
-          " L" + (to + (right ? -24 : 24)) + " " + lane + " Q" + to + " " + lane + " " + to + " " + b.y;
-      } else route = "M" + startX + " " + centerY + " C" + bend + " " + centerY + " " + bend + " " +
-        (b.y + b.height / 2) + " " + endX + " " + (b.y + b.height / 2);
-    } else {
-      const down = b.y > a.y, startX = a.x + a.width / 2, endX = b.x + b.width / 2;
-      const startY = a.y + (down ? a.height : 0), endY = b.y + (down ? 0 : b.height);
-      const bend = (startY + endY) / 2;
-      route = "M" + startX + " " + startY + " C" + startX + " " + bend + " " + endX + " " + bend + " " + endX + " " + endY;
-    }
     const relationStyle = edge.kind === "contains" ? "structure" : edge.kind === "calls" ? "call" :
       text(edge.kind).endsWith("dependency") ? "dependency" : "reference";
     const classes = ["graph-edge", "edge-" + relationStyle, edge.projected ? "projected" : "",
@@ -911,8 +898,9 @@ function renderSvg() {
       (node.external ? " external" : "") + (view.path.includes(node.id) ? " in-path" : "") +
       (endpoints.has(node.id) ? " edge-endpoint" : edge ? " relationship-dimmed" : "");
     const group = svgElement("g", { class: className, "data-node-id": node.id, "data-node-kind": node.kind, transform: "translate(" + p.x + " " + p.y + ")",
-      tabindex: "0", role: "button", "aria-label": label(node.kind) + " " + node.qualifiedName +
-        (node.external ? "，外部依赖，仅预览" : "") + (node.id === view.selectedNode ? "，已选择" : "") + "；可拖动；Enter 选择，空格展开" });
+      tabindex: "0", role: "button", "aria-haspopup": "menu", "aria-controls": "node-context-menu",
+      "aria-label": label(node.kind) + " " + node.qualifiedName +
+        (node.external ? "，外部依赖，仅预览" : "") + (node.id === view.selectedNode ? "，已选择" : "") + "；可拖动；Enter 选择，空格展开，右键或 Shift+F10 打开节点菜单" });
     // 类型文字与左侧导航共用语义颜色，版本和来源说明仍保留次级文字层级。
     const meta = svgElement("text", { class: "node-meta", x: 14, y: 47 });
     meta.append(svgElement("tspan", { class: "node-type" }, label(node.kind)),
@@ -940,11 +928,11 @@ function renderSvg() {
     }
     // 指针点击由统一手势状态机确认；辅助技术的无指针 click 仍可使用等价入口。
     group.addEventListener("click", event => {
-      if (event.detail === 0 && !event.target.closest(".node-expand")) selectNode(node.id, false, true);
+      if (event.detail === 0 && !event.target.closest(".node-expand")) selectNode(node.id);
     });
     group.addEventListener("keydown", event => {
       if (event.target !== group) return;
-      if (event.key === "Enter") { event.preventDefault(); selectNode(node.id, false, true); }
+      if (event.key === "Enter") { event.preventDefault(); selectNode(node.id); }
       if (event.key === " ") { event.preventDefault(); toggleExpansion(node.id); }
     });
     ui.graphNodes.set(node.id, group);
@@ -953,6 +941,7 @@ function renderSvg() {
   $("graph-nodes").replaceChildren(nodes);
 }
 function applyTransform() {
+  closeNodeMenu();
   $("graph-transform").setAttribute("transform", "translate(" + view.panX + " " + view.panY + ") scale(" + view.zoom + ")");
   $("zoom-label").textContent = view.zoom < .01 ? "<1%" : Math.round(view.zoom * 100) + "%";
 }
@@ -1083,7 +1072,100 @@ function formatMap() {
   markViewDirty(); renderMap(); fitGraph();
   toast("已恢复自动布局并适应画布。阅读上下文保持不变，保存视图后会记录此布局。");
 }
-function selectNode(id, reveal = false, navigate = false) {
+// 菜单保存右键目标与来源上下文，不借用之后可能变化的阅读选中项。
+function closeNodeMenu(restoreFocus = false) {
+  const previous = ui.nodeMenu;
+  ui.nodeMenu = null;
+  $("node-context-menu").hidden = true;
+  if (!restoreFocus || !previous) return;
+  const target = previous.surface === "graph" ? ui.graphNodes.get(previous.nodeId) :
+    [...$("node-list").querySelectorAll(".node-item")].find(row => row.dataset.nodeId === previous.nodeId)?.querySelector(".node-select");
+  (target?.isConnected ? target : $(previous.surface === "graph" ? "graph-viewport" : "node-list")).focus({ preventScroll: true });
+}
+function openNodeMenu(event, nodeElement, surface, keyboard = false) {
+  const node = graphIndex.nodes.get(nodeElement.dataset.nodeId);
+  if (!node) return;
+  event.preventDefault(); event.stopPropagation();
+  ui.cancelGraphDrag?.();
+  closeNodeMenu();
+  const menu = $("node-context-menu"), action = $("node-context-source");
+  const trigger = surface === "graph" ? nodeElement : nodeElement.querySelector(".node-select");
+  const anchor = trigger.getBoundingClientRect();
+  const frame = $(surface === "graph" ? "graph-viewport" : "node-list").getBoundingClientRect();
+  const left = Math.max(0, frame.left) + 6, top = Math.max(0, frame.top) + 6;
+  const right = Math.min(window.innerWidth, frame.right) - 6, bottom = Math.min(window.innerHeight, frame.bottom) - 6;
+  ui.nodeMenu = { nodeId: node.id, surface, projectId: currentProject(state), snapshotId: snapshot(state) };
+  action.disabled = !connected || !canOpenSource(node);
+  action.title = action.disabled ? node.external ? "外部源码仅支持 Atlas 内预览" : "此节点没有可定位的源码" : "在编辑器中定位 " + node.name;
+  menu.setAttribute("aria-label", node.name + " 的节点操作");
+  menu.style.maxWidth = Math.max(1, right - left) + "px";
+  menu.style.maxHeight = Math.max(1, bottom - top) + "px";
+  menu.style.left = "0px"; menu.style.top = "0px"; menu.hidden = false;
+  const bounds = menu.getBoundingClientRect();
+  const x = keyboard ? anchor.left : event.clientX, y = keyboard ? anchor.bottom : event.clientY;
+  menu.style.left = clamp(x, left, Math.max(left, right - bounds.width)) + "px";
+  menu.style.top = clamp(y, top, Math.max(top, bottom - bounds.height)) + "px";
+  (action.disabled ? menu : action).focus({ preventScroll: true });
+}
+function setupNodeMenu() {
+  const menu = $("node-context-menu"), action = $("node-context-source");
+  let activationGuard = null;
+  action.prepend(icon("window"));
+  action.addEventListener("click", () => {
+    const target = ui.nodeMenu;
+    if (!target) return;
+    activationGuard = { until: performance.now() + 350, bounds: menu.getBoundingClientRect() };
+    closeNodeMenu(true);
+    // 先关菜单再发送，双击不会重复提交；项目/快照变化后旧目标也不能误跳转。
+    if (target.projectId !== currentProject(state) || target.snapshotId !== snapshot(state)) return;
+    if (connected && canOpenSource(graphIndex.nodes.get(target.nodeId))) send("open-source", { nodeId: target.nodeId });
+  });
+  for (const [id, surface, selector] of [["graph-viewport", "graph", ".graph-node"], ["node-list", "navigation", ".node-item"]]) {
+    const container = $(id);
+    container.addEventListener("contextmenu", event => {
+      const node = event.target.closest(selector);
+      if (node && container.contains(node)) openNodeMenu(event, node, surface);
+    });
+    container.addEventListener("keydown", event => {
+      if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+      const node = event.target.closest(selector);
+      if (node && container.contains(node)) openNodeMenu(event, node, surface, true);
+    });
+  }
+  // 菜单项双击的第二下不能穿透到刚露出的画布，误选节点或收起阅读面板。
+  const consumeRepeatedActivation = event => {
+    if (!activationGuard || event.button !== 0 || performance.now() > activationGuard.until) return false;
+    const r = activationGuard.bounds;
+    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
+      activationGuard = null; return false;
+    }
+    event.preventDefault(); event.stopImmediatePropagation(); return true;
+  };
+  document.addEventListener("pointerdown", event => {
+    if (consumeRepeatedActivation(event)) return;
+    if (ui.nodeMenu && !menu.contains(event.target)) closeNodeMenu();
+  }, true);
+  document.addEventListener("click", event => { if (event.detail) consumeRepeatedActivation(event); }, true);
+  document.addEventListener("focusin", event => {
+    if (ui.nodeMenu && !menu.contains(event.target)) closeNodeMenu();
+  });
+  // 捕获 Escape，避免关闭菜单的同一次按键继续退出最大化或改变地图范围。
+  document.addEventListener("keydown", event => {
+    if (!ui.nodeMenu) return;
+    if (event.key === "Escape") {
+      event.preventDefault(); event.stopPropagation(); closeNodeMenu(true);
+    } else if (event.key === "Tab") closeNodeMenu(true);
+    else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      event.preventDefault(); event.stopPropagation();
+      (action.disabled ? menu : action).focus({ preventScroll: true });
+    }
+  }, true);
+  document.addEventListener("wheel", () => closeNodeMenu(), { capture: true, passive: true });
+  document.addEventListener("scroll", () => closeNodeMenu(), true);
+  window.addEventListener("blur", () => closeNodeMenu());
+  window.addEventListener("resize", () => closeNodeMenu());
+}
+function selectNode(id, reveal = false) {
   const node = graphIndex.nodes.get(id);
   if (!node) return;
   const changed = view.selectedNode !== id;
@@ -1108,9 +1190,8 @@ function selectNode(id, reveal = false, navigate = false) {
   }
   ui.flowIndex = view.path.indexOf(id);
   markViewDirty(); renderMap(); renderInspector();
-  if (changed || !ui.detail || navigate) loadSelection();
-  // 自动定位仅来自明确的节点点击；恢复视图、宿主同步、展开与拖动不进入此分支。
-  if (navigate && canOpenSource(node)) send("open-source", { nodeId: id }, { automatic: true });
+  // 选择只更新 Atlas 的阅读内容；源码跳转由节点菜单中的明确动作单独发起。
+  if (changed || !ui.detail) loadSelection();
   if (reveal) centerNode(id);
 }
 function loadSelection(meta = {}) {
@@ -1167,8 +1248,6 @@ function renderInspector() {
   $("inspector-title").textContent = node?.name || node?.qualifiedName || "选一个节点，开始阅读。";
   $("inspector-title").title = node?.qualifiedName || node?.name || "";
   $("inspector-kind").textContent = node ? label(node.kind) + (node.external ? " · 外部源码" : " · 项目源码") : "源码阅读";
-  $("open-source").disabled = !connected || !canOpenSource(node);
-  $("open-source").title = node?.external ? "外部源码使用 Atlas 预览；宿主原生跳转不可保证" : "在宿主编辑器中打开源码";
   const source = node?.source, anchor = $("source-anchor"), summary = $("source-anchor-summary");
   const details = $("source-anchor-details"), location = $("inspector-location");
   const identity = currentProject(state) + ":" + (node?.id || "");
@@ -1563,7 +1642,14 @@ function renderAnalysis() {
       else if (receiver?.status === "polling") item.append(element("p", "", "正在检查当前项目的结果文件。"));
       else if (request.hostAgent?.mcpAvailable === false) item.append(element("p", "", "此任务通过当前项目的结果文件回传，也可手动接收 JSON。"));
     }
-    if (needsAuthorization) item.append(element("p", "", "尚未发送到模型。请在 IDE 授权通知中点击“授权并继续”，或取消此请求。"));
+    if (needsAuthorization) {
+      item.append(element("p", "", "尚未发送到模型。完成网络授权后，此请求才会继续。"));
+      // 标准原生入口和完整命令始终留在请求卡中；入口不可用时，手动操作指引也不会消失。
+      const alternative = element("p", "authorization-help", "点击“打开授权入口”，在 IDE 动作搜索中运行 ");
+      alternative.append(element("strong", "", "Atlas：授权并继续 AI 解读"),
+        document.createTextNode("。入口不可用时，也可手动打开 IDE 动作搜索。"));
+      item.append(alternative);
+    }
     if (request.error) item.append(element("p", "", request.error));
     const stream = ui.requestStreams.get(request.id);
     if (stream && request.status === "streaming") item.append(element("p", "stream-text", stream));
@@ -1573,9 +1659,11 @@ function renderAnalysis() {
         aiTaskButton(request, "receive", "接收结果", () => openAiResult(request)));
     }
     if (needsAuthorization) {
-      // WebView 只能重显宿主通知或打开权限页；真正续发必须由用户点击原生通知动作。
-      actions.append(aiTaskButton(request, "authorization", "显示授权通知", () =>
-        send("show-api-authorization-notice", { requestId: request.id })),
+      // WebView 只请求通知/界面入口；真正续发由用户在原生通知或 IDE 动作搜索中触发。
+      const notifications = aiTaskButton(request, "notifications", "通知中心", () => send("open-notification-center"));
+      notifications.title = "打开或关闭 IDE 通知中心";
+      actions.append(aiTaskButton(request, "authorization", "打开授权入口", () =>
+        send("open-authorization-actions", { requestId: request.id })), notifications,
       aiTaskButton(request, "permissions", "插件权限", () => send("open-plugin-permissions")));
     }
     if (ACTIVE_REQUESTS.has(request.status)) actions.append(aiTaskButton(request, "cancel", needsAuthorization ? "取消请求" : "停止接收",
@@ -1606,7 +1694,7 @@ function renderAnalysis() {
 function aiTaskBusy(requestId) {
   return [...ui.pending].some(id => {
     const entry = gate.get(id);
-    return ["ai-import-result", "ai-check-result", "ai-cancel", "show-api-authorization-notice"].includes(entry?.type) && entry.payload.requestId === requestId;
+    return ["ai-import-result", "ai-check-result", "ai-cancel", "show-api-authorization-notice", "open-authorization-actions"].includes(entry?.type) && entry.payload.requestId === requestId;
   });
 }
 function aiTaskButton(request, action, title, handler) {
@@ -1872,7 +1960,6 @@ function setupEvents() {
   $("path-to-reading").addEventListener("click", () => {
     createReading(true); setTab("records"); $("reading-title").focus();
   });
-  $("open-source").addEventListener("click", () => { if (canOpenSource(selectedNode())) send("open-source", { nodeId: view.selectedNode }); });
   $("source-wrap").addEventListener("click", () => {
     const active = $("source-code").classList.toggle("wrap");
     $("source-wrap").setAttribute("aria-pressed", String(active));
@@ -1898,6 +1985,7 @@ function setupEvents() {
   });
   $("settings-form").addEventListener("submit", saveConfig);
   $("set-secret").addEventListener("click", setSecret);
+  setupNodeMenu();
   setupGraphGestures();
   setupPanelResizing();
   $("clear-edge-selection").addEventListener("click", () => selectEdge(null));
@@ -2052,7 +2140,7 @@ function setupGraphGestures() {
     if (viewport.hasPointerCapture(completed.pointer)) viewport.releasePointerCapture(completed.pointer);
     if (!cancelled && !completed.moved) {
       if (completed.nodeId) {
-        selectNode(completed.nodeId, false, true);
+        selectNode(completed.nodeId);
         ui.graphNodes.get(completed.nodeId)?.focus({ preventScroll: true });
       } else {
         selectEdge(completed.edgeId || null);
@@ -2064,7 +2152,8 @@ function setupGraphGestures() {
   ui.cancelGraphDrag = () => finishDrag(null, true);
   viewport.addEventListener("pointerdown", event => {
     suppressClickUntil = 0;
-    if (event.button !== 0 || event.isPrimary === false || drag || event.target.closest("button,.node-expand")) return;
+    // macOS 的 Ctrl + 单击会打开上下文菜单，不能先进入左键拖动/选择状态。
+    if (event.button !== 0 || event.ctrlKey || event.isPrimary === false || drag || event.target.closest("button,.node-expand")) return;
     const nodeElement = event.target.closest(".graph-node"), nodeId = nodeElement?.dataset.nodeId;
     const edgeElement = event.target.closest(".graph-edge-hit"), edgeId = edgeElement?.dataset.edgeHit;
     const position = nodeId ? ui.layout?.positions.get(nodeId) : null;

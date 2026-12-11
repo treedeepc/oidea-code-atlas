@@ -1076,6 +1076,10 @@ impl AtlasBridge {
                 project,
                 required(payload, "requestId")?,
             ),
+            "open-authorization-actions" => {
+                self.open_authorization_actions(session, project, required(payload, "requestId")?)
+            }
+            "open-notification-center" => self.open_notification_center(session),
             "ai-request" => self.ai_request(session, project, payload),
             "ai-cancel" => self.ai_cancel(session, project, required(payload, "requestId")?),
             "ai-import-result" => self.ai_import_result(session, project, payload),

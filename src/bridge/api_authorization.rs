@@ -1,12 +1,15 @@
-//! API 的逐域名授权通过宿主原生通知承接；网页消息只能显示通知，不能代替用户授权。
+//! API 授权由宿主原生命令承接。通知只是可选入口，网页只能打开宿主 UI，不能代替用户授权。
 use super::*;
-use openidea_plugin::{NotificationAction, NotificationLevel};
+use openidea_plugin::{NotificationAction, NotificationLevel, PickItem};
 
 const CONTINUE_COMMAND: &str = "continue-api-request";
+const AUTHORIZE_COMMAND: &str = "authorize-api-request";
+const AUTHORIZE_TITLE: &str = "Atlas：授权并继续 AI 解读";
+const MAX_PICK_REQUESTS: usize = 5000;
 const PERMISSIONS_COMMAND: &str = "open-plugin-permissions";
 
 impl AtlasBridge {
-    /// 原生命令携带的参数只允许一个请求标识，不接收网页拼出的配置或源码。
+    /// 原生通知仅携带请求 ID；动作搜索入口不接受参数，在本项目内选择待授权请求。
     pub fn command_with_argument(
         &mut self,
         id: &str,
@@ -17,36 +20,154 @@ impl AtlasBridge {
             host::open_permissions()?;
             return Ok(None);
         }
-        if id != CONTINUE_COMMAND {
+        if !matches!(id, CONTINUE_COMMAND | AUTHORIZE_COMMAND) {
             return self.command(id, ctx);
         }
-        let request_id = argument
-            .filter(|value| {
-                value.strip_prefix("request-").is_some_and(|suffix| {
-                    suffix.len() == 64
-                        && suffix
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                })
-            })
-            .ok_or_else(|| {
-                Error::Invalid("INVALID_REQUEST: 授权入口只接受 Atlas 请求标识".into())
-            })?;
+        let request_id = if id == CONTINUE_COMMAND {
+            Some(
+                argument
+                    .filter(|value| {
+                        value.strip_prefix("request-").is_some_and(|suffix| {
+                            suffix.len() == 64
+                                && suffix.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                        })
+                    })
+                    .ok_or_else(|| {
+                        Error::Invalid("INVALID_REQUEST: 授权入口只接受 Atlas 请求标识".into())
+                    })?,
+            )
+        } else {
+            if argument.is_some() {
+                return Err(Error::Invalid(
+                    "INVALID_REQUEST: 请从 IDE 动作搜索选择当前项目待授权的解读".into(),
+                ));
+            }
+            None
+        };
         host::reveal_view(VIEW_ID)?;
         let result = self.with_session(ctx, |this, session, project| {
-            this.continue_api_request(session, project, request_id)
+            let selected = match request_id {
+                Some(id) => Some(id.to_string()),
+                None => this.choose_api_request(session, project)?,
+            };
+            let Some(selected) = selected else {
+                return Ok(None);
+            };
+            this.continue_api_request(session, project, &selected)
+                .map(Some)
         });
         match result {
-            Ok(value) => Ok(Some(if value["delivery"] == "permission-required" {
-                "本次解读仍在等待网络授权，可在 Atlas 中打开插件权限或重新显示授权通知。".into()
+            Ok(Some(value)) => Ok(Some(if value["delivery"] == "permission-required" {
+                format!(
+                    "本次解读仍在等待网络授权。请在 Atlas 的“插件权限”中启用 net:ask，再从 IDE 动作搜索执行“{AUTHORIZE_TITLE}”。"
+                )
             } else {
                 "AI 解读已开始。".into()
             })),
+            Ok(None) => Ok(None),
             Err(error) => {
                 let _ = self.post_error(None, id, &error);
                 Err(error.into())
             }
         }
+    }
+
+    fn choose_api_request(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+    ) -> Result<Option<String>> {
+        let ids: Vec<_> = session
+            .workspace
+            .requests
+            .iter()
+            .filter(|request| request.status == "pending" && request.api_authorization.is_some())
+            .map(|request| request.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Err(BridgeError::new(
+                "NO_API_AUTHORIZATION",
+                "当前项目没有等待网络授权的 API 解读。请先在 Atlas 中发起解读；已完成或取消的请求不会重发。",
+            ));
+        }
+        if session.dirty {
+            self.refresh(session, project)?;
+        }
+        let graph = self.current_graph(session)?;
+        let mut candidates = Vec::new();
+        let mut rejected = None;
+        for id in ids {
+            let request = match self.pending_api_request(session, &id) {
+                Ok(request) if request.graph_snapshot_id == graph.snapshot_id => request,
+                Ok(_) => {
+                    rejected.get_or_insert_with(|| {
+                        BridgeError::new("STALE_SOURCE", "待授权请求的源码图已更新，请重新发起解读")
+                    });
+                    continue;
+                }
+                Err(error) => {
+                    rejected.get_or_insert(error);
+                    continue;
+                }
+            };
+            candidates.push(request);
+        }
+        if candidates.is_empty() {
+            return Err(rejected.unwrap_or_else(|| BridgeError::new(
+                "NO_API_AUTHORIZATION", "当前项目没有等待网络授权的 API 解读。请先在 Atlas 中发起解读；已完成或取消的请求不会重发。"
+            )));
+        }
+        if candidates.len() == 1 {
+            return Ok(Some(candidates.remove(0).id));
+        }
+        if candidates.len() > MAX_PICK_REQUESTS {
+            return Err(BridgeError::new(
+                "REQUEST_LIMIT",
+                "待授权请求超过原生选择器上限，请先在 Atlas 中取消不再需要的请求",
+            ));
+        }
+        // 只列元数据，不把源码摘录或完整问题塞入宿主选择器。选择后仍会复验实时源码与配置。
+        let items: Vec<_> = candidates
+            .iter()
+            .map(|request| {
+                let kind = match request.kind.as_str() {
+                    "architecture" => "架构梳理",
+                    "pattern" => "模式分析",
+                    "learn" => "随读学习",
+                    "summary" => "阅读摘要",
+                    "flow" => "静态流程讲解",
+                    _ => "源码解读",
+                };
+                let source = request
+                    .anchors
+                    .first()
+                    .map(|anchor| anchor.path.as_str())
+                    .unwrap_or("所选源码");
+                // Unicode 码点最多占 4 个 UTF-8 字节；路径最多 192 字节，
+                // 连同最长中文标题和分隔符，仍严格小于宿主标签的 256 字节上限。
+                let label = format!("{kind} · {}", source.chars().take(48).collect::<String>());
+                let suffix = request.id.strip_prefix("request-").unwrap_or(&request.id);
+                let description = format!(
+                    "{} · 请求 {}",
+                    request.created_at,
+                    suffix.chars().take(10).collect::<String>()
+                );
+                PickItem::new(&request.id, &label).description(&description)
+            })
+            .collect();
+        let selected = host::pick("选择当前项目要授权的 AI 解读", &items)?;
+        if selected
+            .as_ref()
+            .is_some_and(|id| !candidates.iter().any(|request| &request.id == id))
+        {
+            return Err(BridgeError::new(
+                "INVALID_REQUEST",
+                "选择结果不属于本次待授权请求",
+            ));
+        }
+        Ok(selected)
     }
 
     fn pending_api_request(&self, session: &Session, id: &str) -> Result<AiRequest> {
@@ -118,20 +239,16 @@ impl AtlasBridge {
         ai::request_context(graph, request).map_err(BridgeError::from)
     }
 
-    fn notify_api_authorization(
-        &self,
-        session: &Session,
-        project: &Project,
-        request: &AiRequest,
-    ) -> Result<()> {
+    fn notify_api_authorization(&self, session: &Session, request: &AiRequest) -> Result<()> {
         let endpoint = ai::normalize_endpoint(&session.workspace.config.ai.endpoint)?;
         let host_name = ai::endpoint_host(&endpoint)?;
-        // 使用绑定项目的公开通知 API；按钮是宿主原生 action，不从 WebMessage 执行 command。
-        project.notify(
+        // 绑定本次 Invocation 的窗口；Project::notify 可能投到同项目的另一个窗口。
+        // API 成功只表示提交，宿主通知设置仍可能隐藏或丢弃它，不能据此宣称已展示。
+        host::notify_with_actions(
             NotificationLevel::Info,
             "Atlas：允许连接模型服务",
             &format!(
-                "本次解读尚未发送，将连接 {host_name}。选择“授权并继续”后，由 IDE 按域名确认网络访问，再发送所选源码。\n若没有出现域名确认，请在“插件权限”中启用按域名询问网络访问（net:ask）。"
+                "本次解读尚未发送，将连接 {host_name}。选择“授权并继续”后，由 IDE 按域名确认网络访问，再发送所选源码。\n也可在 IDE 动作搜索执行“{AUTHORIZE_TITLE}”。若未启用按域名询问网络访问（net:ask），请先打开“插件权限”。"
             ),
             &[
                 NotificationAction::new("授权并继续", CONTINUE_COMMAND).argument(&request.id),
@@ -149,8 +266,41 @@ impl AtlasBridge {
     ) -> Result<Value> {
         let request = self.pending_api_request(session, id)?;
         self.api_authorization_context(session, project, &request)?;
-        self.notify_api_authorization(session, project, &request)?;
-        Ok(json!({"shown":true,"requestId":id,"projectId":session.workspace.config.project_id}))
+        self.notify_api_authorization(session, &request)?;
+        Ok(
+            json!({"status":"submitted","visibility":"unknown","requestId":id,
+            "projectId":session.workspace.config.project_id,"authorizationCommand":AUTHORIZE_TITLE}),
+        )
+    }
+
+    /// 只打开动作搜索，不传未被宿主支持的预填参数，也不代用户执行授权命令。
+    pub(super) fn open_authorization_actions(
+        &self,
+        session: &Session,
+        project: &Project,
+        id: &str,
+    ) -> Result<Value> {
+        let request = self.pending_api_request(session, id)?;
+        self.api_authorization_context(session, project, &request)?;
+        host::execute_command("navigate.findAction", None).map_err(|error| BridgeError::new(
+            "AUTHORIZATION_ACTIONS_UNAVAILABLE",
+            format!("无法打开 IDE 动作搜索：{error}。本次请求仍在等待授权；请手动打开 IDE 动作搜索并执行“{AUTHORIZE_TITLE}”。")
+        ))?;
+        Ok(
+            json!({"status":"requested","authorizationCommand":AUTHORIZE_TITLE,
+            "requestId":id,"projectId":session.workspace.config.project_id}),
+        )
+    }
+
+    /// 这是用户显式请求的切换动作，宿主可能打开、聚焦或隐藏已有通知中心。
+    pub(super) fn open_notification_center(&self, session: &Session) -> Result<Value> {
+        host::execute_command("view.notifications", None).map_err(|error| BridgeError::new(
+            "NOTIFICATION_CENTER_UNAVAILABLE",
+            format!("无法切换通知中心：{error}。本次请求仍在等待授权；也可在 IDE 动作搜索执行“{AUTHORIZE_TITLE}”。")
+        ))?;
+        Ok(
+            json!({"status":"requested","mayToggle":true,"projectId":session.workspace.config.project_id}),
+        )
     }
 
     pub(super) fn await_api_permission(
@@ -179,10 +329,9 @@ impl AtlasBridge {
         item.error = Some(message.into());
         let waiting = item.clone();
         self.commit(session, project, next, session.workspace.revision)?;
-        if show_notice && let Err(error) = self.notify_api_authorization(session, project, &waiting)
-        {
+        if show_notice && let Err(error) = self.notify_api_authorization(session, &waiting) {
             session.warnings.push(format!(
-                "授权通知暂不可用，可在请求卡片中重新显示：{}",
+                "授权通知暂不可用；可在 IDE 动作搜索执行“{AUTHORIZE_TITLE}”：{}",
                 error.message
             ));
         }
