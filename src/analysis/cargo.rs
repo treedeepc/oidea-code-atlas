@@ -1,5 +1,5 @@
 use super::{
-    Engine,
+    CargoGraphMode, Engine,
     source::{absolute_path, directory, glob_matches, join_relative, under_root},
 };
 use crate::model::{PackageIdentity, stable_id};
@@ -39,6 +39,64 @@ pub(super) struct Dependency {
 pub(super) struct Catalog {
     pub packages: Vec<Package>,
     pub dependencies: Vec<Dependency>,
+}
+
+// 包身份仍从原始清单/锁文件/metadata建立；这里只决定本次按需图的边界。
+fn input_package_owners(engine: &Engine<'_>, catalog: &Catalog) -> BTreeSet<String> {
+    let mut owners = BTreeSet::new();
+    for path in engine.files.keys().filter(|path| path.ends_with(".rs")) {
+        // 显式Cargo目标可位于包目录之外，必须先保留它的原始所属包。
+        owners.extend(
+            catalog
+                .packages
+                .iter()
+                .filter(|package| {
+                    !package.external && package.targets.iter().any(|target| &target.path == path)
+                })
+                .map(|package| package.identity.id.clone()),
+        );
+        let owner = catalog
+            .packages
+            .iter()
+            .filter(|package| !package.external)
+            .filter(|package| {
+                package.manifest.as_ref().is_some_and(|manifest| {
+                    let dir = directory(manifest);
+                    dir.is_empty() || path.starts_with(&format!("{dir}/"))
+                })
+            })
+            .max_by_key(|package| package.manifest.as_ref().map_or(0, String::len))
+            .or_else(|| catalog.packages.iter().find(|package| !package.external));
+        if let Some(owner) = owner {
+            owners.insert(owner.identity.id.clone());
+        }
+    }
+    owners
+}
+
+/// 锁文件完整文本与精确身份匹配均已完成；不把直接依赖的依赖继续扩展成整仓包图。
+pub(super) fn restrict_to_input_dependencies(engine: &mut Engine<'_>, catalog: &mut Catalog) {
+    let owners = input_package_owners(engine, catalog);
+    let mut retained = owners.clone();
+    for dependency in &catalog.dependencies {
+        if owners.contains(&dependency.from) {
+            retained.insert(dependency.to.clone());
+        }
+    }
+    catalog.dependencies.retain(|dependency| {
+        owners.contains(&dependency.from) && retained.contains(&dependency.to)
+    });
+    catalog
+        .packages
+        .retain(|package| retained.contains(&package.identity.id));
+    for package in &mut catalog.packages {
+        if !owners.contains(&package.identity.id) {
+            // 直接依赖保留真实包边界；未输入该包源码时不为其启动目标/模块扫描。
+            package.targets.clear();
+        }
+    }
+    engine.graph.coverage.truncated = true;
+    engine.limitation("on-demand-dependencies: 只展示已读源码所属包及其直接声明、解析或锁记录依赖；未展开锁文件传递依赖，缺失不证明不存在。");
 }
 
 pub(super) fn build_catalog(engine: &mut Engine<'_>) -> Result<Catalog, String> {
@@ -237,6 +295,8 @@ fn metadata_catalog(
         .iter()
         .map(|p| p.identity.id.clone())
         .collect();
+    let demand_owners = (engine.cargo_graph == CargoGraphMode::Demand)
+        .then(|| input_package_owners(engine, &catalog));
     let mut resolved = BTreeMap::<(String, String), BTreeSet<String>>::new();
     for node in metadata
         .pointer("/resolve/nodes")
@@ -245,7 +305,11 @@ fn metadata_catalog(
         .flatten()
     {
         let from = jstr(node, "id");
-        if !identities.contains(from) {
+        if !identities.contains(from)
+            || demand_owners
+                .as_ref()
+                .is_some_and(|owners| !owners.contains(from))
+        {
             continue;
         }
         if node.get("deps").and_then(Json::as_array).is_none() {
@@ -297,6 +361,12 @@ fn metadata_catalog(
     }
     for package in metadata["packages"].as_array().into_iter().flatten() {
         let from = jstr(package, "id");
+        if demand_owners
+            .as_ref()
+            .is_some_and(|owners| !owners.contains(from))
+        {
+            continue;
+        }
         for dependency in package
             .get("dependencies")
             .and_then(Json::as_array)
@@ -714,6 +784,8 @@ fn append_lock_dependencies(
     local_ids: &BTreeMap<String, String>,
     catalog: &mut Catalog,
 ) {
+    let demand_owners = (engine.cargo_graph == CargoGraphMode::Demand)
+        .then(|| input_package_owners(engine, catalog));
     for (path, lock) in locks {
         let records = lock
             .get("package")
@@ -731,7 +803,11 @@ fn append_lock_dependencies(
                 .unwrap_or_else(|| format!("lock-path-unresolved:{}:{name}", directory(path)));
             let old_id = stable_id("lock-package", &format!("{name}\0{version}\0{source}"));
             let from = local_ids.get(&old_id).unwrap_or(&old_id);
-            if !catalog.packages.iter().any(|p| &p.identity.id == from) {
+            if !catalog.packages.iter().any(|p| &p.identity.id == from)
+                || demand_owners
+                    .as_ref()
+                    .is_some_and(|owners| !owners.contains(from))
+            {
                 continue;
             }
             for raw in tstrings(record.get("dependencies")) {

@@ -201,24 +201,63 @@ pub fn request_context(graph: &Graph, request: &AiRequest) -> Result<Value, Stri
         return Err("STALE_SOURCE: 请求的图快照已过期，请重新请求".into());
     }
     let keys: BTreeSet<_> = request.anchors.iter().map(anchor_key).collect();
-    let nodes: Vec<_> = graph
-        .nodes
-        .iter()
-        .filter(|node| {
-            node.source
-                .as_ref()
-                .is_some_and(|a| keys.contains(&anchor_key(a)))
-        })
-        .take(32)
-        .collect();
+    let mut by_source: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for node in &graph.nodes {
+        if let Some(source) = &node.source {
+            let key = anchor_key(source);
+            if keys.contains(&key) {
+                by_source.entry(key).or_default().push(node);
+            }
+        }
+    }
+    // 阅读路线保留用户选定的来源顺序；同一锚点的多个构建目标仍保留真实节点身份。
+    let mut nodes = Vec::new();
+    let mut source_positions = BTreeMap::new();
+    for (position, anchor) in request.anchors.iter().enumerate() {
+        for node in by_source.remove(&anchor_key(anchor)).unwrap_or_default() {
+            if nodes.len() == 32 {
+                break;
+            }
+            source_positions.insert(node.id.as_str(), position);
+            nodes.push(node);
+        }
+    }
     if nodes.is_empty() || request.anchors.is_empty() {
         return Err("SOURCE_UNAVAILABLE: 请求没有可验证的源码锚点".into());
     }
     let ids: BTreeSet<_> = nodes.iter().map(|n| n.id.as_str()).collect();
-    let edges: Vec<_> = graph
-        .edges
-        .iter()
-        .filter(|edge| ids.contains(edge.from.as_str()) || ids.contains(edge.to.as_str()))
+    // 每对相邻来源先留一条实际 calls 证据，避免大量 contains 或重复调用占满预算。
+    // 候选仍按候选传递；无 calls 边时不把手动阅读顺序伪装为调用关系。
+    let mut route_edges: BTreeMap<usize, &GraphEdge> = BTreeMap::new();
+    for edge in &graph.edges {
+        if edge.kind != "calls" {
+            continue;
+        }
+        let (Some(&from), Some(&to)) = (
+            source_positions.get(edge.from.as_str()),
+            source_positions.get(edge.to.as_str()),
+        ) else {
+            continue;
+        };
+        if from + 1 != to {
+            continue;
+        }
+        let previous = route_edges.get(&from);
+        if previous.is_none()
+            || previous
+                .is_some_and(|old| old.confidence != "confirmed" && edge.confidence == "confirmed")
+        {
+            route_edges.insert(from, edge);
+        }
+    }
+    let prioritized_ids: BTreeSet<_> = route_edges.values().map(|edge| edge.id.as_str()).collect();
+    let edges: Vec<_> = route_edges
+        .values()
+        .copied()
+        .chain(graph.edges.iter().filter(|edge| {
+            !prioritized_ids.contains(edge.id.as_str())
+                && (ids.contains(edge.from.as_str()) || ids.contains(edge.to.as_str()))
+        }))
         .take(60)
         .map(|edge| {
             json!({
@@ -294,41 +333,61 @@ pub fn make_request(
     if node_ids.is_empty() || node_ids.len() > 32 || question.len() > 8000 {
         return Err("INVALID_REQUEST: 请选择 1–32 个节点，问题不能超过 8000 字节".into());
     }
-    let mut chosen = BTreeSet::new();
+    let by_id: BTreeMap<_, _> = graph
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut chosen = Vec::new();
+    let mut chosen_ids = BTreeSet::new();
+    // 先校验所有显式节点（即使后续来源达到预算），并按用户阅读顺序去重。
     for id in node_ids {
-        let node = graph
-            .nodes
-            .iter()
-            .find(|node| &node.id == id)
+        let node = *by_id
+            .get(id.as_str())
             .ok_or("NODE_NOT_FOUND: 选定节点不存在")?;
-        chosen.insert(node.id.clone());
-        if node.source.is_none() {
-            let mut frontier = vec![node.id.clone()];
-            for _ in 0..6 {
-                let children: Vec<_> = graph
-                    .nodes
-                    .iter()
-                    .filter(|child| {
-                        child
-                            .parent_id
-                            .as_ref()
-                            .is_some_and(|p| frontier.contains(p))
-                    })
-                    .take(32)
-                    .collect();
-                for child in &children {
-                    chosen.insert(child.id.clone());
-                }
-                frontier = children.into_iter().map(|n| n.id.clone()).collect();
-                if frontier.is_empty() || chosen.len() >= 32 {
-                    break;
+        if chosen_ids.insert(node.id.as_str()) {
+            chosen.push(node);
+        }
+    }
+    // 包等无源码节点仍补充有界子节点；显式选中的源码优先于范围展开结果。
+    let roots: Vec<_> = chosen
+        .iter()
+        .copied()
+        .filter(|node| node.source.is_none())
+        .collect();
+    let mut expanded = 0;
+    for root in roots {
+        let mut frontier = vec![root.id.as_str()];
+        for _ in 0..6 {
+            let children: Vec<_> = graph
+                .nodes
+                .iter()
+                .filter(|child| {
+                    child
+                        .parent_id
+                        .as_deref()
+                        .is_some_and(|parent| frontier.contains(&parent))
+                })
+                .take(32)
+                .collect();
+            for child in &children {
+                if expanded < 32 && chosen_ids.insert(child.id.as_str()) {
+                    chosen.push(*child);
+                    expanded += 1;
                 }
             }
+            frontier = children.into_iter().map(|node| node.id.as_str()).collect();
+            if frontier.is_empty() || expanded == 32 {
+                break;
+            }
+        }
+        if expanded == 32 {
+            break;
         }
     }
     let mut anchors = Vec::new();
     let mut seen = BTreeSet::new();
-    for node in graph.nodes.iter().filter(|node| chosen.contains(&node.id)) {
+    for node in chosen {
         if let Some(anchor) = &node.source {
             if anchor.project_id != graph.project.id {
                 continue;

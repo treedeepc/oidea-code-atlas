@@ -2096,6 +2096,25 @@ fn file_analysis_command_replays_failure_in_atlas_ready() {
     );
 }
 
+// Native directory commands return immediately; only matching host timers advance the scope.
+fn finish_small_native_scope(plugin: &mut Main, host: &MockHost) -> Value {
+    let mut state = success(plugin, host, "ready", json!({}));
+    for _ in 0..8 {
+        if state["analysisTask"]["status"] != "running" {
+            return state;
+        }
+        assert_eq!(state["analysisTask"]["mode"], "scope");
+        let timer = openidea_plugin_treedeep_atlas::model::stable_id(
+            "atlas-batch",
+            state["analysisTask"]["id"].as_str().unwrap(),
+        );
+        assert!(host.timers().contains_key(&timer));
+        plugin.handle_events(&[Event::Timer(timer)], &host.invocation());
+        state = success(plugin, host, "ready", json!({}));
+    }
+    panic!("small native directory fixture did not finish: {state}");
+}
+
 #[test]
 fn current_scope_command_accepts_directory_package_manifest_and_project_root() {
     let (host, mut plugin, initial) = setup();
@@ -2127,7 +2146,11 @@ pub use feature::sub::b::feature_b;",
         plugin
             .run_command("analyze-current", &host.invocation(), None)
             .unwrap();
-        let state = success(&mut plugin, &host, "ready", json!({}));
+        let starting = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(starting["analysisTask"]["status"], "running");
+        assert_eq!(starting["analysisTask"]["result"]["completed"], 0);
+        let state = finish_small_native_scope(&mut plugin, &host);
+        assert_eq!(state["analysisTask"]["status"], "completed", "{state}");
         assert_eq!(state["pendingFileFocus"]["focusMode"], "path-relations");
         assert_eq!(state["pendingFileFocus"]["analysisScope"]["kind"], kind);
         assert_eq!(state["pendingFileFocus"]["analysisScope"]["path"], relative);
@@ -2138,15 +2161,18 @@ pub use feature::sub::b::feature_b;",
             .iter()
             .find(|n| n["id"] == node_id)
             .unwrap();
-        assert_eq!(selected["kind"], "file");
-        if !relative.is_empty() {
-            assert!(
-                selected["source"]["path"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with(relative)
-            );
-        }
+        assert_eq!(
+            selected["pendingSource"]["kind"], "directory",
+            "native scope {path}: selected {selected}"
+        );
+        assert_eq!(selected["pendingSource"]["path"], relative);
+        assert!(
+            state["graph"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["kind"] == "file" && node["source"]["path"] == "src/feature/a.rs")
+        );
         assert_eq!(state["workspace"]["view"], initial["workspace"]["view"]);
         assert_eq!(
             state["workspace"]["revision"],
@@ -2190,8 +2216,14 @@ fn current_scope_command_reserves_directory_beyond_global_budget_and_rejects_emp
     plugin
         .run_command("analyze-current", &host.invocation(), None)
         .unwrap();
-    let state = success(&mut plugin, &host, "ready", json!({}));
+    let state = finish_small_native_scope(&mut plugin, &host);
+    assert_eq!(state["analysisTask"]["status"], "completed", "{state}");
     let nodes = state["graph"]["nodes"].as_array().unwrap();
+    assert!(
+        !nodes
+            .iter()
+            .any(|node| node["source"]["path"] == "a_noise.rs")
+    );
     for path in ["z_group/one.rs", "z_group/two.rs"] {
         assert!(
             nodes
@@ -2205,17 +2237,18 @@ fn current_scope_command_reserves_directory_beyond_global_budget_and_rejects_emp
         saved["workspace"]["revision"]
     );
     host.select_paths(&["/project/empty"]);
-    let error = plugin
+    plugin
         .run_command("analyze-current", &host.invocation(), None)
-        .unwrap_err();
-    assert!(error.to_string().contains("FILE_ANALYSIS_LIMIT"), "{error}");
-    let last = host.view_messages();
-    assert!(
-        last.iter()
-            .rev()
-            .take(3)
-            .any(|(_, raw)| raw.contains("scope-focus-empty"))
-    );
+        .unwrap();
+    let empty = finish_small_native_scope(&mut plugin, &host);
+    assert_eq!(empty["analysisTask"]["status"], "failed", "{empty}");
+    assert_eq!(empty["analysisTask"]["result"]["completed"], 0);
+    assert!(empty["warnings"].as_array().unwrap().iter().any(|warning| {
+        warning
+            .as_str()
+            .is_some_and(|text| text.contains("没有可读取的 Rust 文件"))
+    }));
+    assert!(empty["pendingFileFocus"].is_null());
 }
 
 /// 仅由显式环境变量启用：读取真实项目源码，所有 Atlas 写入留在 SDK MockHost 内存中。

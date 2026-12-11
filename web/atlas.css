@@ -232,7 +232,9 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .sidebar-heading strong { font-size: 12px; font-weight: 600; }
 .sidebar-heading div > span { font-size: 11px; color: var(--muted); }
 .sidebar-heading .count { min-width: 28px; text-align: center; font-size: 11px; padding: 3px 5px; }
-.node-list { flex: 1; min-height: 0; overflow: auto; padding: 4px; scrollbar-gutter: stable; }
+/* 导航列表仍可用滚轮、触控板和键盘滚动，只隐藏可见滚动条，避免挤占节点名称宽度。 */
+.node-list { flex: 1; min-height: 0; overflow: auto; padding: 4px; scrollbar-width: none; -ms-overflow-style: none; }
+.node-list::-webkit-scrollbar { display: none; width: 0; height: 0; }
 .navigation-group { min-width: 0; margin-bottom: 8px; }
 .navigation-group-heading { list-style: none; display: flex; align-items: center; gap: 7px; min-height: var(--control-height); padding: 4px 5px; cursor: pointer; border: 0; border-radius: 0; color: var(--muted); user-select: none; }
 .navigation-group-heading::-webkit-details-marker { display: none; }
@@ -257,7 +259,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 /* 类型色只作用于标签、图标和小标记；选中卡片继续使用宿主选择色。 */
 [data-node-kind] { --node-type-color: var(--muted); }
 [data-node-kind="file"], [data-node-kind="target"] { --node-type-color: var(--type-file); }
-[data-node-kind="module"], [data-node-kind="package"] { --node-type-color: var(--type-module); }
+[data-node-kind="directory"], [data-node-kind="module"], [data-node-kind="package"] { --node-type-color: var(--type-module); }
 [data-node-kind="function"], [data-node-kind="method"] { --node-type-color: var(--type-function); }
 [data-node-kind="struct"], [data-node-kind="type"] { --node-type-color: var(--type-struct); }
 [data-node-kind="enum"], [data-node-kind="union"] { --node-type-color: var(--type-enum); }
@@ -300,7 +302,8 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .source-comment-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12px; }
 .source-comment-heading strong { color: var(--strong); font-weight: 600; }
 .source-comment-heading span, .source-comment-hint { color: var(--muted); font-size: 10px; }
-.source-comment-context { max-height: 4.5em; overflow: hidden; color: var(--muted); font: 10px/1.5 var(--mono); white-space: pre-line; overflow-wrap: anywhere; flex-shrink: 0; }
+/* 来源信息多展示两行；超出部分以省略号截断，悬停可读取完整内容。 */
+.source-comment-context { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5; max-height: 7.5em; overflow: hidden; color: var(--muted); font: 10px/1.5 var(--mono); white-space: pre-line; overflow-wrap: anywhere; flex-shrink: 0; }
 .source-comment-body { min-height: 0; overflow: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.65 var(--sans); }
 .source-comment-hint { flex-shrink: 0; margin: 0; padding-top: 6px; border-top: 1px solid var(--border); line-height: 1.6; }
 .graph-node .node-type { fill: var(--node-type-color, var(--muted)); font: inherit; }
@@ -320,7 +323,8 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .edge-summary { fill: var(--muted); font: 9px var(--sans); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 /* 统计和图例参与正常布局，长文字换行也不会覆盖画布或相互叠压。 */
 .graph-statusbar { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; min-height: 28px; padding: 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex: 0 0 auto; min-width: 0; }
-.graph-legend { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+/* 右下角浮动图例：小圆角细边框、透明底，不占画布布局也不拦截拖动/节点点击。 */
+.graph-legend { position: absolute; z-index: 2; right: 28px; bottom: 28px; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 2px 10px; max-width: min(calc(100% - 56px), 420px); padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: transparent; box-shadow: none; pointer-events: none; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .edge-selection { display: flex; align-items: center; justify-content: space-between; gap: 2px 8px; flex: 1 0 100%; flex-wrap: wrap; padding-top: 3px; border-top: 1px solid var(--border); color: var(--strong); font-size: 11px; }
 .edge-selection > span { min-width: 0; overflow-wrap: anywhere; flex: 1 1 180px; }
 .edge-selection .text-button { color: var(--fg); }

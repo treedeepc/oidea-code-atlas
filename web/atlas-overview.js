@@ -28,9 +28,10 @@ function action(name, label, handler, disabled = false) {
   if (handler) button.addEventListener("click", handler);
   return button;
 }
-function timeLabel(value) {
+function timeLabel(value, full = false) {
   const raw = text(value), date = new Date(/^\d+$/.test(raw) ? Number(raw) : raw);
   return Number.isFinite(date.valueOf()) ? date.toLocaleString("zh-CN", {
+    ...(full ? { year: "numeric", second: "2-digit" } : {}),
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"
   }) : raw || "时间未记录";
 }
@@ -195,7 +196,7 @@ function renderEvidence(container, module, cache, record, options, sourceStale, 
     const locate = action("source", "在地图中查看", () => options.onSelectSource?.({
       nodeId: evidence.nodeId, sourceId: id, anchor, stale: sourceStale
     }), !options.connected || sourceStale);
-    locate.title = sourceStale ? "源码版本已变化，请刷新架构图后定位；这里仍保留原版本证据。" : "只在 Atlas 中预览对应源码";
+    locate.title = sourceStale ? "当前尚未加载匹配的源码版本，暂不能定位；这里仍保留原版本证据。" : "只在 Atlas 中预览对应源码";
     sourceBody.append(locate); entry.append(sourceBody); sources.append(entry);
   }
   container.append(sources);
@@ -314,9 +315,20 @@ export function renderProjectOverview(container, options = {}) {
       const failed = request.status === "failed";
       const message = element("div", "architecture-notice architecture-failure" + (failed ? " architecture-error" : ""));
       message.dataset.overviewFailure = "";
-      message.append(element("p", "architecture-failure-message",
-        (failed ? text(request.error) || "本次架构生成失败。" : "本次生成已取消。") +
-        (usable ? " 上次保存的架构图已保留。" : "")));
+      const copy = element("p", "architecture-failure-message");
+      const rawTime = text(request.createdAt), date = new Date(/^\d+$/.test(rawTime) ? Number(rawTime) : rawTime);
+      const when = element("time", "architecture-muted", "请求时间：" + timeLabel(rawTime, true));
+      if (Number.isFinite(date.valueOf())) when.dateTime = date.toISOString();
+      copy.append(element("strong", "", failed ? "上次生成失败" : "上次生成已取消"),
+        document.createTextNode(" · "), when, element("br"),
+        element("span", "", (failed ? text(request.error) || "未记录具体错误。" : "此请求已停止。") +
+          (usable ? " 上次保存的架构图已保留。" : "")));
+      if (request.graphSnapshotId && state.graph?.snapshotId && request.graphSnapshotId !== state.graph.snapshotId) {
+        const history = element("span", "architecture-muted", "此记录属于此前源码图；当前源码图已更新，可重新生成架构图。");
+        history.dataset.overviewFailureHistorical = "";
+        copy.append(element("br"), history);
+      }
+      message.append(copy);
       const dismiss = action("dismiss-failure", "×", () => {
         local.dismissedFailures.add(failureKey);
         const focused = container.ownerDocument.activeElement === dismiss;
@@ -354,7 +366,11 @@ export function renderProjectOverview(container, options = {}) {
     element("time", "", timeLabel(cache.generatedAt || record.createdAt)));
   container.append(caption);
   if (sourceStale || staleReasons.includes("configuration")) {
-    const notice = element("p", "architecture-notice", "源码或 API 配置已变化；当前显示上次保存的架构图，刷新后可更新。");
+    const catalog = state.analysisMode === "on-demand" && state.status === "catalog";
+    const notice = element("p", "architecture-notice", catalog ?
+      "当前仅载入目录，尚未核对源码；显示上次保存的架构图。" +
+        (staleReasons.includes("configuration") ? " API 配置与上次生成时不同。" : "") :
+      "当前尚未加载匹配的源码版本或 API 配置；显示上次保存的架构图，明确刷新后可更新。");
     notice.dataset.overviewStale = ""; container.append(notice);
   }
   const coverage = cache.coverage || {};
@@ -362,8 +378,9 @@ export function renderProjectOverview(container, options = {}) {
   coverageNode.dataset.overviewCoverage = "";
   coverageNode.append(element("span", coverage.truncated || coverage.sampled || coverage.priorityScope ? "architecture-partial" : "",
     coverage.truncated || coverage.sampled || coverage.priorityScope ? "部分证据" : "当前已分析证据"),
-    element("span", "", "扫描 " + (coverage.filesAnalyzed || 0) + " / " + (coverage.filesDiscovered || 0) +
-      " 个输入文件 · AI 取样 " + (coverage.evidenceFiles || 0) + " / " + (coverage.sourceFiles || 0) + " 个源码文件"));
+    element("span", "", "静态覆盖 " + (coverage.filesAnalyzed || 0) + " / " + (coverage.filesDiscovered || 0) +
+      " 个输入文件 · AI 取证 " + (coverage.evidenceFiles || 0) + " / " + (coverage.sourceFiles || 0) + " 个可取证源码文件"),
+    element("span", "", "AI 取证的分母仅统计生成时已解析的可取证源码文件。AI 只使用有限源码摘录；未解析源码不在本次证据中。"));
   if (coverage.priorityScope) coverageNode.append(element("span", "", "优先分析范围：" + coverage.priorityScope));
   container.append(coverageNode);
 

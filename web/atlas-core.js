@@ -3,7 +3,7 @@
  * JSON 字段与 model.rs 一致；未知节点类型仍可显示，避免扩展语法导致空白页。
  */
 export const NODE_LABELS = {
-  project: "项目", package: "包", target: "目标", module: "模块", file: "文件",
+  project: "项目", package: "包", target: "目标", directory: "目录", module: "模块", file: "文件",
   struct: "结构体", enum: "枚举", trait: "Trait", impl: "实现", function: "函数",
   method: "方法", constant: "常量", type: "类型", macro: "宏", union: "联合"
 };
@@ -238,7 +238,7 @@ export function currentProject(state) {
 export function snapshot(state) { return text(state?.graph?.snapshotId); }
 export const SOURCE_BOUND_REQUESTS = new Set([
   "select-node", "open-source", "semantic", "expand-dependency", "save-note",
-  "migrate-note", "save-reading", "save-view", "ai-request", "overview-request"
+  "migrate-note", "save-reading", "save-view", "ai-request", "overview-request", "analyze-scope"
 ]);
 export function boundPayload(type, state, payload = {}) {
   // 身份由发送瞬间的可信工作区捕获；调用方传入同名字段也不能覆盖它。
@@ -266,6 +266,35 @@ export function normalizeGraph(graph) {
     .filter(e => e && seen.has(e.from) && seen.has(e.to) && !legacyDependencyContainment(e, nodeMap)),
     coverage: graph.coverage || {} };
 }
+/** 仅合并已经通过任务门禁的宿主增量；源码哈希/范围不变，快照统一跟随可信累计图。 */
+export function applyGraphDelta(graph, delta, context) {
+  const object = value => value && typeof value === "object" && !Array.isArray(value);
+  const projectId = text(context?.projectId), root = text(context?.projectRoot);
+  if (!graph || !object(delta) || !projectId || !root || graph.project?.id !== projectId ||
+      graph.project?.root !== root || delta.project?.id !== projectId || delta.project?.root !== root)
+    return { error: "project" };
+  if (delta.baseSnapshotId !== graph.snapshotId) return { error: "base-snapshot" };
+  if (typeof delta.snapshotId !== "string" || !delta.snapshotId ||
+      !["upsertNodes", "upsertEdges", "removeNodeIds", "removeEdgeIds", "packages"].every(key => Array.isArray(delta[key])) ||
+      !object(delta.coverage) || !object(delta.config)) return { error: "invalid" };
+  const validId = value => typeof value === "string" && value.length > 0;
+  const validSource = row => !row.source || row.source.projectId === projectId;
+  if (!delta.upsertNodes.every(row => object(row) && validId(row.id) && validSource(row)) ||
+      !delta.upsertEdges.every(row => object(row) && validId(row.id) && validId(row.from) && validId(row.to) && validSource(row)) ||
+      !delta.removeNodeIds.every(validId) || !delta.removeEdgeIds.every(validId)) return { error: "invalid" };
+  const nodes = new Map(array(graph.nodes).map(node => [node.id, node]));
+  const edges = new Map(array(graph.edges).map(edge => [edge.id, edge]));
+  for (const id of delta.removeNodeIds) nodes.delete(id);
+  for (const id of delta.removeEdgeIds) edges.delete(id);
+  for (const node of delta.upsertNodes) nodes.set(node.id, node);
+  for (const edge of delta.upsertEdges) edges.set(edge.id, edge);
+  if ([...edges.values()].some(edge => !nodes.has(edge.from) || !nodes.has(edge.to))) return { error: "invalid" };
+  const rebind = row => ({ ...row, ...(row.source ? { source: { ...row.source, snapshotId: delta.snapshotId } } : {}) });
+  return { graph: normalizeGraph({ ...graph, schemaVersion: delta.schemaVersion ?? graph.schemaVersion,
+    snapshotId: delta.snapshotId, project: delta.project, config: delta.config, packages: delta.packages,
+    coverage: delta.coverage, nodes: [...nodes.values()].map(rebind), edges: [...edges.values()].map(rebind) }) };
+}
+
 function legacyDependencyContainment(edge, nodes) {
   const from = nodes.get(edge.from), to = nodes.get(edge.to);
   // 旧缓存用根 contains 做外包目录分组；它不是依赖来源，不能作为结构或路径证据。
@@ -297,7 +326,7 @@ export function navigationSections(graph, visibleNodes) {
   const index = indexGraph(graph);
   const packages = new Map(array(graph?.packages).map(pkg => [pkg.id, pkg]));
   const category = node => node.external ? "dependencies" : "workspace";
-  const rank = { project: 0, package: 1, target: 2, file: 3, module: 4 };
+  const rank = { project: 0, package: 1, target: 2, directory: 2, file: 3, module: 4 };
   const compare = (a, b) => (rank[a.kind] ?? 5) - (rank[b.kind] ?? 5) ||
     text(a.name).localeCompare(text(b.name), "zh-CN", { numeric: true }) || text(a.id).localeCompare(text(b.id));
   return [
@@ -317,7 +346,7 @@ export function navigationSections(graph, visibleNodes) {
       if (seen.has(node.id)) return;
       seen.add(node.id);
       const pkg = node.source?.package || packages.get(node.packageId);
-      const location = text(node.source?.path || (node.kind === "package" ? pkg?.manifestPath : ""));
+      const location = text(node.source?.path || node.pendingSource?.path || (node.kind === "package" ? pkg?.manifestPath : ""));
       const line = node.source?.range?.start?.line;
       const sourceType = text(pkg?.source);
       const origin = sourceType.startsWith("registry") ? "包仓库" : sourceType.startsWith("git") ? "Git 源" :
@@ -370,7 +399,7 @@ export function kindMatches(node, kind) {
   if (kind === "entry") return Boolean(node.entryPoint);
   if (kind === "function") return ["function", "method"].includes(node.kind);
   if (kind === "type") return ["struct", "enum", "trait", "type", "union", "impl"].includes(node.kind);
-  if (kind === "module") return ["module", "file", "target"].includes(node.kind);
+  if (kind === "module") return ["directory", "module", "file", "target"].includes(node.kind);
   return node.kind === kind;
 }
 export function relations(graph, id, direction = "both", options = {}) {
@@ -728,7 +757,7 @@ export function graphNodeContext(node, graph) {
   const relativeTo = (path, root) => root ? path.startsWith(root + "/") ? path.slice(root.length + 1) : null :
     isAbsolute(path) ? null : path;
   const parent = path => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-  const path = normalize(source?.path), projectRoot = normalize(graph?.project?.root);
+  const path = normalize(source?.path || node?.pendingSource?.path), projectRoot = normalize(graph?.project?.root);
   const manifest = normalize(identity?.manifestPath || recorded?.manifestPath);
   let directory = "", directoryScope = "";
   if (path) {
@@ -1080,11 +1109,12 @@ export function validateBundle(content) {
 
 /** 请求绑定发送时的项目和源码快照，旧响应不能越过当前阅读上下文。 */
 export class RequestGate {
-  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; }
+  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; this.latestOverviewRequest = null; }
   begin(type, state, payload = {}) {
     const id = "ui-" + Date.now().toString(36) + "-" + (++this.sequence).toString(36);
-    if (type === "ready" || type === "refresh") this.latestSnapshotRequest = id;
+    if (["ready", "refresh", "analyze-project", "analyze-scope"].includes(type)) this.latestSnapshotRequest = id;
     if (type === "select-node") this.latestSelectionRequest = id;
+    if (type === "overview-request") this.latestOverviewRequest = id;
     this.pending.set(id, { id, type, payload, projectId: currentProject(state),
       root: text(state?.projectRoot), snapshot: snapshot(state), startedAt: Date.now() });
     return id;
@@ -1096,17 +1126,23 @@ export class RequestGate {
     const entry = this.get(message.requestId);
     const projectId = currentProject(state), root = text(state?.projectRoot), currentSnapshot = snapshot(state);
     const data = message.data || {};
-    if (entry && ["ready", "refresh"].includes(entry.type) && entry.id !== this.latestSnapshotRequest) return false;
+    if (entry && ["ready", "refresh", "analyze-project", "analyze-scope"].includes(entry.type) && entry.id !== this.latestSnapshotRequest) return false;
     // 同节点与同快照也会重取预览，只接受最近一次请求，避免旧历史摘录晚到覆盖。
     if (entry?.type === "select-node" && entry.id !== this.latestSelectionRequest) return false;
-    if (!entry && message.requestId && message.type === "select-node") return false;
+    if (entry?.type === "overview-request" && entry.id !== this.latestOverviewRequest) return false;
+    if (!entry && message.requestId && ["select-node", "analyze-project", "analyze-scope", "overview-request"]
+      .includes(message.responseType || message.type)) return false;
     if (entry?.projectId && projectId && entry.projectId !== projectId) return false;
     if (entry?.root && root && entry.root !== root) return false;
     const messageProject = text(data.projectId || data.request?.projectId);
     const canRebind = message.type === "state" && data.workspace && (!entry || entry.type === "ready");
     if (!canRebind && messageProject && projectId && messageProject !== projectId) return false;
+    const preparedOverview = entry?.type === "overview-request" && data.request?.kind === "project-architecture" &&
+      data.snapshotId === currentSnapshot && data.request.graphSnapshotId === currentSnapshot && data.projectId === projectId;
+    const preparedScope = entry?.type === "analyze-scope" && message.type === "state" &&
+      data.graph?.snapshotId === currentSnapshot && typeof data.selectedNodeId === "string";
     if (entry && SOURCE_BOUND_REQUESTS.has(entry.type) && message.ok !== false && !message.error &&
-      entry.snapshot && currentSnapshot && entry.snapshot !== currentSnapshot) return false;
+      entry.snapshot && currentSnapshot && entry.snapshot !== currentSnapshot && !preparedOverview && !preparedScope) return false;
     if (entry?.type === "select-node" && entry.payload.nodeId !== selectedNode) return false;
     if (message.type === "progress" && data.snapshotId && data.snapshotId !== currentSnapshot) return false;
     if (message.type === "state") {

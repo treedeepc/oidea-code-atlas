@@ -16,9 +16,15 @@ use std::{
 const MAX_EXCERPT_BYTES: usize = 2048;
 const MAX_RELATION_EXCERPT_BYTES: usize = 256;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoGraphMode {
+    Full,
+    Demand,
+}
+
 /// 只分析调用方已经授权并提供的项目相对文件。
 pub fn analyze(input: &ProjectInput) -> Result<Graph, String> {
-    analyze_inner(input, None, None)
+    analyze_inner(input, None, None, CargoGraphMode::Full)
 }
 
 /// 按当前文件优先安排图预算，源码身份仍由原来的 Cargo/module 上下文确定。
@@ -28,7 +34,7 @@ pub fn analyze_file(input: &ProjectInput, relative: &str) -> Result<Graph, Strin
         .ok_or_else(|| {
             "invalid-input: file analysis requires a project-relative Rust source path".to_owned()
         })?;
-    analyze_inner(input, None, Some(Focus::File(&path)))
+    analyze_inner(input, None, Some(Focus::File(&path)), CargoGraphMode::Full)
 }
 
 /// 优先分析目录内已准入的 Rust 源码；空路径代表项目根，超限时保留有界部分。
@@ -40,7 +46,49 @@ pub fn analyze_directory(input: &ProjectInput, relative: &str) -> Result<Graph, 
             "invalid-input: directory analysis requires a project-relative path".to_owned()
         })?
     };
-    analyze_inner(input, None, Some(Focus::Directory(&path)))
+    analyze_inner(
+        input,
+        None,
+        Some(Focus::Directory(&path)),
+        CargoGraphMode::Full,
+    )
+}
+
+/// 按需文件图保留真实锁文件身份，但不展开外部包的传递依赖闭包。
+pub fn analyze_demand_file(input: &ProjectInput, relative: &str) -> Result<Graph, String> {
+    let path = relative_path(relative)
+        .filter(|path| path.ends_with(".rs"))
+        .ok_or_else(|| {
+            "invalid-input: file analysis requires a project-relative Rust source path".to_owned()
+        })?;
+    analyze_inner(
+        input,
+        None,
+        Some(Focus::File(&path)),
+        CargoGraphMode::Demand,
+    )
+}
+
+/// 按需目录图只包含已提供源码及这些源码所属包的直接依赖。
+pub fn analyze_demand_directory(input: &ProjectInput, relative: &str) -> Result<Graph, String> {
+    let path = if relative.is_empty() {
+        String::new()
+    } else {
+        relative_path(relative).ok_or_else(|| {
+            "invalid-input: directory analysis requires a project-relative path".to_owned()
+        })?
+    };
+    analyze_inner(
+        input,
+        None,
+        Some(Focus::Directory(&path)),
+        CargoGraphMode::Demand,
+    )
+}
+
+/// 有界架构入口使用与按需文件相同的依赖边界，源码与锁文件文本保持原样。
+pub fn analyze_demand_overview(input: &ProjectInput) -> Result<Graph, String> {
+    analyze_inner(input, None, None, CargoGraphMode::Demand)
 }
 
 #[derive(Clone, Copy)]
@@ -69,13 +117,14 @@ pub fn analyze_external(input: &ProjectInput, package: &PackageIdentity) -> Resu
             "invalid-package: external analysis requires a complete package identity".into(),
         );
     }
-    analyze_inner(input, Some(package), None)
+    analyze_inner(input, Some(package), None, CargoGraphMode::Full)
 }
 
 fn analyze_inner(
     input: &ProjectInput,
     external: Option<&PackageIdentity>,
     focus: Option<Focus<'_>>,
+    cargo_graph: CargoGraphMode,
 ) -> Result<Graph, String> {
     if input.root.trim().is_empty() {
         return Err("invalid-input: project root must not be empty".into());
@@ -132,6 +181,9 @@ fn analyze_inner(
             .map(|p| serde_json::to_string(p).unwrap_or_default())
             .unwrap_or_default(),
     ];
+    if cargo_graph == CargoGraphMode::Demand {
+        snapshot_parts.push("on-demand-direct-dependencies-v1".into());
+    }
     if let Some(focus) = focus {
         snapshot_parts.push(match focus {
             Focus::File(path) => format!("file-focus-v1\0{path}"),
@@ -217,6 +269,7 @@ fn analyze_inner(
     let mut engine = Engine {
         input,
         external: external.cloned(),
+        cargo_graph,
         graph: Graph {
             schema_version: SCHEMA_VERSION,
             snapshot_id,
@@ -234,12 +287,16 @@ fn analyze_inner(
         analyzed: BTreeSet::new(),
         node_ids: BTreeSet::new(),
         edge_ids: BTreeSet::new(),
-        node_bytes: 0,
-        edge_bytes: 0,
+        node_bytes: 2,
+        // 边预算对应整个JSON数组，包含空数组括号与后续分隔逗号。
+        edge_bytes: 2,
         excerpt_limited: Cell::new(false),
         config_id: stable_id("analysis-config", &config_json),
     };
-    let catalog = cargo::build_catalog(&mut engine)?;
+    let mut catalog = cargo::build_catalog(&mut engine)?;
+    if cargo_graph == CargoGraphMode::Demand {
+        cargo::restrict_to_input_dependencies(&mut engine, &mut catalog);
+    }
     let focus = focus
         .map(|focus| match focus {
             Focus::File(path) => rust::plan_scope(&mut engine, &catalog, path, true),
@@ -372,6 +429,7 @@ pub(super) fn package_node_id(package_id: &str) -> String {
 pub(super) struct Engine<'a> {
     input: &'a ProjectInput,
     external: Option<PackageIdentity>,
+    cargo_graph: CargoGraphMode,
     graph: Graph,
     files: BTreeMap<String, SourceFile>,
     analyzed: BTreeSet<String>,
@@ -498,7 +556,9 @@ impl Engine<'_> {
             }
         }
         let limit = self.input.config.max_node_bytes;
-        let bytes = serde_json::to_vec(&node).map_or(limit + 1, |v| v.len());
+        let bytes = serde_json::to_vec(&node)
+            .map_or(limit.saturating_add(1), |v| v.len())
+            .saturating_add(usize::from(!self.graph.nodes.is_empty()));
         if self.node_bytes.saturating_add(bytes) > limit {
             self.graph.coverage.record_budget(
                 "maxNodeBytes",
@@ -564,7 +624,9 @@ impl Engine<'_> {
             return false;
         }
         let limit = self.input.config.max_edge_bytes;
-        let bytes = serde_json::to_vec(&edge).map_or(limit + 1, |v| v.len());
+        let bytes = serde_json::to_vec(&edge)
+            .map_or(limit.saturating_add(1), |v| v.len())
+            .saturating_add(usize::from(!self.graph.edges.is_empty()));
         if self.edge_bytes.saturating_add(bytes) > limit {
             self.graph.coverage.record_budget(
                 "maxEdgeBytes",
@@ -701,15 +763,13 @@ fn bound_graph(
 }
 
 fn graph_excess(graph: &Graph) -> Result<Vec<BudgetExceeded>, String> {
-    // 数组标点不计入结构/关系对象预算；总 JSON 预算包含它们以及完整图头。
+    // 节点与关系预算均按整个数组的实际JSON字节收口，包含括号与逗号。
     let node_bytes = serde_json::to_vec(&graph.nodes)
         .map_err(|error| error.to_string())?
-        .len()
-        .saturating_sub(graph.nodes.len().saturating_sub(1) + 2);
+        .len();
     let edge_bytes = serde_json::to_vec(&graph.edges)
         .map_err(|error| error.to_string())?
-        .len()
-        .saturating_sub(graph.edges.len().saturating_sub(1) + 2);
+        .len();
     let graph_bytes = serde_json::to_vec(graph)
         .map_err(|error| error.to_string())?
         .len();

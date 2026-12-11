@@ -89,11 +89,11 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
     let default = AnalysisConfig::default();
     assert_eq!(
         (default.max_files, default.max_nodes, default.max_edges),
-        (5000, 25_000, 100_000)
+        (10_000, 50_000, 250_000)
     );
     assert_eq!(
         (default.max_file_bytes, default.max_total_bytes),
-        (2 * 1024 * 1024, 64 * 1024 * 1024)
+        (2 * 1024 * 1024, 128 * 1024 * 1024)
     );
     assert_eq!(
         (
@@ -101,7 +101,7 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
             default.max_edge_bytes,
             default.max_graph_bytes
         ),
-        (12 * 1024 * 1024, 6 * 1024 * 1024, 24 * 1024 * 1024)
+        (44 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024)
     );
     default.validate_budgets().unwrap();
     let old: AnalysisConfig = serde_json::from_value(json!({"maxFiles":317,"maxFileBytes":65536,"maxNodes":4321,"exclude":["generated"],"features":["custom"]})).unwrap();

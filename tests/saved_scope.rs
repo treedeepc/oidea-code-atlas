@@ -1,5 +1,5 @@
 use openidea_plugin::views::{ViewEvent, Views};
-use openidea_plugin::{Plugin, mock::MockHost};
+use openidea_plugin::{Event, Plugin, mock::MockHost};
 use openidea_plugin_treedeep_atlas::Main;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,7 +48,7 @@ fn message(plugin: &mut Main, host: &MockHost, kind: &str, mut payload: Value) -
 }
 
 #[test]
-fn saved_file_directory_and_package_keep_priority_after_instance_reload_and_refresh() {
+fn saved_scope_survives_reload_without_automatically_resuming_source_analysis() {
     for (target, filters) in [
         ("/project/z_group/src/lib.rs", vec!["scope:file-relations"]),
         (
@@ -111,7 +111,19 @@ fn saved_file_directory_and_package_keep_priority_after_instance_reload_and_refr
         plugin
             .run_command("analyze-current", &host.invocation(), None)
             .unwrap();
-        let focused = message(&mut plugin, &host, "ready", json!({}));
+        let mut focused = message(&mut plugin, &host, "ready", json!({}));
+        for _ in 0..8 {
+            if focused["analysisTask"]["status"] != "running" {
+                break;
+            }
+            let timer = openidea_plugin_treedeep_atlas::model::stable_id(
+                "atlas-batch",
+                focused["analysisTask"]["id"].as_str().unwrap(),
+            );
+            plugin.handle_events(&[Event::Timer(timer)], &host.invocation());
+            focused = message(&mut plugin, &host, "ready", json!({}));
+        }
+        assert_ne!(focused["analysisTask"]["status"], "running", "{target}");
         let center = focused["pendingFileFocus"]["nodeId"].clone();
         assert!(center.is_string(), "{target}");
         let mut view = focused["workspace"]["view"].clone();
@@ -124,7 +136,7 @@ fn saved_file_directory_and_package_keep_priority_after_instance_reload_and_refr
             "save-view",
             json!({"view":view,"expectedRevision":focused["workspace"]["revision"]}),
         );
-        let snapshot = focused["graph"]["snapshotId"].clone();
+        let saved_view = view.clone();
         plugin.deactivate();
         let mut restored = Main::default();
         restored.activate(&host.context("treedeep.atlas")).unwrap();
@@ -133,27 +145,26 @@ fn saved_file_directory_and_package_keep_priority_after_instance_reload_and_refr
             .run_command("refresh", &host.invocation(), None)
             .unwrap();
         let refreshed = message(&mut restored, &host, "ready", json!({}));
-        assert_eq!(
-            refreshed["graph"]["snapshotId"], snapshot,
-            "恢复后刷新不应切换回全项目调度：{target}"
-        );
+        assert_eq!(refreshed["workspace"]["view"], saved_view, "{target}");
+        assert_ne!(refreshed["analysisTask"]["status"], "running", "{target}");
         let nodes = refreshed["graph"]["nodes"].as_array().unwrap();
-        let ids = nodes
-            .iter()
-            .filter(|node| node["source"]["path"] == "z_group/src/lib.rs")
-            .filter_map(|node| node["id"].as_str())
-            .collect::<Vec<_>>();
-        assert!(ids.len() >= 3, "范围源码没有保留：{target}");
         assert!(
-            refreshed["graph"]["edges"]
+            nodes
+                .iter()
+                .any(|node| node["pendingSource"]["path"] == "z_group/src/lib.rs"),
+            "saved scope source remains in the real catalog: {target}"
+        );
+        assert!(
+            !nodes.iter().any(|node| node["source"].is_object()),
+            "reloading or refreshing a saved view must not parse sources: {target}"
+        );
+        assert!(
+            !refreshed["graph"]["edges"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|edge| {
-                    edge["kind"] == "calls"
-                        && edge["from"].as_str().is_some_and(|id| ids.contains(&id))
-                }),
-            "范围内调用没有保留：{target}"
+                .any(|edge| edge["kind"] == "calls"),
+            "catalog cannot claim unparsed calls: {target}"
         );
         assert!(host.requests().is_empty());
         assert!(host.process_runs().is_empty());

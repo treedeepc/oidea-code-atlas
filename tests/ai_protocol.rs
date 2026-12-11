@@ -9,6 +9,232 @@ use serde_json::{Value, json};
 const ROOT: &str = "/protocol-project";
 const CREDENTIAL: &str = "mock-protocol-key-never-a-real-secret";
 
+// 验证阅读向导通过现有 AI 协议传入的路线，不依赖 UI 内部状态或模型输出。
+mod reading_guide_context {
+    use super::*;
+    use openidea_plugin_treedeep_atlas::model::{
+        Graph, GraphEdge, GraphNode, ProjectInfo, SourceAnchor,
+    };
+
+    fn graph(count: usize) -> Graph {
+        Graph {
+            project: ProjectInfo {
+                id: "guide-project".into(),
+                ..Default::default()
+            },
+            snapshot_id: "guide-snapshot".into(),
+            nodes: (0..count)
+                .map(|index| {
+                    let id = format!("node-{index}");
+                    GraphNode {
+                        id: id.clone(),
+                        name: id.clone(),
+                        kind: "function".into(),
+                        source: Some(SourceAnchor {
+                            project_id: "guide-project".into(),
+                            snapshot_id: "guide-snapshot".into(),
+                            path: "src/lib.rs".into(),
+                            symbol: id,
+                            excerpt: format!("fn step_{index}() {{}}"),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn request(graph: &Graph, nodes: &[&str], kind: &str) -> AiRequest {
+        ai::make_request(
+            graph,
+            &nodes.iter().map(|id| (*id).to_string()).collect::<Vec<_>>(),
+            kind,
+            "按给定顺序讲解可验证的静态调用关系。",
+            "2026-12-11",
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn preserves_selected_order_and_deduplicates_sources() {
+        let graph = graph(4);
+        let request = request(&graph, &["node-3", "node-1", "node-3", "node-2"], "flow");
+        let expected = ["node-3", "node-1", "node-2"];
+        assert_eq!(
+            request
+                .anchors
+                .iter()
+                .map(|a| a.symbol.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let context = ai::request_context(&graph, &request).unwrap();
+        assert_eq!(
+            context["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            context["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["anchor"]["symbol"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn retains_first_sixteen_sources_and_validates_all_requested_ids() {
+        let graph = graph(32);
+        let nodes: Vec<_> = (0..32).rev().map(|n| format!("node-{n}")).collect();
+        let request = ai::make_request(&graph, &nodes, "flow", "", "", 0).unwrap();
+        assert_eq!(request.anchors.len(), 16);
+        assert_eq!(
+            request
+                .anchors
+                .iter()
+                .map(|a| a.symbol.as_str())
+                .collect::<Vec<_>>(),
+            nodes
+                .iter()
+                .take(16)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        let context = ai::request_context(&graph, &request).unwrap();
+        assert_eq!(context["nodes"].as_array().unwrap().len(), 16);
+        let mut invalid = nodes.clone();
+        invalid[31] = "missing-after-budget".into();
+        assert!(
+            ai::make_request(&graph, &invalid, "flow", "", "", 0)
+                .unwrap_err()
+                .starts_with("NODE_NOT_FOUND")
+        );
+        let mut too_many = nodes;
+        too_many.push("node-0".into());
+        assert!(
+            ai::make_request(&graph, &too_many, "flow", "", "", 0)
+                .unwrap_err()
+                .starts_with("INVALID_REQUEST")
+        );
+        assert!(ai::make_request(&graph, &[], "flow", "", "", 0).is_err());
+        assert!(
+            ai::make_request(
+                &graph,
+                &["node-0".into()],
+                "flow",
+                &"读".repeat(2667),
+                "",
+                0
+            )
+            .unwrap_err()
+            .starts_with("INVALID_REQUEST")
+        );
+    }
+
+    #[test]
+    fn keeps_each_adjacent_call_before_unrelated_edges_and_duplicate_calls() {
+        let mut graph = graph(4);
+        // 同一源码可有不同编译目标；别名不能插断相邻来源的调用关系。
+        let mut alias = graph.nodes[2].clone();
+        alias.id = "node-2-other-target".into();
+        graph.nodes.insert(0, alias);
+        graph.edges = (0..80)
+            .map(|index| GraphEdge {
+                id: format!("contains-{index}"),
+                from: "node-2".into(),
+                to: "node-3".into(),
+                kind: "contains".into(),
+                confidence: "confirmed".into(),
+                evidence: "结构包含，不是调用".into(),
+                ..Default::default()
+            })
+            .collect();
+        graph.edges.extend((0..80).map(|index| GraphEdge {
+            id: format!("duplicate-call-{index}"),
+            from: "node-2".into(),
+            to: "node-0".into(),
+            kind: "calls".into(),
+            confidence: "candidate".into(),
+            evidence: "候选调用".into(),
+            ..Default::default()
+        }));
+        graph.edges.extend([
+            GraphEdge {
+                id: "confirmed-first-hop".into(),
+                from: "node-2".into(),
+                to: "node-0".into(),
+                kind: "calls".into(),
+                confidence: "confirmed".into(),
+                evidence: "确认的第一步".into(),
+                ..Default::default()
+            },
+            GraphEdge {
+                id: "candidate-second-hop".into(),
+                from: "node-0".into(),
+                to: "node-1".into(),
+                kind: "calls".into(),
+                confidence: "candidate".into(),
+                evidence: "第二步尚待核对".into(),
+                ..Default::default()
+            },
+        ]);
+        let request = request(&graph, &["node-2", "node-0", "node-1"], "flow");
+        let context = ai::request_context(&graph, &request).unwrap();
+        let edges = context["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 60);
+        assert_eq!(edges[0]["from"], "node-2");
+        assert_eq!(edges[0]["to"], "node-0");
+        assert_eq!(edges[0]["confidence"], "confirmed");
+        assert_eq!(edges[1]["from"], "node-0");
+        assert_eq!(edges[1]["to"], "node-1");
+        assert_eq!(edges[1]["confidence"], "candidate");
+        assert_eq!(edges[1]["evidence"], "第二步尚待核对");
+        assert!(edges.iter().any(|edge| edge["kind"] == "contains"));
+    }
+
+    #[test]
+    fn single_step_and_scope_requests_keep_existing_source_behavior() {
+        let mut graph = graph(3);
+        let single = request(&graph, &["node-2"], "explain");
+        assert_eq!(single.anchors[0].symbol, "node-2");
+        graph.nodes[1].parent_id = Some("scope".into());
+        graph.nodes.push(GraphNode {
+            id: "scope".into(),
+            kind: "package".into(),
+            ..Default::default()
+        });
+        let scoped = request(&graph, &["scope"], "architecture");
+        assert_eq!(scoped.anchors.len(), 1);
+        assert_eq!(scoped.anchors[0].symbol, "node-1");
+        let chosen = request(&graph, &["scope", "node-2"], "flow");
+        assert_eq!(
+            chosen
+                .anchors
+                .iter()
+                .map(|a| a.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["node-2", "node-1"]
+        );
+        // 手动阅读的两个节点没有调用边，不应补出虚构关系。
+        assert!(
+            ai::request_context(&graph, &chosen).unwrap()["edges"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 fn config(route: &str) -> AiConfig {
     AiConfig {
         mode: "compatible-api".into(),

@@ -76,6 +76,15 @@ pub struct SourceAnchor {
     pub analysis_config: String,
 }
 
+/// 文件清单中的待解析入口。它只说明真实路径，不是可引用的源码锚点。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PendingSource {
+    pub path: String,
+    /// file | directory；入口处按当前项目清单校验。
+    pub kind: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphNode {
@@ -89,6 +98,8 @@ pub struct GraphNode {
     pub package_id: String,
     #[serde(default)]
     pub source: Option<SourceAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_source: Option<PendingSource>,
     #[serde(default)]
     pub visibility: String,
     #[serde(default)]
@@ -202,15 +213,15 @@ pub struct AnalysisConfig {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
-            // 中型项目推荐预算：更大的项目仍可以在设置中显式提高上限。
-            max_files: 5000,
+            // 中大型项目推荐预算；实际图仍受独立数量/字节预算约束，画布按需呈现。
+            max_files: 10_000,
             max_file_bytes: 2 * 1024 * 1024,
-            max_total_bytes: 64 * 1024 * 1024,
-            max_nodes: 25_000,
-            max_edges: 100_000,
-            max_node_bytes: 12 * 1024 * 1024,
-            max_edge_bytes: 6 * 1024 * 1024,
-            max_graph_bytes: 24 * 1024 * 1024,
+            max_total_bytes: 128 * 1024 * 1024,
+            max_nodes: 50_000,
+            max_edges: 250_000,
+            max_node_bytes: 44 * 1024 * 1024,
+            max_edge_bytes: 16 * 1024 * 1024,
+            max_graph_bytes: 64 * 1024 * 1024,
             features: vec![],
             target: String::new(),
             exclude: vec![
@@ -224,6 +235,99 @@ impl Default for AnalysisConfig {
     }
 }
 impl AnalysisConfig {
+    /// 只在加载当前工作区配置时迁移完整旧推荐组合，不能用于反序列化历史图。
+    /// 早期只存三个预算字段；只有原文确实缺少其余字段时，才接受 serde 补齐的组合。
+    /// 任一已保存预算偏离这些完整组合都视为自定义，不能逐字段替换。
+    pub(crate) fn upgrade_legacy_budget_defaults(&mut self, original_three_fields: bool) -> bool {
+        const MIB: usize = 1024 * 1024;
+        let current = Self::default();
+        let values = self.budget_values();
+        if values == current.budget_values() {
+            return false;
+        }
+        let legacy_profiles = [
+            // 早期三字段配置分别经过两个旧版本保存后的混合组合。
+            [
+                800,
+                512 * 1024,
+                32 * MIB,
+                6000,
+                60_000,
+                5 * MIB,
+                2 * MIB,
+                8 * MIB,
+            ],
+            [
+                800,
+                512 * 1024,
+                64 * MIB,
+                6000,
+                100_000,
+                12 * MIB,
+                6 * MIB,
+                24 * MIB,
+            ],
+            // 正式发布过的两套完整默认值。
+            [
+                2000,
+                MIB,
+                32 * MIB,
+                12_000,
+                60_000,
+                5 * MIB,
+                2 * MIB,
+                8 * MIB,
+            ],
+            [
+                5000,
+                2 * MIB,
+                64 * MIB,
+                25_000,
+                100_000,
+                12 * MIB,
+                6 * MIB,
+                24 * MIB,
+            ],
+        ];
+        let filled_three_field_profile = [
+            800,
+            512 * 1024,
+            current.max_total_bytes,
+            6000,
+            current.max_edges,
+            current.max_node_bytes,
+            current.max_edge_bytes,
+            current.max_graph_bytes,
+        ];
+        if !legacy_profiles.contains(&values)
+            && !(original_three_fields && values == filled_three_field_profile)
+        {
+            return false;
+        }
+        self.max_files = current.max_files;
+        self.max_file_bytes = current.max_file_bytes;
+        self.max_total_bytes = current.max_total_bytes;
+        self.max_nodes = current.max_nodes;
+        self.max_edges = current.max_edges;
+        self.max_node_bytes = current.max_node_bytes;
+        self.max_edge_bytes = current.max_edge_bytes;
+        self.max_graph_bytes = current.max_graph_bytes;
+        true
+    }
+
+    fn budget_values(&self) -> [usize; 8] {
+        [
+            self.max_files,
+            self.max_file_bytes,
+            self.max_total_bytes,
+            self.max_nodes,
+            self.max_edges,
+            self.max_node_bytes,
+            self.max_edge_bytes,
+            self.max_graph_bytes,
+        ]
+    }
+
     /// 数量与 UTF-8 字节预算共用一个契约；不修改旧配置的显式取值。
     pub fn validate_budgets(&self) -> Result<(), String> {
         for (name, value, min, max) in [

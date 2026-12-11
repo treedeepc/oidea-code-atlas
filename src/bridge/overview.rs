@@ -168,24 +168,17 @@ impl AtlasBridge {
         }
         ai::overview::validate_result(result, request)?;
         let graph = self.current_graph(session)?;
-        let mut evidence = Vec::new();
-        for (anchor_index, anchor) in anchors.iter().enumerate() {
-            let source_id = ai::anchor_key(anchor);
-            let node = graph
-                .nodes
-                .iter()
-                .find(|node| {
-                    node.source
-                        .as_ref()
-                        .is_some_and(|source| ai::anchor_key(source) == source_id)
-                })
-                .ok_or_else(|| BridgeError::new("STALE_SOURCE", "架构证据节点不再属于当前图。"))?;
-            evidence.push(ArchitectureEvidence {
-                source_id,
+        let nodes = ai::overview::evidence_nodes(graph, anchors)?;
+        let evidence = anchors
+            .iter()
+            .zip(nodes)
+            .enumerate()
+            .map(|(anchor_index, (anchor, node))| ArchitectureEvidence {
+                source_id: ai::anchor_key(anchor),
                 node_id: node.id.clone(),
                 anchor_index,
-            });
-        }
+            })
+            .collect();
         Ok(Some(ArchitectureOverview {
             schema_version: 1,
             project_id: request.project_id.clone(),

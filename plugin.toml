@@ -1,8 +1,8 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.16"
-description = "版本绑定的 Rust 源码阅读工作区：结构地图、阅读笔记、路径与 AI 协作。"
+version = "0.1.21"
+description = "版本绑定的 Rust 源码阅读工作区：按需地图、代码阅读向导、笔记与 AI 协作。"
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"
@@ -36,7 +36,7 @@ category = "Atlas"
 
 [[contributes.commands]]
 id = "refresh"
-title = "Atlas：重新分析当前项目"
+title = "Atlas：更新当前项目目录"
 category = "Atlas"
 
 [[contributes.commands]]

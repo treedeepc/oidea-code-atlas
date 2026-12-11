@@ -199,28 +199,66 @@ pub fn make_request(
     Ok(request)
 }
 
+/// 将最多 16 个完整证据锚点映射回当前图，返回顺序与锚点一致。
+/// 仅索引请求的小集合；扫描图时先用轻量定位字段缩小候选，再比较整个锚点。
+/// 完整相等保留 source ID 对所有字段的绑定，不序列化或哈希未选中的源码正文。
+pub fn evidence_nodes<'a>(
+    graph: &'a Graph,
+    anchors: &[SourceAnchor],
+) -> Result<Vec<&'a GraphNode>, String> {
+    if anchors.is_empty() || anchors.len() > MAX_SOURCES {
+        return Err("INVALID_ARCHITECTURE: 架构证据数量无效。".into());
+    }
+    if anchors.iter().any(|anchor| {
+        anchor.project_id != graph.project.id || anchor.snapshot_id != graph.snapshot_id
+    }) {
+        return Err("STALE_SOURCE: 架构证据的项目或快照已过期。".into());
+    }
+    let mut wanted: BTreeMap<(&str, &str, &str), Vec<usize>> = BTreeMap::new();
+    for (index, anchor) in anchors.iter().enumerate() {
+        wanted
+            .entry((&anchor.package.id, &anchor.path, &anchor.kind))
+            .or_default()
+            .push(index);
+    }
+    let mut matched = vec![None; anchors.len()];
+    let mut remaining = anchors.len();
+    for node in &graph.nodes {
+        let Some(source) = &node.source else {
+            continue;
+        };
+        let key = (
+            source.package.id.as_str(),
+            source.path.as_str(),
+            source.kind.as_str(),
+        );
+        let Some(indices) = wanted.get(&key) else {
+            continue;
+        };
+        for &index in indices {
+            if matched[index].is_none() && source == &anchors[index] {
+                matched[index] = Some(node);
+                remaining -= 1;
+            }
+        }
+        // 与原逐锚点 find 一致：相同锚点取图中第一个节点，保留输入顺序和重复项。
+        if remaining == 0 {
+            return Ok(matched.into_iter().map(Option::unwrap).collect());
+        }
+    }
+    Err("STALE_SOURCE: 架构证据不再属于当前分析图。".into())
+}
+
 pub fn request_context(graph: &Graph, request: &AiRequest) -> Result<Value, String> {
     validate_request(request)?;
     let binding = request.overview_binding.as_ref().unwrap();
     if request.project_id != graph.project.id || request.graph_snapshot_id != graph.snapshot_id {
         return Err("STALE_SOURCE: 架构请求的项目或快照已过期，请重新生成。".into());
     }
-    let current: BTreeSet<_> = graph
-        .nodes
+    let selected = evidence_nodes(graph, &request.anchors)?;
+    let selected_paths: BTreeSet<_> = selected
         .iter()
-        .filter_map(|node| node.source.as_ref().map(anchor_key))
-        .collect();
-    if request
-        .anchors
-        .iter()
-        .any(|anchor| !current.contains(&anchor_key(anchor)))
-    {
-        return Err("STALE_SOURCE: 架构证据不再属于当前分析图。".into());
-    }
-    let selected_paths: BTreeSet<_> = request
-        .anchors
-        .iter()
-        .map(|anchor| anchor.path.as_str())
+        .map(|node| node.source.as_ref().unwrap().path.as_str())
         .collect();
     let mut files = own_files(graph);
     files.sort_by_key(|node| {

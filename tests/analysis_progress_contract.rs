@@ -1,0 +1,879 @@
+//! 显式全量任务的小回执、进度与终态合同；只用合成源码和内存宿主。
+use openidea_plugin::{
+    Event, Plugin,
+    mock::MockHost,
+    views::{ViewEvent, Views},
+};
+use openidea_plugin_treedeep_atlas::{
+    Main,
+    model::stable_id,
+    store::{AtlasStore, Files},
+};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(1);
+const ROOT: &str = "/progress-contract";
+const PROGRESS: &str = ".atlas/cache/analysis-progress.json";
+const TASK: &str = ".atlas/cache/analysis-task.json";
+
+struct MockFiles<'a>(&'a MockHost);
+impl Files for MockFiles<'_> {
+    fn read(&self, path: &str) -> Result<Option<String>, String> {
+        let project = self.0.invocation().project().unwrap();
+        if project.exists(path).map_err(|error| error.to_string())? {
+            project
+                .read_file(path)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(None)
+        }
+    }
+    fn write(&self, path: &str, text: &str) -> Result<(), String> {
+        self.0
+            .invocation()
+            .project()
+            .unwrap()
+            .write_file(path, text)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn fixture(extra_files: usize) -> (MockHost, Main) {
+    let host = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "events",
+    ]);
+    host.set_project_root(Some(ROOT));
+    host.add_dir("src");
+    host.add_file(
+        "Cargo.toml",
+        "[package]\nname=\"progress\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    let mut entry = "pub fn entry() {}\n".to_string();
+    for index in 0..extra_files {
+        entry.push_str(&format!("pub mod item_{index:03};\n"));
+        host.add_file(
+            &format!("src/item_{index:03}.rs"),
+            &format!("pub fn step_{index:03}() {{}}\n"),
+        );
+    }
+    host.add_file("src/lib.rs", &entry);
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    (host, plugin)
+}
+
+fn messages_since(host: &MockHost, before: usize) -> Vec<Value> {
+    host.view_messages()
+        .into_iter()
+        .skip(before)
+        .map(|(_, raw)| serde_json::from_str(&raw).unwrap())
+        .collect()
+}
+
+fn call(plugin: &mut Main, host: &MockHost, op: &str, mut payload: Value) -> (Value, Vec<Value>) {
+    if op != "ready" {
+        payload["projectId"] = json!(stable_id("project", ROOT));
+        payload["projectRoot"] = json!(ROOT);
+    }
+    let id = format!("progress-test-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let before = host.view_messages().len();
+    plugin
+        .handle(
+            "atlas",
+            ViewEvent::Message(json!({"requestId":id,"type":op,"payload":payload}).to_string()),
+            &host.invocation(),
+        )
+        .unwrap();
+    let messages = messages_since(host, before);
+    let reply = messages
+        .iter()
+        .find(|message| message["requestId"] == id)
+        .expect("reply")
+        .clone();
+    (reply, messages)
+}
+
+fn success(plugin: &mut Main, host: &MockHost, op: &str, payload: Value) -> Value {
+    let (reply, _) = call(plugin, host, op, payload);
+    assert_eq!(reply["ok"], true, "{op}: {reply}");
+    reply["data"].clone()
+}
+
+fn timer(task: &Value) -> String {
+    stable_id("atlas-batch", task["analysisTask"]["id"].as_str().unwrap())
+}
+
+fn tick(plugin: &mut Main, host: &MockHost, id: &str) -> Vec<Value> {
+    let before = host.view_messages().len();
+    let event = host.fire_timer(id).expect("scheduled task timer");
+    plugin.handle_events(&[event], &host.invocation());
+    messages_since(host, before)
+}
+
+fn cached_text(host: &MockHost, path: &str) -> String {
+    host.invocation()
+        .project()
+        .unwrap()
+        .read_file(path)
+        .unwrap()
+}
+
+#[test]
+fn full_analysis_ack_is_small_batches_only_send_progress_and_final_state_is_sent_once() {
+    let (host, mut plugin) = fixture(64);
+    let old = success(&mut plugin, &host, "ready", json!({}));
+    assert!(!old["graph"].is_null());
+    let tasks_before = host.tasks().len();
+    let (reply, started) = call(&mut plugin, &host, "analyze-project", json!({}));
+    assert_eq!(reply["ok"], true);
+    assert_eq!(started.len(), 1, "begin must only return its ack");
+    let ack = &reply["data"];
+    assert_eq!(ack["projectRoot"], ROOT);
+    assert_eq!(ack["analysisTask"]["requestId"], reply["requestId"]);
+    assert_eq!(ack["analysisTask"]["status"], "running");
+    assert_eq!(ack["analysisProgress"]["completed"], 0);
+    assert!(ack.get("workspace").is_none() && ack.get("graph").is_none());
+    assert!(reply.to_string().len() < 8192);
+    assert_eq!(
+        host.tasks().len(),
+        tasks_before,
+        "ack must not parse sources synchronously"
+    );
+    let id = timer(ack);
+    for completed in [32, 64] {
+        let messages = tick(&mut plugin, &host, &id);
+        assert_eq!(messages.len(), 1);
+        let update = &messages[0];
+        assert_eq!(update["type"], "analysis-progress");
+        assert_eq!(update["data"]["projectId"], ack["projectId"]);
+        assert_eq!(update["data"]["projectRoot"], ROOT);
+        assert_eq!(update["data"]["analysisTask"], ack["analysisTask"]);
+        assert_eq!(update["data"]["analysisProgress"]["completed"], completed);
+        assert_eq!(update["data"]["analysisProgress"]["total"], 65);
+        assert!(update["data"].get("workspace").is_none());
+        assert!(
+            update["data"].get("graph").is_none(),
+            "existing map must not be resent"
+        );
+        assert!(update.to_string().len() < 8192);
+    }
+    let messages = tick(&mut plugin, &host, &id);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["type"], "state");
+    let final_state = &messages[0]["data"];
+    assert_eq!(final_state["analysisTask"]["id"], ack["analysisTask"]["id"]);
+    assert_eq!(final_state["analysisTask"]["status"], "completed");
+    assert_eq!(final_state["analysisMode"], "full");
+    assert!(final_state["analysisProgress"].is_null());
+    assert_eq!(final_state["graph"]["coverage"]["filesAnalyzed"], 65);
+    assert_eq!(final_state["graph"]["coverage"]["filesDiscovered"], 66);
+    assert!(final_state["graph"]["nodes"].as_array().unwrap().len() > 64);
+    assert!(!host.timers().contains_key(&id));
+    assert!(cached_text(&host, PROGRESS).is_empty());
+    let stored: Value = serde_json::from_str(&cached_text(&host, TASK)).unwrap();
+    assert_eq!(stored["task"]["status"], "completed");
+    assert_eq!(
+        final_state["graph"]["coverage"]["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line
+                .as_str()
+                .unwrap()
+                .starts_with("incremental-source-batches:"))
+            .count(),
+        1,
+        "obsolete batch counters must not accumulate",
+    );
+}
+
+#[test]
+fn queued_refresh_timer_during_full_analysis_cannot_retransmit_the_old_map() {
+    let (host, mut plugin) = fixture(64);
+    let old = success(&mut plugin, &host, "ready", json!({}));
+    let ack = success(&mut plugin, &host, "analyze-project", json!({}));
+    let before = host.view_messages().len();
+    // 模拟在新全量开始前就已经进入宿主队列的刷新事件，取消schedule也无法撤回该事件。
+    plugin.handle_events(
+        &[Event::Timer(stable_id(
+            "atlas-refresh",
+            old["projectId"].as_str().unwrap(),
+        ))],
+        &host.invocation(),
+    );
+    assert!(
+        messages_since(&host, before).is_empty(),
+        "retired refresh must not resend full state"
+    );
+    assert!(host.timers().contains_key(&timer(&ack)));
+    let progress = tick(&mut plugin, &host, &timer(&ack));
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0]["type"], "analysis-progress");
+    assert_eq!(progress[0]["data"]["analysisProgress"]["completed"], 32);
+    assert!(progress[0]["data"].get("graph").is_none());
+}
+
+#[test]
+fn replacing_workspace_identity_at_the_same_root_clears_the_old_analysis_task() {
+    let (host, mut plugin) = fixture(64);
+    let old = success(&mut plugin, &host, "ready", json!({}));
+    let ack = success(&mut plugin, &host, "analyze-project", json!({}));
+    let old_timer = timer(&ack);
+    tick(&mut plugin, &host, &old_timer);
+    // 模拟用户完整恢复了另一份合法Atlas工作区，不构造配置/manifest身份不一致的损坏数据。
+    let files = MockFiles(&host);
+    let store = AtlasStore::new(&files, ROOT);
+    let mut replacement = store.load().unwrap();
+    replacement.config.project_id = stable_id("project", "/replacement-workspace");
+    let revision = replacement.revision;
+    store.save(&mut replacement, revision).unwrap();
+    let current = success(&mut plugin, &host, "ready", json!({}));
+    assert_ne!(current["projectId"], old["projectId"]);
+    assert_eq!(current["projectId"], replacement.config.project_id);
+    assert_eq!(current["graph"]["project"]["id"], current["projectId"]);
+    assert_eq!(current["analysisMode"], "on-demand");
+    assert_eq!(current["status"], "catalog");
+    assert!(current["analysisTask"].is_null());
+    assert!(current["analysisProgress"].is_null());
+    assert!(!host.timers().contains_key(&old_timer));
+    let before = host.view_messages().len();
+    plugin.handle_events(&[Event::Timer(old_timer)], &host.invocation());
+    assert!(messages_since(&host, before).is_empty());
+}
+
+#[test]
+fn reactivating_the_same_instance_cannot_leave_a_running_task_without_a_timer() {
+    let (host, mut plugin) = fixture(64);
+    success(&mut plugin, &host, "ready", json!({}));
+    let first = success(&mut plugin, &host, "analyze-project", json!({}));
+    let old_timer = timer(&first);
+    tick(&mut plugin, &host, &old_timer);
+    let checkpoint = cached_text(&host, PROGRESS);
+    let tasks_before = host.tasks().len();
+    plugin.deactivate();
+    assert!(!host.timers().contains_key(&old_timer));
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    let current = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(current["analysisMode"], "on-demand");
+    assert_eq!(current["status"], "catalog");
+    assert_eq!(current["analysisTask"]["status"], "cancelled");
+    assert!(current["analysisProgress"].is_null());
+    assert_eq!(
+        host.tasks().len(),
+        tasks_before,
+        "reactivation must not reparse old sources"
+    );
+    assert_eq!(cached_text(&host, PROGRESS), checkpoint);
+    let before = host.view_messages().len();
+    plugin.handle_events(&[Event::Timer(old_timer)], &host.invocation());
+    assert!(messages_since(&host, before).is_empty());
+    let next = success(&mut plugin, &host, "analyze-project", json!({}));
+    assert_eq!(next["analysisTask"]["status"], "running");
+    assert_ne!(next["analysisTask"]["id"], first["analysisTask"]["id"]);
+    assert!(host.timers().contains_key(&timer(&next)));
+    success(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":next["analysisTask"]["id"]}),
+    );
+}
+
+#[test]
+fn even_a_small_project_returns_ack_before_parsing_and_finishes_on_its_timer() {
+    let (host, mut plugin) = fixture(0);
+    let before = host.tasks().len();
+    let ack = success(&mut plugin, &host, "analyze-project", json!({}));
+    assert_eq!(ack["analysisTask"]["status"], "running");
+    assert_eq!(host.tasks().len(), before);
+    assert!(ack.get("graph").is_none());
+    let messages = tick(&mut plugin, &host, &timer(&ack));
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["type"], "state");
+    assert_eq!(messages[0]["data"]["analysisTask"]["status"], "completed");
+    assert!(
+        messages[0]["data"]["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["name"] == "entry" && node["kind"] == "function")
+    );
+}
+
+#[test]
+fn same_file_listing_with_changed_source_gets_a_new_completed_snapshot() {
+    let (host, mut plugin) = fixture(0);
+    let first = success(&mut plugin, &host, "analyze-project", json!({}));
+    let before = tick(&mut plugin, &host, &timer(&first));
+    let before_graph = &before[0]["data"]["graph"];
+    host.add_file(
+        "src/lib.rs",
+        "pub fn entry() { let updated = 7; let _ = updated; }\n",
+    );
+    let second = success(&mut plugin, &host, "analyze-project", json!({}));
+    let after = tick(&mut plugin, &host, &timer(&second));
+    let after_graph = &after[0]["data"]["graph"];
+    assert_ne!(before_graph["snapshotId"], after_graph["snapshotId"]);
+    assert!(
+        after_graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| { node.get("source").filter(|source| source.is_object()) })
+            .all(|source| source["snapshotId"] == after_graph["snapshotId"])
+    );
+    let third = success(&mut plugin, &host, "analyze-project", json!({}));
+    let unchanged = tick(&mut plugin, &host, &timer(&third));
+    assert_eq!(
+        unchanged[0]["data"]["graph"]["snapshotId"],
+        after_graph["snapshotId"]
+    );
+}
+
+#[test]
+fn first_batch_without_an_existing_map_can_deliver_one_real_preview() {
+    let (host, mut plugin) = fixture(64);
+    let ack = success(&mut plugin, &host, "analyze-project", json!({}));
+    let id = timer(&ack);
+    let first = tick(&mut plugin, &host, &id);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["type"], "analysis-progress");
+    let graph = &first[0]["data"]["graph"];
+    assert!(
+        graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["source"].is_object())
+    );
+    assert_eq!(graph["coverage"]["truncated"], true);
+    assert!(first[0]["data"].get("workspace").is_none());
+    let second = tick(&mut plugin, &host, &id);
+    assert_eq!(second[0]["type"], "analysis-progress");
+    assert!(second[0]["data"].get("graph").is_none());
+    let done = tick(&mut plugin, &host, &id);
+    assert_eq!(done[0]["type"], "state");
+    assert_eq!(done[0]["data"]["analysisTask"]["status"], "completed");
+}
+
+#[test]
+fn cancellation_keeps_checkpoint_and_rejects_old_task_cancels_and_timers() {
+    let (host, mut plugin) = fixture(64);
+    let old = success(&mut plugin, &host, "ready", json!({}));
+    let first = success(&mut plugin, &host, "analyze-project", json!({}));
+    let first_id = timer(&first);
+    tick(&mut plugin, &host, &first_id);
+    let checkpoint = cached_text(&host, PROGRESS);
+    assert!(!checkpoint.is_empty());
+    let (wrong, _) = call(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":"another-task"}),
+    );
+    assert_eq!(wrong["ok"], false);
+    assert_eq!(wrong["error"]["code"], "STALE_ANALYSIS_TASK");
+    assert!(host.timers().contains_key(&first_id));
+    let stopped = success(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":first["analysisTask"]["id"]}),
+    );
+    assert_eq!(stopped["analysisTask"]["status"], "cancelled");
+    assert_eq!(stopped["analysisMode"], "on-demand");
+    assert!(stopped["analysisProgress"].is_null());
+    assert!(!host.timers().contains_key(&first_id));
+    assert_eq!(cached_text(&host, PROGRESS), checkpoint);
+    let retained = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(retained["graph"]["snapshotId"], old["graph"]["snapshotId"]);
+    assert_eq!(retained["analysisMode"], "on-demand");
+    assert!(retained["analysisProgress"].is_null());
+    let second = success(&mut plugin, &host, "analyze-project", json!({}));
+    assert_ne!(second["analysisTask"]["id"], first["analysisTask"]["id"]);
+    let second_checkpoint = cached_text(&host, PROGRESS);
+    let before = host.view_messages().len();
+    plugin.handle_events(&[Event::Timer(first_id)], &host.invocation());
+    assert_eq!(
+        host.view_messages().len(),
+        before,
+        "retired timer must not advance a newer task"
+    );
+    assert_eq!(cached_text(&host, PROGRESS), second_checkpoint);
+    let (late_cancel, _) = call(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":first["analysisTask"]["id"]}),
+    );
+    assert_eq!(late_cancel["error"]["code"], "STALE_ANALYSIS_TASK");
+    assert!(host.timers().contains_key(&timer(&second)));
+    success(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":second["analysisTask"]["id"]}),
+    );
+}
+
+#[test]
+fn batch_failure_has_a_persisted_terminal_task_and_preserves_existing_map_and_checkpoint() {
+    let (host, mut plugin) = fixture(64);
+    let old = success(&mut plugin, &host, "ready", json!({}));
+    let ack = success(&mut plugin, &host, "analyze-project", json!({}));
+    let id = timer(&ack);
+    tick(&mut plugin, &host, &id);
+    let checkpoint = cached_text(&host, PROGRESS);
+    host.add_file(
+        "src/added_after_first_batch.rs",
+        "pub fn changed_listing() {}\n",
+    );
+    let messages = tick(&mut plugin, &host, &id);
+    let failed = messages
+        .iter()
+        .find(|message| message["type"] == "analysis-progress")
+        .expect("failure update");
+    assert_eq!(
+        failed["data"]["analysisTask"]["id"],
+        ack["analysisTask"]["id"]
+    );
+    assert_eq!(failed["data"]["analysisTask"]["status"], "failed");
+    assert_eq!(failed["data"]["analysisMode"], "on-demand");
+    assert!(failed["data"]["analysisProgress"].is_null());
+    assert!(failed["data"].get("graph").is_none());
+    assert!(
+        failed["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("列表已变化")
+    );
+    assert!(!host.timers().contains_key(&id));
+    assert_eq!(cached_text(&host, PROGRESS), checkpoint);
+    let stored: Value = serde_json::from_str(&cached_text(&host, TASK)).unwrap();
+    assert_eq!(stored["task"]["status"], "failed");
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(state["graph"]["snapshotId"], old["graph"]["snapshotId"]);
+    assert_eq!(state["analysisTask"]["status"], "failed");
+    assert_eq!(state["analysisMode"], "on-demand");
+    assert!(state["analysisProgress"].is_null());
+}
+
+fn directory_id(state: &Value, path: &str) -> String {
+    state["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| {
+            node["pendingSource"]["kind"] == "directory" && node["pendingSource"]["path"] == path
+        })
+        .unwrap_or_else(|| panic!("missing directory {path}"))
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .into()
+}
+fn start_directory(plugin: &mut Main, host: &MockHost, state: &Value, path: &str) -> Value {
+    success(
+        plugin,
+        host,
+        "analyze-scope",
+        json!({
+            "nodeId":directory_id(state,path),"directoryAnalysis":true,
+            "expectedSnapshotId":state["graph"]["snapshotId"]
+        }),
+    )
+}
+fn apply_delta(graph: &mut Value, delta: &Value) {
+    assert_eq!(graph["snapshotId"], delta["baseSnapshotId"]);
+    for (list, upserts, removed) in [
+        ("nodes", "upsertNodes", "removeNodeIds"),
+        ("edges", "upsertEdges", "removeEdgeIds"),
+    ] {
+        let removed = delta[removed].as_array().unwrap();
+        let upserts = delta[upserts].as_array().unwrap();
+        let items = graph[list].as_array_mut().unwrap();
+        items.retain(|item| {
+            !removed.contains(&item["id"]) && !upserts.iter().any(|next| next["id"] == item["id"])
+        });
+        items.extend(upserts.iter().cloned());
+        for item in items {
+            if item["source"].is_object() {
+                item["source"]["snapshotId"] = delta["snapshotId"].clone();
+            }
+        }
+    }
+    for key in [
+        "schemaVersion",
+        "snapshotId",
+        "project",
+        "config",
+        "packages",
+        "coverage",
+    ] {
+        graph[key] = delta[key].clone();
+    }
+}
+fn graph_records(graph: &Value, key: &str) -> std::collections::BTreeMap<String, Value> {
+    graph[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| (record["id"].as_str().unwrap().to_string(), record.clone()))
+        .collect()
+}
+fn file_paths(graph: &Value) -> std::collections::BTreeSet<String> {
+    graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["kind"] == "file")
+        .filter_map(|node| node["source"]["path"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn directory_requires_explicit_flag_then_runs_automatically_with_real_cumulative_deltas() {
+    let (host, mut plugin) = fixture(34);
+    host.add_file("outside/never.rs", "pub fn never_read() {}\n");
+    host.add_file(
+        "outside/Cargo.toml",
+        "[package]\nname=\"outside\"\nversion=\"0.1.0\"\n",
+    );
+    host.add_file(
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"progress\"\nversion = \"0.1.0\"\n",
+    );
+    let initial = success(&mut plugin, &host, "ready", json!({}));
+    let tasks = host.tasks().len();
+    let passive = success(
+        &mut plugin,
+        &host,
+        "analyze-scope",
+        json!({
+            "nodeId":directory_id(&initial,"src"),"expectedSnapshotId":initial["graph"]["snapshotId"]
+        }),
+    );
+    assert_eq!(
+        passive["graph"]["snapshotId"],
+        initial["graph"]["snapshotId"]
+    );
+    assert!(passive["analysisTask"].is_null());
+    assert_eq!(
+        host.tasks().len(),
+        tasks,
+        "old page/ordinary directory expansion cannot start source parsing"
+    );
+    let ack = start_directory(&mut plugin, &host, &passive, "src");
+    assert_eq!(
+        host.tasks().len(),
+        tasks,
+        "start returns before source parsing"
+    );
+    assert!(ack.get("graph").is_none());
+    assert_eq!(ack["analysisMode"], "scope");
+    assert_eq!(ack["analysisTask"]["mode"], "scope");
+    assert_eq!(ack["analysisTask"]["scope"]["path"], "src");
+    assert_eq!(ack["analysisProgress"]["batchSize"], 16);
+    assert_eq!(ack["analysisProgress"]["resumable"], false);
+    let id = timer(&ack);
+    let mut displayed = initial["graph"].clone();
+    let mut previous = std::collections::BTreeSet::new();
+    for completed in [16, 32] {
+        let messages = tick(&mut plugin, &host, &id);
+        assert_eq!(messages.len(), 1);
+        let update = &messages[0];
+        assert_eq!(
+            update["type"], "analysis-progress",
+            "task={} warnings={}",
+            update["data"]["analysisTask"], update["data"]["warnings"]
+        );
+        assert!(update["data"].get("graph").is_none());
+        assert_eq!(update["data"]["analysisProgress"]["completed"], completed);
+        assert_eq!(update["data"]["analysisProgress"]["total"], 35);
+        assert_eq!(update["data"]["analysisProgress"]["batchSize"], 16);
+        assert_eq!(
+            update["data"]["analysisUsage"]["snapshotId"],
+            update["data"]["graphDelta"]["snapshotId"]
+        );
+        apply_delta(&mut displayed, &update["data"]["graphDelta"]);
+        assert_eq!(
+            displayed["coverage"]["filesAnalyzed"],
+            update["data"]["analysisUsage"]["values"]["maxFiles"],
+            "coverage counts every unique committed input, including Cargo files"
+        );
+        assert_eq!(
+            displayed["coverage"]["filesAnalyzed"],
+            completed + 2,
+            "directory targets exclude the real Cargo manifest and lock inputs"
+        );
+        assert_eq!(
+            displayed["coverage"]["filesDiscovered"], 39,
+            "global inventory includes the unread other manifest and the actually read lock without double counting"
+        );
+        let paths = file_paths(&displayed);
+        assert!(
+            previous.is_subset(&paths),
+            "earlier page sources must remain present"
+        );
+        assert!(!paths.contains("outside/never.rs"));
+        previous = paths;
+        assert!(
+            displayed["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["pendingSource"]["path"] == "src"
+                    && node["pendingSource"]["kind"] == "directory")
+        );
+        let baseline = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(
+            baseline["graph"]["snapshotId"], displayed["snapshotId"],
+            "ready repairs the current delta baseline without restarting analysis"
+        );
+        assert_eq!(baseline["analysisProgress"]["completed"], completed);
+        assert_eq!(baseline["demandScope"]["completed"], completed);
+        assert_eq!(
+            graph_records(&baseline["graph"], "nodes"),
+            graph_records(&displayed, "nodes"),
+            "delta nodes must equal the authoritative baseline"
+        );
+        assert_eq!(
+            graph_records(&baseline["graph"], "edges"),
+            graph_records(&displayed, "edges"),
+            "delta edges must equal the authoritative baseline"
+        );
+    }
+    let messages = tick(&mut plugin, &host, &id);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["type"], "state");
+    let done = &messages[0]["data"];
+    assert_eq!(done["analysisTask"]["status"], "completed");
+    assert_eq!(done["analysisTask"]["result"]["completed"], 35);
+    assert_eq!(done["analysisTask"]["result"]["total"], 35);
+    assert_eq!(
+        done["graph"]["coverage"]["filesAnalyzed"],
+        done["analysisUsage"]["values"]["maxFiles"]
+    );
+    assert_eq!(done["graph"]["coverage"]["filesAnalyzed"], 37);
+    assert_eq!(done["graph"]["coverage"]["filesDiscovered"], 39);
+    assert_eq!(done["analysisTask"]["result"]["unread"], 0);
+    assert_eq!(done["analysisMode"], "scope");
+    assert!(done["analysisProgress"].is_null());
+    assert!(previous.is_subset(&file_paths(&done["graph"])));
+    assert_eq!(file_paths(&done["graph"]).len(), 35);
+    assert!(!host.timers().contains_key(&id));
+}
+
+#[test]
+fn directory_budget_rejects_new_batch_without_evicting_committed_prefix() {
+    let (host, mut plugin) = fixture(47);
+    for index in 0..47 {
+        let text = (0..5)
+            .map(|function| format!("pub fn step_{index}_{function}() {{}}\n"))
+            .collect::<String>();
+        host.add_file(&format!("src/item_{index:03}.rs"), &text);
+    }
+    let initial = success(&mut plugin, &host, "ready", json!({}));
+    let mut config = initial["workspace"]["config"].clone();
+    config["analysis"]["maxNodes"] = json!(200);
+    let configured = success(
+        &mut plugin,
+        &host,
+        "save-config",
+        json!({
+            "config":config,"expectedRevision":initial["workspace"]["revision"]
+        }),
+    );
+    let ack = start_directory(&mut plugin, &host, &configured, "src");
+    let id = timer(&ack);
+    let mut displayed = configured["graph"].clone();
+    let mut completed = 0;
+    let done = loop {
+        let messages = tick(&mut plugin, &host, &id);
+        let update = &messages[0];
+        if update["type"] == "state" {
+            break update["data"].clone();
+        }
+        apply_delta(&mut displayed, &update["data"]["graphDelta"]);
+        completed = update["data"]["analysisProgress"]["completed"]
+            .as_u64()
+            .unwrap();
+        assert!(completed < 48);
+    };
+    assert!(
+        completed >= 16 && completed < 48,
+        "fixture must accept a real prefix before the aggregate limit"
+    );
+    assert_eq!(done["analysisTask"]["status"], "cancelled");
+    assert_eq!(done["analysisTask"]["reason"], "budget-limit");
+    assert_eq!(done["analysisTask"]["result"]["completed"], completed);
+    assert!(
+        done["analysisTask"]["result"]["attempted"]
+            .as_u64()
+            .unwrap()
+            > completed
+    );
+    assert_eq!(done["analysisTask"]["result"]["total"], 48);
+    assert_eq!(
+        done["graph"]["snapshotId"], displayed["snapshotId"],
+        "rejected batch must not change the accepted source snapshot"
+    );
+    assert_eq!(file_paths(&done["graph"]), file_paths(&displayed));
+    assert_eq!(
+        graph_records(&done["graph"], "nodes"),
+        graph_records(&displayed, "nodes")
+    );
+    assert_eq!(
+        graph_records(&done["graph"], "edges"),
+        graph_records(&displayed, "edges")
+    );
+    assert_eq!(done["analysisMode"], "scope");
+    assert_eq!(done["analysisUsage"]["snapshotId"], displayed["snapshotId"]);
+    assert!(
+        done["analysisUsage"]["values"]["maxNodes"]
+            .as_u64()
+            .unwrap()
+            <= 200
+    );
+    assert!(
+        !done["analysisTask"]["result"]["budgetExceeded"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!host.timers().contains_key(&id));
+    let before = host.view_messages().len();
+    plugin.handle_events(&[Event::Timer(id)], &host.invocation());
+    assert_eq!(
+        host.view_messages().len(),
+        before,
+        "old queued timer cannot read the rejected remainder"
+    );
+}
+
+#[test]
+fn directory_cancel_and_range_replacement_keep_prefix_and_retire_old_timers() {
+    let (host, mut plugin) = fixture(34);
+    host.add_dir("other");
+    host.add_dir("other/src");
+    host.add_file("other/src/lib.rs", "pub fn other() {}\n");
+    let initial = success(&mut plugin, &host, "ready", json!({}));
+    let first = start_directory(&mut plugin, &host, &initial, "src");
+    let old_timer = timer(&first);
+    let update = tick(&mut plugin, &host, &old_timer);
+    let mut displayed = initial["graph"].clone();
+    apply_delta(&mut displayed, &update[0]["data"]["graphDelta"]);
+    let prefix = success(&mut plugin, &host, "ready", json!({}));
+    let second = start_directory(&mut plugin, &host, &prefix, "other");
+    assert_ne!(second["analysisTask"]["id"], first["analysisTask"]["id"]);
+    assert!(!host.timers().contains_key(&old_timer));
+    let before = host.view_messages().len();
+    plugin.handle_events(&[Event::Timer(old_timer)], &host.invocation());
+    assert_eq!(host.view_messages().len(), before);
+    let (stale, _) = call(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":first["analysisTask"]["id"]}),
+    );
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["error"]["code"], "STALE_ANALYSIS_TASK");
+    let cancelled = success(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":second["analysisTask"]["id"]}),
+    );
+    assert_eq!(cancelled["analysisTask"]["status"], "cancelled");
+    assert_eq!(cancelled["analysisMode"], "scope");
+    let final_state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(final_state["graph"]["snapshotId"], displayed["snapshotId"]);
+    assert_eq!(file_paths(&final_state["graph"]), file_paths(&displayed));
+}
+
+#[test]
+fn native_directory_command_starts_one_background_task_and_keeps_directory_focus() {
+    let (host, mut plugin) = fixture(20);
+    host.add_dir("src");
+    let initial = success(&mut plugin, &host, "ready", json!({}));
+    let pending = directory_id(&initial, "src");
+    host.select_paths(&[&format!("{ROOT}/src")]);
+    let tasks = host.tasks().len();
+    plugin
+        .run_command("analyze-current", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(
+        host.tasks().len(),
+        tasks,
+        "native directory command must acknowledge before reading sources"
+    );
+    let started = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(started["analysisTask"]["status"], "running");
+    assert_eq!(started["analysisTask"]["mode"], "scope");
+    assert_eq!(started["pendingFileFocus"]["nodeId"], pending);
+    let id = timer(&started);
+    let first = tick(&mut plugin, &host, &id);
+    assert_eq!(first[0]["data"]["analysisProgress"]["completed"], 16);
+    let current = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(current["pendingFileFocus"]["nodeId"], pending);
+    let finished = tick(&mut plugin, &host, &id);
+    assert_eq!(finished[0]["data"]["analysisTask"]["status"], "completed");
+    assert_eq!(
+        finished[0]["data"]["analysisTask"]["result"]["completed"],
+        21
+    );
+    assert_eq!(finished[0]["data"]["pendingFileFocus"]["nodeId"], pending);
+}
+
+#[test]
+fn directory_source_change_fails_the_task_but_preserves_committed_graph_and_usage() {
+    let (host, mut plugin) = fixture(34);
+    let initial = success(&mut plugin, &host, "ready", json!({}));
+    let ack = start_directory(&mut plugin, &host, &initial, "src");
+    let id = timer(&ack);
+    let first = tick(&mut plugin, &host, &id);
+    let mut displayed = initial["graph"].clone();
+    apply_delta(&mut displayed, &first[0]["data"]["graphDelta"]);
+    let old_usage = first[0]["data"]["analysisUsage"].clone();
+    host.add_file("src/item_000.rs", "pub fn changed_source() {}\n");
+    let before = host.view_messages().len();
+    plugin.handle_events(
+        &[Event::FileSaved(format!("{ROOT}/src/item_000.rs"))],
+        &host.invocation(),
+    );
+    let states = messages_since(&host, before);
+    assert_eq!(
+        states
+            .iter()
+            .filter(|message| message["type"] == "state")
+            .count(),
+        1,
+        "source changes publish the terminal prefix only once"
+    );
+    let stopped = states
+        .iter()
+        .rev()
+        .find(|message| message["type"] == "state")
+        .unwrap();
+    let data = &stopped["data"];
+    assert_eq!(data["analysisTask"]["status"], "failed");
+    assert_eq!(data["analysisTask"]["result"]["completed"], 16);
+    assert_eq!(data["analysisMode"], "scope");
+    assert_eq!(data["analysisUsage"], old_usage);
+    assert_eq!(data["graph"]["snapshotId"], displayed["snapshotId"]);
+    assert_eq!(
+        graph_records(&data["graph"], "nodes"),
+        graph_records(&displayed, "nodes")
+    );
+    assert_eq!(
+        graph_records(&data["graph"], "edges"),
+        graph_records(&displayed, "edges")
+    );
+    assert!(!host.timers().contains_key(&id));
+}

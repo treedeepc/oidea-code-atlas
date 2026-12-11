@@ -15,6 +15,28 @@ const MAX_RECORDS: usize = 10_000;
 const DEFAULT_IGNORE: &str =
     "# Atlas 的项目阅读数据默认不纳入 Git；按团队约定显式选择共享内容。\n*\n";
 
+/// serde 补齐后无法区分旧缺省值和用户明确保存的相同数值，必须核对原始字段。
+fn has_original_three_budget_fields(config: &serde_json::Value) -> bool {
+    let Some(analysis) = config
+        .get("analysis")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    ["maxFiles", "maxFileBytes", "maxNodes"]
+        .iter()
+        .all(|key| analysis.contains_key(*key))
+        && [
+            "maxTotalBytes",
+            "maxEdges",
+            "maxNodeBytes",
+            "maxEdgeBytes",
+            "maxGraphBytes",
+        ]
+        .iter()
+        .all(|key| !analysis.contains_key(*key))
+}
+
 /// 路径始终相对当前绑定项目；NotFound 返回 None，权限/损坏等错误必须保留。
 /// 宿主负责单文件原子写；本层不假设存在跨文件事务或跨进程锁。
 pub trait Files {
@@ -164,6 +186,12 @@ impl<'a> AtlasStore<'a> {
     }
 
     pub fn load(&self) -> Result<WorkspaceData, String> {
+        self.load_with_budget_upgrade().map(|(data, _)| data)
+    }
+
+    /// 返回当前配置是否升级了整组旧默认预算，供宿主提示重新分析。
+    /// 加载不写磁盘；正常保存流程负责提交新配置，历史图与不可变记录保持原样。
+    pub fn load_with_budget_upgrade(&self) -> Result<(WorkspaceData, bool), String> {
         let (_, manifest) = self.manifest()?;
         let raw_config = self.read_bounded(CONFIG)?;
         // 清单被删时不能把已有学习成果误认为全新项目，标记也覆盖配置同时丢失的情形。
@@ -172,9 +200,9 @@ impl<'a> AtlasStore<'a> {
         {
             return Err("Atlas 清单缺失，已有数据已保留；请检查 .atlas/recovery.json 或导出备份后恢复，不能直接初始化空库".into());
         }
-        let config = match raw_config {
+        let mut config = match raw_config.as_deref() {
             Some(text) => {
-                let config: AtlasConfig = toml::from_str(&text)
+                let config: AtlasConfig = toml::from_str(text)
                     .map_err(|e| format!("Atlas 配置解析失败，原文件已保留：{e}"))?;
                 validate_config(&config)?;
                 config
@@ -189,25 +217,44 @@ impl<'a> AtlasStore<'a> {
         };
         validate_config(&config)?;
         let Some(m) = manifest else {
-            return Ok(WorkspaceData {
-                schema_version: SCHEMA_VERSION,
-                config,
-                view: ViewState {
-                    zoom: 1.0,
-                    tab: "map".into(),
+            return Ok((
+                WorkspaceData {
+                    schema_version: SCHEMA_VERSION,
+                    config,
+                    view: ViewState {
+                        zoom: 1.0,
+                        tab: "map".into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            });
+                false,
+            ));
         };
         if m.project_id != config.project_id {
             return Err("配置与清单的项目身份不一致，请保留文件并恢复匹配的配置".into());
         }
-        let committed_config: AtlasConfig = self.read_record(&m.config, "local")?;
+        let committed_record: serde_json::Value = self.read_record(&m.config, "local")?;
+        let committed_config: AtlasConfig = serde_json::from_value(committed_record.clone())
+            .map_err(|error| format!("Atlas 清单配置解析失败，原文件已保留：{error}"))?;
         validate_config(&committed_config)?;
         if committed_config.project_id != m.project_id {
             return Err("清单中的项目配置身份不一致".into());
         }
+        // 文件与已提交配置不同可能是用户的手工调整，不能把它当旧默认覆盖。
+        // 同时避免迁移造成随后保存时的外部配置冲突检查失真。
+        let original_three_fields = match raw_config.as_deref() {
+            Some(text) => {
+                let raw_value: serde_json::Value = toml::from_str(text)
+                    .map_err(|error| format!("Atlas 配置解析失败，原文件已保留：{error}"))?;
+                has_original_three_budget_fields(&raw_value)
+            }
+            None => has_original_three_budget_fields(&committed_record),
+        };
+        let budget_upgraded = equivalent(&config, &committed_config)?
+            && config
+                .analysis
+                .upgrade_legacy_budget_defaults(original_three_fields);
         let mut consumed = 0;
         let data = WorkspaceData {
             schema_version: m.schema_version,
@@ -232,7 +279,7 @@ impl<'a> AtlasStore<'a> {
             view: self.read_record_budget(&m.view, "local", &mut consumed)?,
         };
         validate_workspace(&data)?;
-        Ok(data)
+        Ok((data, budget_upgraded))
     }
 
     pub fn save(&self, data: &mut WorkspaceData, expected_revision: u64) -> Result<(), String> {

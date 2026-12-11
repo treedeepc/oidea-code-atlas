@@ -427,6 +427,10 @@ mod tests {
             dirty: false,
             progress: None,
             staging_graph: None,
+            analysis_task: None,
+            analysis_mode: "on-demand".into(),
+            demand: demand::DemandState::default(),
+            scope_analysis: None,
         }
     }
 

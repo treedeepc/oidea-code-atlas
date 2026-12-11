@@ -1,4 +1,4 @@
-//! 大项目只由独立 Timer 小批次处理；支持宿主实例回收后的真实文件检查点恢复。
+//! 全量分析只由显式任务启动；Timer 小批次处理，重载不能自动恢复旧任务。
 use openidea_plugin::{
     Event, FilesChanged, Plugin,
     mock::MockHost,
@@ -12,7 +12,11 @@ static NEXT: AtomicUsize = AtomicUsize::new(1);
 const ROOT: &str = "/incremental-project";
 const CAPS: &[&str] = &["project.read", "project.write", "editor.read", "events"];
 
-fn request(plugin: &mut Main, host: &MockHost, op: &str, payload: Value) -> Value {
+fn request(plugin: &mut Main, host: &MockHost, op: &str, mut payload: Value) -> Value {
+    if op != "ready" {
+        payload["projectId"] = json!(stable_id("project", ROOT));
+        payload["projectRoot"] = json!(ROOT);
+    }
     let id = format!("batch-test-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let before = host.view_messages().len();
     plugin
@@ -42,16 +46,23 @@ fn fixture() -> (MockHost, Main, Value) {
     host.add_file("src/lib.rs", "pub fn top() {}\n");
     let mut plugin = Main::default();
     plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    let catalog = request(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(catalog["status"], "catalog");
+    // 先显式生成一个可持久化的已完成图；临时目录骨架在重载时可以按新清单重建。
+    let started = request(&mut plugin, &host, "analyze-project", json!({}));
+    let timer = stable_id(
+        "atlas-batch",
+        started["analysisTask"]["id"].as_str().unwrap(),
+    );
+    plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
     let ready = request(&mut plugin, &host, "ready", json!({}));
-    assert!(matches!(
-        ready["status"].as_str(),
-        Some("ready" | "partial")
-    ));
+    assert_eq!(ready["analysisTask"]["status"], "completed");
+    assert_eq!(ready["status"], "partial");
     (host, plugin, ready)
 }
 
 #[test]
-fn large_project_uses_bounded_batches_resumes_and_does_not_rebuild_cached_graph_on_ready() {
+fn explicit_full_analysis_uses_bounded_batches_and_reload_requires_a_new_request() {
     let (host, mut plugin, previous) = fixture();
     // 最早准入的调用者指向最后一批才发现的符号，验证反向补齐。
     host.add_file(
@@ -72,20 +83,18 @@ fn large_project_uses_bounded_batches_resumes_and_does_not_rebuild_cached_graph_
     let state = request(
         &mut plugin,
         &host,
-        "refresh",
+        "analyze-project",
         json!({
             "projectId":previous["projectId"], "expectedSnapshotId":previous["graph"]["snapshotId"]
         }),
     );
     assert_eq!(state["status"], "loading");
     assert_eq!(state["analysisProgress"]["completed"], 0);
-    assert_eq!(
-        state["graph"]["snapshotId"],
-        previous["graph"]["snapshotId"]
-    );
-    let timer = stable_id("atlas-batch", state["projectId"].as_str().unwrap());
+    assert!(state.get("graph").is_none());
+    assert!(state.get("workspace").is_none());
+    let timer = stable_id("atlas-batch", state["analysisTask"]["id"].as_str().unwrap());
     assert!(host.timers().contains_key(&timer));
-    plugin.handle_events(&[Event::Timer(timer.clone())], &host.invocation());
+    plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
     let after_one = request(&mut plugin, &host, "ready", json!({}));
     assert_eq!(after_one["status"], "loading");
     assert_eq!(after_one["analysisProgress"]["completed"], 32);
@@ -95,17 +104,41 @@ fn large_project_uses_bounded_batches_resumes_and_does_not_rebuild_cached_graph_
         after_one["graph"]["snapshotId"],
         previous["graph"]["snapshotId"]
     );
-    // 模拟同一宿主打开的 Wasm 实例被回收；游标必须从文件与检查过的图恢复。
+    // 回收后的 ready 只建轻目录骨架；旧大图留在缓存，不能自行恢复全项目扫描。
     plugin = Main::default();
     plugin.activate(&host.context("treedeep.atlas")).unwrap();
-    let resumed = request(&mut plugin, &host, "ready", json!({}));
-    assert_eq!(resumed["analysisProgress"]["completed"], 32);
-    assert_eq!(
-        resumed["graph"]["snapshotId"],
-        previous["graph"]["snapshotId"]
+    let paused = request(&mut plugin, &host, "ready", json!({}));
+    assert!(paused["analysisProgress"].is_null());
+    assert_eq!(paused["analysisTask"]["status"], "cancelled");
+    assert_eq!(paused["status"], "catalog");
+    assert_eq!(paused["analysisMode"], "on-demand");
+    assert!(
+        paused["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| { node["source"].is_null() })
+    );
+    let cached: Value = serde_json::from_str(
+        &host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(".atlas/cache/graph.json")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cached["snapshotId"], previous["graph"]["snapshotId"]);
+    plugin.handle_events(&[Event::Timer(timer)], &host.invocation());
+    let restarted = request(&mut plugin, &host, "analyze-project", json!({}));
+    assert_eq!(restarted["analysisProgress"]["completed"], 0);
+    assert_ne!(restarted["analysisTask"]["id"], state["analysisTask"]["id"]);
+    let timer = stable_id(
+        "atlas-batch",
+        restarted["analysisTask"]["id"].as_str().unwrap(),
     );
     for _ in 0..4 {
-        plugin.handle_events(&[Event::Timer(timer.clone())], &host.invocation());
+        plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
     }
     let final_state = request(&mut plugin, &host, "ready", json!({}));
     assert!(final_state["analysisProgress"].is_null(), "{final_state}");
@@ -176,17 +209,20 @@ fn source_edits_during_batches_pause_without_replacing_previous_relationships() 
     for n in 0..64 {
         host.add_file(&format!("src/extra/m_{n:03}.rs"), "pub fn f() {}\n");
     }
-    let _ = request(
+    let started = request(
         &mut plugin,
         &host,
-        "refresh",
+        "analyze-project",
         json!({
             "projectId":baseline["projectId"],
             "expectedSnapshotId":baseline["graph"]["snapshotId"]
         }),
     );
-    let timer = stable_id("atlas-batch", baseline["projectId"].as_str().unwrap());
-    plugin.handle_events(&[Event::Timer(timer.clone())], &host.invocation());
+    let timer = stable_id(
+        "atlas-batch",
+        started["analysisTask"]["id"].as_str().unwrap(),
+    );
+    plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
     assert_eq!(
         request(&mut plugin, &host, "ready", json!({}))["analysisProgress"]["completed"],
         32

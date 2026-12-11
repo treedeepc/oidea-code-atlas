@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="./atlas.css">
   <link rel="stylesheet" href="./atlas-overview.css">
   <link rel="stylesheet" href="./atlas-budgets.css">
+  <link rel="stylesheet" href="./atlas-reading.css">
   <script type="module" src="./atlas.js"></script>
 </head>
 <body>
@@ -23,7 +24,9 @@
         <button class="icon-button" id="settings-open" title="分析与 AI 设置" aria-label="分析与 AI 设置">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg>
         </button>
-        <button class="button primary compact" id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg><span>分析项目</span></button>
+        <button class="button primary compact" id="refresh" title="更新目录和已选择的源码范围"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg><span>更新目录</span></button>
+        <button class="button compact" id="analyze-project" title="手动执行全项目分析，可请求停止">分析全项目</button>
+        <button class="button compact" id="analysis-cancel" hidden>停止分析</button>
       </div>
     </header>
 
@@ -46,6 +49,7 @@
     </div>
 
     <div id="banner" class="banner" role="status" hidden><span id="banner-text"></span><button class="text-button" id="banner-dismiss" aria-label="关闭提示">关闭</button></div>
+    <div id="analysis-budget-pending" class="analysis-budget-pending" role="status" hidden><span id="analysis-budget-pending-message"></span><button id="analysis-budget-review" class="text-button" type="button">查看预算差异</button></div>
 
     <main class="workspace">
       <section id="overview-panel" class="page-panel overview-panel" aria-label="项目总览">
@@ -73,7 +77,7 @@
       <section id="map-panel" class="page-panel map-panel" aria-label="地图探索" hidden>
         <div class="map-commandbar">
           <div class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="node-search" type="search" placeholder="搜索符号、包或路径…" aria-label="搜索符号、包或路径" autocomplete="off"><kbd>/</kbd></div>
-          <label class="compact-field"><span class="sr-only">节点类型</span><select id="kind-filter"><option value="all">全部节点</option><option value="entry">入口</option><option value="package">包</option><option value="module">模块 / 文件</option><option value="function">函数 / 方法</option><option value="type">类型 / 实现</option><option value="macro">宏</option></select></label>
+          <label class="compact-field"><span class="sr-only">节点类型</span><select id="kind-filter"><option value="all">全部节点</option><option value="entry">入口</option><option value="package">包</option><option value="module">目录 / 模块 / 文件</option><option value="function">函数 / 方法</option><option value="type">类型 / 实现</option><option value="macro">宏</option></select></label>
           <label class="compact-field"><span class="sr-only">关系类型</span><select id="edge-filter"><option value="all">全部关系</option><option value="contains">结构包含</option><option value="calls">调用</option><option value="references">引用</option><option value="implements">实现</option><option value="declares-dependency">声明依赖</option><option value="resolves-dependency">解析依赖</option><option value="locks-dependency">锁文件依赖</option><option value="uses-type">使用类型</option></select></label>
           <label class="check compact-check"><input id="show-candidates" type="checkbox" checked><span>候选关系</span></label>
           <label class="check compact-check" title="大型图默认收起部分跨包连线，选中节点可查看对应关系"><input id="show-all-edges" type="checkbox"><span>全部连线</span></label>
@@ -93,12 +97,12 @@
           <div class="graph-column">
             <div class="graph-statusbar">
               <div class="graph-info" id="graph-info" role="status"></div>
-              <div class="graph-legend" aria-label="关系图例"><span><i class="structure" aria-hidden="true"></i>结构</span><span><i class="call" aria-hidden="true"></i>调用 → 被调</span><span><i class="dependency" aria-hidden="true"></i>依赖</span><span><i class="candidate" aria-hidden="true"></i>候选关系</span></div>
               <div class="edge-selection" id="edge-selection" hidden><span id="edge-selection-text"></span><button class="text-button" id="clear-edge-selection" aria-label="取消连线选择">取消选择</button></div>
             </div>
             <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击节点在 Atlas 中阅读，右键节点选择「跳转 Source」可在编辑器定位。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
               <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
               <div class="graph-empty" id="graph-empty"><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>
+              <div class="graph-legend" aria-label="关系图例"><span><i class="structure" aria-hidden="true"></i>结构</span><span><i class="call" aria-hidden="true"></i>调用 → 被调</span><span><i class="dependency" aria-hidden="true"></i>依赖</span><span><i class="candidate" aria-hidden="true"></i>候选关系</span></div>
             </div>
             <div class="graph-footer" aria-label="地图操作">
               <div class="selection-actions" id="selection-actions">
@@ -106,17 +110,61 @@
                 <button class="text-button needs-node" id="focus-node" disabled>聚焦</button>
                 <button class="text-button needs-node" id="upstream" disabled>上游</button>
                 <button class="text-button needs-node" id="downstream" disabled>下游</button>
-                <button class="text-button needs-node" id="pin-node" disabled>固定</button>
+                <button class="text-button needs-node" id="pin-node" disabled>保留节点</button>
                 <button class="text-button needs-node" id="hide-node" disabled>隐藏</button>
-                <button class="text-button needs-node" id="add-path" disabled>＋阅读路径</button>
+                <button class="text-button needs-node" id="add-path" disabled>阅读向导</button>
               </div>
               <div class="graph-zoom" aria-label="地图缩放"><button aria-label="缩小地图" id="zoom-out">−</button><span id="zoom-label">100%</span><button aria-label="放大地图" id="zoom-in">＋</button><button id="zoom-fit" aria-label="适应地图大小" title="适应地图 · 0"></button></div>
             </div>
-            <details class="path-panel" id="path-panel"><summary><span>阅读路径与静态流程</span><span id="path-count" class="count">0</span></summary>
-              <div class="path-tools"><input id="path-target" type="text" placeholder="输入终点的完整符号名" aria-label="路径终点完整符号名" list="path-targets"><datalist id="path-targets"></datalist><button class="button small" id="find-path">查找有向路径</button><button class="text-button" id="clear-path">清空</button></div>
-              <ol id="reading-path" class="reading-path"></ol>
-              <div class="flow-controls"><button class="button small" id="flow-prev" aria-label="上一节点">←</button><span id="flow-position">选择路径后逐步阅读</span><button class="button small" id="flow-next" aria-label="下一节点">→</button><button class="text-button" id="flow-explain">请求流程讲解</button><button class="text-button" id="path-to-reading">写阅读摘要</button></div>
-              <p class="help-text">逐步高亮的是源码节点与静态关系；候选调用不代表真实运行轨迹。</p>
+            <details class="path-panel reading-guide" id="path-panel">
+              <summary><span>代码阅读向导</span><span id="path-count" class="count">0</span></summary>
+              <div class="guide-body">
+                <div class="guide-tabs" role="tablist" aria-label="选择阅读路线的方式">
+                  <button type="button" id="guide-recommended-tab" data-guide-mode="recommended" role="tab" aria-controls="guide-recommended-panel" aria-selected="true">推荐路线</button>
+                  <button type="button" id="guide-custom-tab" data-guide-mode="custom" role="tab" aria-controls="guide-custom-panel" aria-selected="false" tabindex="-1">自定义路线</button>
+                </div>
+                <section id="guide-recommended-panel" class="guide-mode-panel" role="tabpanel" aria-labelledby="guide-recommended-tab">
+                  <div class="guide-start">
+                    <div class="guide-start-identity"><span class="guide-label">从这里开始</span><strong id="guide-start-label">尚未选择节点</strong></div>
+                    <div class="guide-start-actions"><button type="button" class="text-button" id="guide-use-selected">使用当前节点</button><button type="button" class="text-button" id="guide-refresh" aria-label="刷新推荐路线">刷新</button></div>
+                  </div>
+                  <p class="help-text guide-mode-help">选择一条路线，按步骤了解调用来源、关键调用或外部依赖。</p>
+                  <div id="guide-routes" class="guide-routes" aria-label="推荐阅读路线"></div>
+                  <p id="guide-routes-empty" class="guide-empty">在地图中选择函数或方法，或在「自定义路线」中搜索起点。</p>
+                </section>
+                <section id="guide-custom-panel" class="guide-mode-panel" role="tabpanel" aria-labelledby="guide-custom-tab" hidden>
+                  <p class="help-text guide-mode-help">搜索函数名、完整名称或文件路径，再从结果中选择起点与终点。</p>
+                  <div class="guide-endpoints">
+                    <div class="guide-search-field">
+                      <label for="path-source" class="guide-label">起点</label>
+                      <input id="path-source" type="search" placeholder="搜索起点函数" role="combobox" aria-label="搜索阅读起点" aria-autocomplete="list" aria-expanded="false" aria-controls="path-source-results" aria-describedby="path-source-selection" autocomplete="off" spellcheck="false">
+                      <p id="path-source-selection" class="guide-selected-symbol">尚未选择起点</p>
+                      <ul id="path-source-results" class="guide-search-results" role="listbox" aria-label="匹配的起点" hidden></ul>
+                    </div>
+                    <div class="guide-search-field">
+                      <label for="path-target" class="guide-label">终点</label>
+                      <input id="path-target" type="search" placeholder="搜索终点函数" role="combobox" aria-label="搜索阅读终点" aria-autocomplete="list" aria-expanded="false" aria-controls="path-target-results" aria-describedby="path-target-selection" autocomplete="off" spellcheck="false">
+                      <p id="path-target-selection" class="guide-selected-symbol">尚未选择终点</p>
+                      <ul id="path-target-results" class="guide-search-results" role="listbox" aria-label="匹配的终点" hidden></ul>
+                      <datalist id="path-targets"></datalist>
+                    </div>
+                  </div>
+                  <div class="guide-custom-actions"><button type="button" class="button small primary" id="find-path" disabled>生成阅读路线</button><span class="help-text">沿起点到终点的调用方向查找</span></div>
+                </section>
+                <p id="guide-status" class="guide-status" role="status" aria-live="polite"></p>
+                <section id="guide-active-route" class="guide-active-route" aria-label="当前阅读路线" hidden>
+                  <div class="guide-route-header"><div><h3 id="guide-route-title">当前阅读路线</h3><p id="guide-route-description" class="help-text"></p></div><button type="button" class="text-button" id="clear-path">清空路线</button></div>
+                  <ol id="reading-path" class="reading-path" aria-label="阅读步骤"></ol>
+                  <div class="flow-controls guide-progress"><button type="button" class="button small" id="flow-prev" disabled>上一步</button><span id="flow-position" aria-live="polite">选择路线后逐步阅读</span><button type="button" class="button small" id="flow-next" disabled>下一步</button></div>
+                  <div id="guide-step-details" class="guide-step-details">
+                    <strong id="guide-step-title">本步阅读重点</strong>
+                    <p id="guide-step-purpose">选择一个步骤，查看阅读提示与源码。</p>
+                    <p id="guide-step-evidence" class="help-text"></p>
+                  </div>
+                  <div class="guide-step-actions"><button type="button" class="button small" id="flow-open-source" disabled>打开源码</button><button type="button" class="text-button" id="flow-explain-step" disabled>AI 讲解本步</button><button type="button" class="text-button" id="flow-explain" disabled>AI 讲解路线</button><button type="button" class="text-button" id="path-to-reading" disabled>写阅读摘要</button></div>
+                </section>
+                <p class="help-text guide-evidence-note">路线来自已分析的静态调用关系；候选关系需核对源码，不能代表实际运行顺序。推荐路线无需配置 AI。</p>
+              </div>
             </details>
           </div>
           <div class="panel-splitter" id="inspector-splitter" role="separator" aria-label="调整阅读面板宽度" aria-orientation="vertical" tabindex="0" title="拖动调整阅读面板宽度；双击恢复默认"></div>
@@ -206,7 +254,8 @@
           <summary>分析范围与预算</summary>
           <label class="check"><input type="checkbox" id="config-metadata"><span>显式启用 Cargo metadata</span></label>
           <p class="help-text">启用后，宿主可在项目内运行离线、锁定依赖的 Cargo metadata。缺少工具链或权限时保留清单模式。</p>
-          <div class="analysis-budget-header"><p class="help-text">已有预算保持原值。调整后保存配置，再重新分析。</p><button type="button" class="text-button" id="restore-analysis-budgets">恢复推荐预算</button></div>
+          <div class="analysis-budget-header"><p class="help-text">以下为手动分析全项目的预算。已知旧默认会升级，自定义值保留；默认按需读取，保存后更新目录。</p><button type="button" class="text-button" id="restore-analysis-budgets">恢复推荐预算</button></div>
+          <p id="analysis-budget-settings-status" class="help-text" role="status"></p>
           <div class="analysis-budget-fields" aria-describedby="analysis-budget-help">
             <label class="field"><span>最多读取文件</span><input id="config-max-files" data-analysis-budget="maxFiles" type="number" min="1" max="50000" step="1"><small>1–50,000 个文件</small></label>
             <label class="field"><span>单文件大小（KiB）</span><input id="config-max-file-kib" data-analysis-budget="maxFileBytes" type="number" min="1" max="8192" step="any"><small>1–8,192 KiB</small></label>

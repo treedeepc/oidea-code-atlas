@@ -1,7 +1,10 @@
 //! 项目总览通过真实桥接与 SDK MockHost 验证，不调用任何外部模型。
 use openidea_plugin::views::{ViewEvent, Views};
 use openidea_plugin::{Event, HttpResponse, Plugin, mock::MockHost};
-use openidea_plugin_treedeep_atlas::{Main, ai};
+use openidea_plugin_treedeep_atlas::{
+    Main, ai,
+    model::{AiConfig, AiRequest, Graph, GraphNode, PackageIdentity, SourceAnchor},
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -264,6 +267,39 @@ fn overview_requires_saved_api_configuration_and_secret_without_http_or_agent() 
     );
     assert!(host.requests().is_empty());
     assert!(host.agent_tasks().is_empty());
+    assert!(
+        host.tasks().is_empty(),
+        "未配置模型或密钥时不能先启动源码解析任务"
+    );
+}
+
+#[test]
+fn overview_after_cancelled_full_task_prepares_demand_evidence() {
+    let (host, mut plugin, initial) = setup();
+    add_mock_secret(&host);
+    mock_success(&host);
+    configure(&mut plugin, &host, &initial, "compatible-api");
+    let ack = success(&mut plugin, &host, "analyze-project", json!({}));
+    assert_eq!(ack["analysisTask"]["status"], "running");
+    let cancelled = success(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId": ack["analysisTask"]["id"]}),
+    );
+    assert_eq!(cancelled["analysisMode"], "on-demand");
+    assert_eq!(cancelled["analysisTask"]["status"], "cancelled");
+    let started = start(&mut plugin, &host);
+    assert!(!started["request"]["anchors"].as_array().unwrap().is_empty());
+    let state = finish(&mut plugin, &host, &started["request"]["id"]);
+    assert_eq!(
+        request(&state, &started["request"]["id"])["status"],
+        "completed"
+    );
+    assert_eq!(state["analysisMode"], "on-demand");
+    assert_eq!(state["analysisTask"]["status"], "cancelled");
+    assert!(state["analysisProgress"].is_null());
+    assert_eq!(host.requests().len(), 1);
 }
 
 #[test]
@@ -364,7 +400,16 @@ fn overview_uses_tool_api_under_host_agent_reuses_pending_and_restores_cache() {
     let mut restarted = Main::default();
     let restored = success(&mut restarted, &host, "ready", json!({}));
     assert_eq!(cache(&restored), &saved);
-    assert_eq!(restored["overview"]["staleReasons"], json!([]));
+    assert_eq!(restored["status"], "catalog");
+    assert_eq!(restored["overview"]["staleReasons"], json!(["source"]));
+    assert!(
+        restored["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["source"].is_null()),
+        "重载只列目录，不能把缓存来源伪装成已核验"
+    );
     assert_eq!(host.requests().len(), 1, "重载已保存架构不重复调用模型");
 }
 
@@ -593,12 +638,320 @@ fn overview_sampling_retains_major_source_partitions_when_adapters_dominate() {
     assert!(paths.contains(&"src/lib.rs"));
     assert!(!paths.iter().any(|path| path.starts_with("tests/")));
     let coverage = &started["request"]["overviewBinding"]["coverage"];
-    assert_eq!(coverage["sampled"], true);
-    assert!(coverage["sourceFiles"].as_u64().unwrap() > paths.len() as u64);
+    // 按需模式已在读取之前取样；AI 可能使用全部已读文件，但整仓覆盖仍明确不完整。
+    assert_eq!(coverage["truncated"], true);
+    assert!(
+        coverage["filesAnalyzed"].as_u64().unwrap() < coverage["filesDiscovered"].as_u64().unwrap()
+    );
+    assert!(coverage["sourceFiles"].as_u64().unwrap() >= paths.len() as u64);
+    assert!(coverage["sourceFiles"].as_u64().unwrap() <= 32);
     assert_eq!(
         coverage["evidenceFiles"].as_u64().unwrap(),
         paths.len() as u64
     );
+}
+
+#[test]
+fn overview_tasks_finish_after_direct_and_authorized_start_and_result_save() {
+    for needs_authorization in [false, true] {
+        let (host, mut plugin, state) = setup();
+        add_mock_secret(&host);
+        mock_success(&host);
+        configure(&mut plugin, &host, &state, "compatible-api");
+        let before = host.tasks().len();
+        let restricted: Vec<_> = CAPS
+            .iter()
+            .copied()
+            .filter(|capability| *capability != "net:model.example")
+            .collect();
+        let host = if needs_authorization {
+            host.with_capabilities(&restricted)
+        } else {
+            host
+        };
+        let started = start(&mut plugin, &host);
+        let preparation = host.tasks()[before..].to_vec();
+        assert!(
+            preparation
+                .iter()
+                .any(|task| task.title.contains("准备项目架构图"))
+        );
+        assert!(
+            preparation.iter().all(|task| task.ended),
+            "start must release its task before stream ticks"
+        );
+        let host = if needs_authorization {
+            assert_eq!(started["delivery"], "permission-required");
+            assert!(host.requests().is_empty());
+            let host = host.with_capabilities(CAPS);
+            plugin
+                .run_command(
+                    "continue-api-request",
+                    &host.invocation(),
+                    started["request"]["id"].as_str(),
+                )
+                .unwrap();
+            assert!(
+                host.tasks()[before..]
+                    .iter()
+                    .any(|task| task.title.contains("继续生成项目架构图"))
+            );
+            assert!(host.tasks()[before..].iter().all(|task| task.ended));
+            host
+        } else {
+            assert_eq!(started["delivery"], "streaming");
+            host
+        };
+        let state = finish(&mut plugin, &host, &started["request"]["id"]);
+        assert_eq!(
+            request(&state, &started["request"]["id"])["status"],
+            "completed"
+        );
+        assert_eq!(host.requests().len(), 1);
+        let tasks = host.tasks();
+        assert!(
+            tasks[before..]
+                .iter()
+                .any(|task| task.title.contains("校验并保存项目架构图"))
+        );
+        assert!(
+            tasks[before..].iter().all(|task| task.ended),
+            "save must release its task"
+        );
+        assert_eq!(state["workspace"]["analyses"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn overview_tasks_end_on_http_failure_or_cancelled_transport_without_live_request() {
+    for needs_authorization in [false, true] {
+        for cancelled in [false, true] {
+            let (host, mut plugin, state) = setup();
+            add_mock_secret(&host);
+            configure(&mut plugin, &host, &state, "compatible-api");
+            // SDK MockHost holds its state borrow while invoking on_fetch; returning the
+            // official cancellation error exercises transport cleanup without re-entering it.
+            host.on_fetch(move |_| {
+                if cancelled {
+                    Err(openidea_plugin::Error::Cancelled)
+                } else {
+                    Ok(HttpResponse {
+                        status: 503,
+                        headers: vec![],
+                        body: vec![],
+                    })
+                }
+            });
+            let before = host.tasks().len();
+            let restricted: Vec<_> = CAPS
+                .iter()
+                .copied()
+                .filter(|capability| *capability != "net:model.example")
+                .collect();
+            let host = if needs_authorization {
+                host.with_capabilities(&restricted)
+            } else {
+                host
+            };
+            let host = if needs_authorization {
+                let pending = start(&mut plugin, &host);
+                assert_eq!(pending["delivery"], "permission-required");
+                assert!(host.tasks()[before..].iter().all(|task| task.ended));
+                let host = host.with_capabilities(CAPS);
+                assert!(
+                    plugin
+                        .run_command(
+                            "continue-api-request",
+                            &host.invocation(),
+                            pending["request"]["id"].as_str()
+                        )
+                        .is_err()
+                );
+                assert!(
+                    host.tasks()[before..]
+                        .iter()
+                        .any(|task| task.title.contains("继续生成项目架构图"))
+                );
+                host
+            } else {
+                let response = send(&mut plugin, &host, "overview-request", json!({}));
+                assert_eq!(response["ok"], false);
+                host
+            };
+            let state = tick(&mut plugin, &host);
+            let requests = state["workspace"]["requests"].as_array().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0]["status"], "failed",
+                "authorization={needs_authorization}, cancellation={cancelled}"
+            );
+            assert!(
+                state["workspace"]["analyses"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(state["overview"]["analysisId"].is_null());
+            assert_eq!(host.requests().len(), 1);
+            let tasks = host.tasks();
+            assert!(
+                tasks[before..]
+                    .iter()
+                    .any(|task| task.title.contains("架构图"))
+            );
+            assert!(
+                tasks[before..].iter().all(|task| task.ended),
+                "failure must release every task"
+            );
+        }
+    }
+}
+
+fn evidence_fixture() -> (Graph, AiRequest) {
+    let mut graph = Graph::default();
+    graph.project.id = "project-overview-evidence".into();
+    graph.snapshot_id = "snapshot-overview-evidence".into();
+    // 同一个相对路径可属于两个包；候选定位不能把不同包的源码互换。
+    for (id, package) in [("file-one", "package-one"), ("file-two", "package-two")] {
+        let source = SourceAnchor {
+            project_id: graph.project.id.clone(),
+            snapshot_id: graph.snapshot_id.clone(),
+            package: PackageIdentity {
+                id: package.into(),
+                name: package.into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            },
+            path: "src/lib.rs".into(),
+            kind: "file".into(),
+            symbol: "crate".into(),
+            content_hash: "content-same".into(),
+            excerpt: "pub fn run() {}".into(),
+            analysis_config: "analysis-config-evidence".into(),
+            ..Default::default()
+        };
+        graph.nodes.push(GraphNode {
+            id: id.into(),
+            name: "lib.rs".into(),
+            kind: "file".into(),
+            package_id: package.into(),
+            source: Some(source),
+            ..Default::default()
+        });
+    }
+    graph.coverage.files_analyzed = 2;
+    graph.coverage.files_discovered = 2;
+    let request = ai::overview::make_request(
+        &graph,
+        &AiConfig::default(),
+        None,
+        "2026-12-11T11:00:00Z",
+        0,
+    )
+    .unwrap();
+    (graph, request)
+}
+
+#[test]
+fn overview_evidence_lookup_preserves_exact_identity_order_and_first_match() {
+    let (mut graph, request) = evidence_fixture();
+    let mut duplicate = graph.nodes[1].clone();
+    duplicate.id = "first-equivalent-node".into();
+    graph.nodes.insert(0, duplicate);
+    let mut misleading = graph.nodes[1].clone();
+    misleading.id = "same-location-different-excerpt".into();
+    misleading
+        .source
+        .as_mut()
+        .unwrap()
+        .excerpt
+        .push_str(" changed");
+    graph.nodes.insert(0, misleading);
+    let anchors = vec![
+        request.anchors[1].clone(),
+        request.anchors[0].clone(),
+        request.anchors[1].clone(),
+    ];
+    let expected: Vec<_> = anchors
+        .iter()
+        .map(|anchor| {
+            let source_id = ai::anchor_key(anchor);
+            &graph
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.source
+                        .as_ref()
+                        .is_some_and(|source| ai::anchor_key(source) == source_id)
+                })
+                .unwrap()
+                .id
+        })
+        .collect();
+    let actual = ai::overview::evidence_nodes(&graph, &anchors).unwrap();
+    assert_eq!(
+        actual.iter().map(|node| &node.id).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(actual[0].id, "first-equivalent-node");
+    assert_eq!(actual[0].id, actual[2].id);
+    let context = ai::overview::request_context(&graph, &request).unwrap();
+    let sources = context["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_ne!(sources[0]["citation"], sources[1]["citation"]);
+}
+
+#[test]
+fn overview_evidence_lookup_rejects_unknown_or_changed_anchor_fields() {
+    let (graph, request) = evidence_fixture();
+    let changes: &[(&str, fn(&mut SourceAnchor))] = &[
+        ("project", |anchor| anchor.project_id.push('x')),
+        ("snapshot", |anchor| anchor.snapshot_id.push('x')),
+        ("package-id", |anchor| anchor.package.id.push('x')),
+        ("package-name", |anchor| anchor.package.name.push('x')),
+        ("package-version", |anchor| anchor.package.version.push('x')),
+        ("package-origin", |anchor| anchor.package.source.push('x')),
+        ("package-checksum", |anchor| {
+            anchor.package.checksum = Some("changed".into())
+        }),
+        ("path", |anchor| anchor.path.push('x')),
+        ("kind", |anchor| anchor.kind.push('x')),
+        ("symbol", |anchor| anchor.symbol.push('x')),
+        ("range", |anchor| anchor.range.end.character += 1),
+        ("hash", |anchor| anchor.content_hash.push('x')),
+        ("excerpt", |anchor| anchor.excerpt.push('x')),
+        ("git", |anchor| anchor.git_commit = Some("changed".into())),
+        ("unsaved", |anchor| anchor.unsaved = !anchor.unsaved),
+        ("analysis-config", |anchor| anchor.analysis_config.push('x')),
+    ];
+    for (case, change) in changes {
+        let mut altered = request.clone();
+        change(&mut altered.anchors[0]);
+        assert!(
+            ai::overview::evidence_nodes(&graph, &altered.anchors).is_err(),
+            "{case}"
+        );
+        assert!(
+            ai::overview::request_context(&graph, &altered).is_err(),
+            "{case}"
+        );
+    }
+    let mut missing = graph.clone();
+    missing.nodes.remove(0);
+    assert!(
+        ai::overview::request_context(&missing, &request)
+            .unwrap_err()
+            .starts_with("STALE_SOURCE")
+    );
+    let mut another_snapshot = graph.clone();
+    another_snapshot.snapshot_id.push('x');
+    assert!(
+        ai::overview::request_context(&another_snapshot, &request)
+            .unwrap_err()
+            .starts_with("STALE_SOURCE")
+    );
+    assert!(ai::overview::evidence_nodes(&graph, &[]).is_err());
+    assert!(ai::overview::evidence_nodes(&graph, &vec![request.anchors[0].clone(); 17]).is_err());
 }
 
 #[test]

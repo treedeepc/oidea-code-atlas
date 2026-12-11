@@ -1,0 +1,875 @@
+//! 默认只枚举真实路径；源码与关系按用户选择的范围读取，不恢复旧的整仓大图。
+//! 每次展示一个有独立真实快照的有界分析片，再补无源码锚点的目录骨架。
+use super::*;
+use std::collections::VecDeque;
+
+const CATALOG_FILES: usize = 10_000;
+const PAGE_FILES: usize = 16;
+const RUST_INPUT_FILES: usize = 32;
+const CARGO_INPUT_FILES: usize = 8;
+const INPUT_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_SLOTS: usize = 4;
+const CACHE_VERSION: u32 = 2;
+
+#[derive(Default)]
+pub(super) struct DemandState {
+    initialized: bool,
+    paths: Vec<String>,
+    manifests: Vec<String>,
+    config_hash: String,
+    listing_hash: String,
+    pub(super) analysis_usage: Option<Value>,
+}
+
+impl DemandState {
+    pub(super) fn known_paths(&self) -> BTreeSet<String> {
+        self.paths
+            .iter()
+            .chain(self.manifests.iter())
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CachedFragment {
+    version: u32,
+    fingerprint: String,
+    graph_hash: String,
+    graph: Graph,
+}
+
+pub(super) fn effective_config(saved: &AnalysisConfig) -> AnalysisConfig {
+    let mut config = saved.clone();
+    config.max_files = config.max_files.min(RUST_INPUT_FILES + CARGO_INPUT_FILES);
+    config.max_total_bytes = config.max_total_bytes.min(INPUT_BYTES);
+    config.max_nodes = config.max_nodes.min(6000);
+    config.max_edges = config.max_edges.min(24_000);
+    config.max_node_bytes = config.max_node_bytes.min(6 * 1024 * 1024);
+    config.max_edge_bytes = config.max_edge_bytes.min(2 * 1024 * 1024);
+    config.max_graph_bytes = config.max_graph_bytes.min(8 * 1024 * 1024);
+    config
+}
+
+// 用与图传输相同的 serde 编码计数；不为统计额外分配完整 JSON 缓冲区。
+#[derive(Default)]
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("JSON byte count overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize> {
+    let mut count = JsonByteCounter::default();
+    serde_json::to_writer(&mut count, value)
+        .map_err(|error| BridgeError::new("SERIALIZE_ERROR", error.to_string()))?;
+    Ok(count.0)
+}
+
+// 仅测本次真实输入和分析片；目录骨架不是已解析源码，不能混入这组预算用量。
+// 结果绑定来源快照后保存在 DemandState，普通 state/selection 更新不重新遍历图。
+fn measure_usage(input: &ProjectInput, graph: &Graph) -> Result<Value> {
+    Ok(json!({
+        "projectId": graph.project.id,
+        "snapshotId": graph.snapshot_id,
+        "values": {
+            "maxFiles": input.files.len(),
+            "maxFileBytes": input.files.iter().map(|file| file.text.len()).max().unwrap_or(0),
+            "maxTotalBytes": input.files.iter().map(|file| file.text.len()).sum::<usize>(),
+            "maxNodes": graph.nodes.len(),
+            "maxEdges": graph.edges.len(),
+            "maxNodeBytes": json_bytes(&graph.nodes)?,
+            "maxEdgeBytes": json_bytes(&graph.edges)?,
+            "maxGraphBytes": json_bytes(graph)?,
+        },
+    }))
+}
+
+fn config_hash(config: &AnalysisConfig) -> String {
+    stable_id(
+        "demand-config",
+        &serde_json::to_string(config).unwrap_or_default(),
+    )
+}
+
+fn pending_id(project: &str, kind: &str, path: &str) -> String {
+    if kind == "directory" && path.is_empty() {
+        stable_id("project-node", project)
+    } else {
+        stable_id("pending-source", &format!("{project}\0{kind}\0{path}"))
+    }
+}
+
+fn parent_path(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn catalog_graph(session: &Session) -> Graph {
+    let id = &session.workspace.config.project_id;
+    let mut graph = Graph {
+        schema_version: SCHEMA_VERSION,
+        snapshot_id: stable_id(
+            "catalog-snapshot",
+            &format!(
+                "{id}\0{}\0{}",
+                session.demand.listing_hash, session.demand.config_hash
+            ),
+        ),
+        project: ProjectInfo {
+            id: id.clone(),
+            root: session.root.clone(),
+            name: session.root.rsplit('/').next().unwrap_or("项目").into(),
+            language: "rust".into(),
+        },
+        config: session.workspace.config.analysis.clone(),
+        ..Default::default()
+    };
+    let mut directories = BTreeSet::from([String::new()]);
+    for path in &session.demand.paths {
+        let mut directory = parent_path(path);
+        while !directory.is_empty() {
+            directories.insert(directory.to_string());
+            directory = parent_path(directory);
+        }
+    }
+    for directory in directories {
+        let root = directory.is_empty();
+        let node_id = pending_id(id, "directory", &directory);
+        let parent = (!root).then(|| pending_id(id, "directory", parent_path(&directory)));
+        graph.nodes.push(GraphNode {
+            id: node_id.clone(),
+            name: if root {
+                graph.project.name.clone()
+            } else {
+                directory.rsplit('/').next().unwrap_or(&directory).into()
+            },
+            qualified_name: directory.clone(),
+            kind: if root { "project" } else { "directory" }.into(),
+            parent_id: parent.clone(),
+            pending_source: Some(PendingSource {
+                path: directory,
+                kind: "directory".into(),
+            }),
+            summary: "真实目录；展开仅浏览结构，可显式分析此目录".into(),
+            ..Default::default()
+        });
+        if let Some(parent) = parent {
+            graph.edges.push(catalog_edge(&parent, &node_id));
+        }
+    }
+    for path in &session.demand.paths {
+        let node_id = pending_id(id, "file", path);
+        let parent = pending_id(id, "directory", parent_path(path));
+        graph.nodes.push(GraphNode {
+            id: node_id.clone(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            qualified_name: path.clone(),
+            kind: "file".into(),
+            parent_id: Some(parent.clone()),
+            pending_source: Some(PendingSource {
+                path: path.clone(),
+                kind: "file".into(),
+            }),
+            summary: "尚未解析；点击后读取此文件及必要的模块入口".into(),
+            ..Default::default()
+        });
+        graph.edges.push(catalog_edge(&parent, &node_id));
+    }
+    graph.coverage.files_discovered = session.demand.paths.len() + session.demand.manifests.len();
+    graph.coverage.truncated = true;
+    graph.coverage.limitations.push(
+        "on-demand-catalog: 仅列出目录和文件，未读取源码；函数、类型和调用关系按需解析。".into(),
+    );
+    graph
+}
+
+fn catalog_edge(from: &str, to: &str) -> GraphEdge {
+    GraphEdge {
+        id: stable_id("catalog-contains", &format!("{from}\0{to}")),
+        from: from.into(),
+        to: to.into(),
+        kind: "contains".into(),
+        confidence: "confirmed".into(),
+        evidence: "真实项目文件清单中的目录包含关系".into(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn detach_catalog(mut graph: Graph) -> Graph {
+    graph.nodes.retain_mut(|node| {
+        if node.kind == "project"
+            && node
+                .pending_source
+                .as_ref()
+                .is_some_and(|pending| pending.kind == "directory" && pending.path.is_empty())
+        {
+            node.pending_source = None;
+            return true;
+        }
+        node.pending_source.is_none()
+    });
+    let retained: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
+    graph.edges.retain(|edge| {
+        !edge.id.starts_with("catalog-contains-")
+            && retained.contains(edge.from.as_str())
+            && retained.contains(edge.to.as_str())
+    });
+    graph
+        .coverage
+        .limitations
+        .retain(|line| !line.starts_with("on-demand-scope:"));
+    graph
+}
+
+pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
+    let catalog = catalog_graph(session);
+    let actual_files: BTreeMap<_, _> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "file" && !node.external)
+        .filter_map(|node| {
+            node.source
+                .as_ref()
+                .map(|source| (source.path.clone(), node.id.clone()))
+        })
+        .collect();
+    let mut node_ids: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.clone()).collect();
+    let mut replacement = BTreeMap::new();
+    for node in catalog.nodes {
+        if node.kind == "project"
+            && let Some(existing) = graph.nodes.iter_mut().find(|existing| {
+                existing.id == node.id && existing.kind == "project" && existing.source.is_none()
+            })
+        {
+            // 真实项目根同时提供目录入口，保留其名称、说明和源码图身份。
+            existing.pending_source = node.pending_source.clone();
+            continue;
+        }
+        if let Some(pending) = &node.pending_source
+            && pending.kind == "file"
+            && let Some(actual) = actual_files.get(&pending.path)
+        {
+            replacement.insert(node.id, actual.clone());
+            continue;
+        }
+        if node_ids.insert(node.id.clone()) {
+            graph.nodes.push(node);
+        }
+    }
+    let mut edge_ids: BTreeSet<_> = graph.edges.iter().map(|edge| edge.id.clone()).collect();
+    for mut edge in catalog.edges {
+        if let Some(actual) = replacement.get(&edge.to) {
+            edge.to.clone_from(actual);
+            edge.id = stable_id("catalog-contains", &format!("{}\0{}", edge.from, edge.to));
+        }
+        if node_ids.contains(&edge.from)
+            && node_ids.contains(&edge.to)
+            && edge_ids.insert(edge.id.clone())
+        {
+            graph.edges.push(edge);
+        }
+    }
+    graph.coverage.files_discovered = graph
+        .coverage
+        .files_discovered
+        .max(catalog.coverage.files_discovered);
+    graph.coverage.truncated = true;
+    graph.coverage.limitations.push(
+        "on-demand-scope: 当前快照只包含本次范围及必要入口；其余目录和文件仍是无源码锚点的清单。"
+            .into(),
+    );
+    graph
+}
+
+fn valid_selection(session: &Session, selection: &AnalysisSelection) -> Result<AnalysisSelection> {
+    if !matches!(selection.kind.as_str(), "file" | "directory" | "package") {
+        return Err(BridgeError::new(
+            "INVALID_SCOPE",
+            "按需范围必须是当前项目的文件或目录",
+        ));
+    }
+    let path = if !selection.is_file() && selection.path.is_empty() {
+        String::new()
+    } else {
+        relative_path(&session.root, &selection.path)
+            .ok_or_else(|| BridgeError::new("INVALID_PATH", "按需路径必须在当前项目内"))?
+    };
+    if excluded(&path, &session.workspace.config.analysis)
+        || (selection.is_file() && !path.ends_with(".rs"))
+    {
+        return Err(BridgeError::new(
+            "INVALID_PATH",
+            "此路径不属于可读取的 Rust 源码范围",
+        ));
+    }
+    Ok(AnalysisSelection {
+        path,
+        ..selection.clone()
+    })
+}
+
+pub(super) fn context_paths(
+    project: &Project,
+    config: &AnalysisConfig,
+    targets: &[String],
+) -> Result<(Vec<String>, Vec<String>, bool)> {
+    let mut directories = BTreeSet::from([String::new()]);
+    let mut clipped = false;
+    for path in targets {
+        let mut directory = parent_path(path);
+        while !directory.is_empty() {
+            if directories.len() >= 64 {
+                clipped = true;
+                break;
+            }
+            directories.insert(directory.to_string());
+            directory = parent_path(directory);
+        }
+    }
+    let mut rust = BTreeSet::new();
+    let mut cargo = BTreeSet::new();
+    for directory in directories {
+        for name in ["Cargo.toml", "Cargo.lock", "mod.rs", "lib.rs", "main.rs"] {
+            let path = if directory.is_empty() {
+                name.into()
+            } else {
+                format!("{directory}/{name}")
+            };
+            if !excluded(&path, config) && project.exists(&path)? {
+                if path.ends_with(".rs") {
+                    rust.insert(path);
+                } else {
+                    cargo.insert(path);
+                }
+            }
+        }
+        if !directory.is_empty() {
+            let path = format!("{directory}.rs");
+            if !excluded(&path, config) && project.exists(&path)? {
+                rust.insert(path);
+            }
+        }
+    }
+    let targets: BTreeSet<_> = targets.iter().map(String::as_str).collect();
+    let mut rust: Vec<_> = rust
+        .into_iter()
+        .filter(|path| !targets.contains(path.as_str()))
+        .collect();
+    rust.sort_by_key(|path| {
+        (
+            path.matches('/').count(),
+            !analysis::schedule::is_entry(path),
+            path.clone(),
+        )
+    });
+    let cargo: Vec<_> = cargo.into_iter().collect();
+    clipped |= rust.len() + targets.len() > RUST_INPUT_FILES || cargo.len() > CARGO_INPUT_FILES;
+    Ok((rust, cargo, clipped))
+}
+
+fn collect_inputs(
+    project: &Project,
+    session: &Session,
+    targets: &[String],
+    single_file: bool,
+    task: &host::Task,
+) -> Result<(ProjectInput, Vec<String>)> {
+    let config = effective_config(&session.workspace.config.analysis);
+    let (contexts, manifests, clipped) =
+        context_paths(project, &session.workspace.config.analysis, targets)?;
+    let mut paths: Vec<_> = targets.iter().take(PAGE_FILES).cloned().collect();
+    paths.extend(manifests.into_iter().take(CARGO_INPUT_FILES));
+    paths.extend(
+        contexts
+            .into_iter()
+            .take(RUST_INPUT_FILES.saturating_sub(targets.len())),
+    );
+    let mut seen = BTreeSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    let mut warnings = Vec::new();
+    if clipped {
+        warnings.push("按需上下文达到单次边界，未读取的模块与依赖仍视为未知。".into());
+    }
+    let open_paths: BTreeSet<_> = host::open_editors()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|editor| relative_path(&session.root, &editor.path))
+        .collect();
+    let mut files = Vec::new();
+    let mut total_bytes = 0;
+    for (index, path) in paths.iter().take(config.max_files).enumerate() {
+        if task.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        task.report(index as u32, Some(paths.len() as u32), Some(path));
+        if let Ok(stat) = project.stat(path)
+            && (stat.kind != FileKind::File || stat.size > config.max_file_bytes as u64)
+        {
+            if single_file && targets.first() == Some(path) {
+                return Err(BridgeError::new(
+                    "SOURCE_LIMIT",
+                    "所选文件不是普通文件或超过单文件读取上限",
+                ));
+            }
+            warnings.push(format!("按需读取跳过非普通文件或过大文件：{path}"));
+            continue;
+        }
+        let text = match project.read_file(path) {
+            Ok(text) => text,
+            Err(error) if single_file && targets.first() == Some(path) => return Err(error.into()),
+            Err(error) => {
+                warnings.push(format!("按需读取失败：{path}：{error}"));
+                continue;
+            }
+        };
+        if text.len() > config.max_file_bytes || total_bytes + text.len() > config.max_total_bytes {
+            if single_file && targets.first() == Some(path) {
+                return Err(BridgeError::new(
+                    "SOURCE_LIMIT",
+                    "所选文件超过本次按需读取预算",
+                ));
+            }
+            warnings.push(format!("按需读取预算已满，未读取：{path}"));
+            continue;
+        }
+        total_bytes += text.len();
+        let unsaved = open_paths.contains(path)
+            && project.read_bytes(path).map_or(true, |bytes| {
+                String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}') != text
+            });
+        files.push(InputFile {
+            path: path.clone(),
+            text,
+            unsaved,
+        });
+    }
+    if !files.iter().any(|file| file.path.ends_with(".rs")) {
+        return Err(BridgeError::new(
+            "SOURCE_UNAVAILABLE",
+            "所选范围没有可读取的 Rust 源码",
+        ));
+    }
+    let discovered = session
+        .demand
+        .paths
+        .iter()
+        .chain(session.demand.manifests.iter())
+        .map(String::as_str)
+        .chain(files.iter().map(|file| file.path.as_str()))
+        .collect::<BTreeSet<_>>()
+        .len();
+    let initial_coverage = Coverage {
+        files_discovered: discovered,
+        truncated: true,
+        limitations: vec![
+            "on-demand-input: 只读取用户选择的有限源码及必要 Cargo/祖先入口，不代表完整项目解析。"
+                .into(),
+        ],
+        ..Default::default()
+    };
+    Ok((
+        ProjectInput {
+            root: session.root.clone(),
+            project_id: session.workspace.config.project_id.clone(),
+            files,
+            cargo_metadata: None,
+            git_commit: None,
+            config,
+            initial_coverage,
+        },
+        warnings,
+    ))
+}
+
+fn input_fingerprint(input: &ProjectInput, selection: Option<&AnalysisSelection>) -> String {
+    let files: Vec<_> = input
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "path":file.path,"hash":content_hash(&file.text),"unsaved":file.unsaved
+            })
+        })
+        .collect();
+    stable_id(
+        "demand-input",
+        &json!({
+            "version":CACHE_VERSION,"projectId":input.project_id,"root":input.root,
+            "config":input.config,"selection":selection,"files":files,
+        })
+        .to_string(),
+    )
+}
+
+fn cache_path(fingerprint: &str) -> String {
+    let hash = fingerprint.rsplit('-').next().unwrap_or("00");
+    let slot = usize::from_str_radix(&hash[..2], 16).unwrap_or(0) % CACHE_SLOTS;
+    format!(".atlas/cache/demand-{slot:02}.json")
+}
+
+fn cache_valid(graph: &Graph, input: &ProjectInput) -> bool {
+    if graph.schema_version != SCHEMA_VERSION
+        || graph.project.id != input.project_id
+        || normalize_root(&graph.project.root) != normalize_root(&input.root)
+        || graph.nodes.len() > input.config.max_nodes
+        || graph.edges.len() > input.config.max_edges
+        || serde_json::to_value(&graph.config).ok() != serde_json::to_value(&input.config).ok()
+        || graph.snapshot_id.is_empty()
+        || graph.nodes.iter().any(|node| node.pending_source.is_some())
+    {
+        return false;
+    }
+    let files: BTreeMap<_, _> = input
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), (content_hash(&file.text), file.unsaved)))
+        .collect();
+    let config = stable_id(
+        "analysis-config",
+        &serde_json::to_string(&input.config).unwrap_or_default(),
+    );
+    graph
+        .nodes
+        .iter()
+        .filter_map(|node| node.source.as_ref())
+        .chain(graph.edges.iter().filter_map(|edge| edge.source.as_ref()))
+        .all(|anchor| {
+            anchor.project_id == input.project_id
+                && anchor.snapshot_id == graph.snapshot_id
+                && anchor.analysis_config == config
+                && files
+                    .get(anchor.path.as_str())
+                    .is_some_and(|(hash, unsaved)| {
+                        hash == &anchor.content_hash && *unsaved == anchor.unsaved
+                    })
+        })
+}
+
+fn read_cache(project: &Project, input: &ProjectInput, fingerprint: &str) -> Option<Graph> {
+    let path = cache_path(fingerprint);
+    let stat = project.stat(&path).ok()?;
+    if stat.kind != FileKind::File || stat.size > CACHE_BYTES as u64 {
+        return None;
+    }
+    let text = project.read_file(&path).ok()?;
+    if text.len() > CACHE_BYTES {
+        return None;
+    }
+    let cached: CachedFragment = serde_json::from_str(&text).ok()?;
+    if cached.version != CACHE_VERSION
+        || cached.fingerprint != fingerprint
+        || !cache_valid(&cached.graph, input)
+        || content_hash(&serde_json::to_string(&cached.graph).ok()?) != cached.graph_hash
+    {
+        return None;
+    }
+    Some(cached.graph)
+}
+
+fn write_cache(project: &Project, graph: &Graph, fingerprint: &str) -> Result<()> {
+    let cached = CachedFragment {
+        version: CACHE_VERSION,
+        fingerprint: fingerprint.into(),
+        graph_hash: content_hash(
+            &serde_json::to_string(graph)
+                .map_err(|error| BridgeError::new("CACHE_ERROR", error.to_string()))?,
+        ),
+        graph: graph.clone(),
+    };
+    let text = serde_json::to_string(&cached)
+        .map_err(|error| BridgeError::new("CACHE_ERROR", error.to_string()))?;
+    if text.len() > CACHE_BYTES {
+        return Err(BridgeError::new(
+            "CACHE_LIMIT",
+            "本次图超过 8 MiB 小片缓存上限；当前结果仍可阅读",
+        ));
+    }
+    project.write_file(&cache_path(fingerprint), &text)?;
+    Ok(())
+}
+
+fn analyze_fragment(
+    project: &Project,
+    input: &ProjectInput,
+    selection: Option<&AnalysisSelection>,
+    task: &host::Task,
+) -> Result<(Graph, bool, Vec<String>)> {
+    let fingerprint = input_fingerprint(input, selection);
+    if let Some(mut graph) = read_cache(project, input, &fingerprint) {
+        // 清单可在源码片未变化时更新；校对已发现输入口径，不重写源码身份或缓存。
+        graph.coverage.files_discovered = input
+            .initial_coverage
+            .files_discovered
+            .max(graph.coverage.files_analyzed);
+        return Ok((graph, true, Vec::new()));
+    }
+    if task.is_cancelled() {
+        return Err(Error::Cancelled.into());
+    }
+    let analyzed = match selection {
+        Some(selection) if selection.is_file() => {
+            analysis::analyze_demand_file(input, &selection.path)
+        }
+        Some(selection) => analysis::analyze_demand_directory(input, &selection.path),
+        None => analysis::analyze_demand_overview(input),
+    };
+    proc_macro2::extra::invalidate_current_thread_spans();
+    let graph = analyzed.map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
+    if task.is_cancelled() {
+        return Err(Error::Cancelled.into());
+    }
+    let mut warnings = Vec::new();
+    if let Err(error) = write_cache(project, &graph, &fingerprint) {
+        warnings.push(format!("按需缓存尚未保存：{}", error.message));
+    }
+    Ok((graph, false, warnings))
+}
+
+fn overview_targets(paths: &[String]) -> Vec<String> {
+    let mut queues = BTreeMap::<(String, String), VecDeque<String>>::new();
+    for path in analysis::schedule::ordered_paths(paths.iter().cloned(), |path| {
+        u8::from(!analysis::schedule::is_entry(path))
+    }) {
+        if path.split('/').any(|part| {
+            matches!(
+                part,
+                "tests" | "test" | "benches" | "examples" | "fixtures" | "testdata"
+            )
+        }) {
+            continue;
+        }
+        let parts: Vec<_> = path.split('/').collect();
+        let source = parts.iter().rposition(|part| *part == "src");
+        let package = source.map_or_else(String::new, |at| parts[..at].join("/"));
+        let partition = source
+            .and_then(|at| parts.get(at + 1))
+            .filter(|part| !part.ends_with(".rs"))
+            .copied()
+            .unwrap_or("")
+            .to_string();
+        queues
+            .entry((package, partition))
+            .or_default()
+            .push_back(path);
+    }
+    let mut selected = Vec::new();
+    while selected.len() < PAGE_FILES && queues.values().any(|queue| !queue.is_empty()) {
+        for queue in queues.values_mut() {
+            if let Some(path) = queue.pop_front() {
+                selected.push(path);
+            }
+            if selected.len() == PAGE_FILES {
+                break;
+            }
+        }
+    }
+    if selected.is_empty() {
+        selected.extend(paths.iter().take(PAGE_FILES).cloned());
+    }
+    selected
+}
+
+impl AtlasBridge {
+    pub(super) fn refresh_demand(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+        force: bool,
+    ) -> Result<()> {
+        let fingerprint = config_hash(&session.workspace.config.analysis);
+        if session.demand.initialized
+            && session.demand.config_hash == fingerprint
+            && !force
+            && !session.dirty
+            && session.graph.is_some()
+        {
+            return Ok(());
+        }
+        let mut paths = BTreeSet::new();
+        let mut warnings = Vec::new();
+        let found = project.find_files("**/*.rs", (CATALOG_FILES + 1) as u32)?;
+        if found.len() > CATALOG_FILES {
+            warnings.push(
+                "文件清单达到 10000 项；可直接从项目树选择尚未列出的目录或文件按需读取。".into(),
+            );
+        }
+        for path in found {
+            if let Some(path) = relative_path(&session.root, &path)
+                && path.ends_with(".rs")
+                && !excluded(&path, &session.workspace.config.analysis)
+            {
+                paths.insert(path);
+            }
+        }
+        for editor in host::open_editors().unwrap_or_default() {
+            if let Some(path) = relative_path(&session.root, &editor.path)
+                && path.ends_with(".rs")
+                && !excluded(&path, &session.workspace.config.analysis)
+            {
+                paths.insert(path);
+            }
+        }
+        let paths: Vec<_> = analysis::schedule::ordered_paths(paths, |path| {
+            u8::from(!analysis::schedule::is_entry(path))
+        })
+        .into_iter()
+        .take(CATALOG_FILES)
+        .collect();
+        let manifests: Vec<_> = project
+            .find_files("**/Cargo.toml", 129)?
+            .into_iter()
+            .filter_map(|path| relative_path(&session.root, &path))
+            .filter(|path| !excluded(path, &session.workspace.config.analysis))
+            .take(128)
+            .collect();
+        session.demand = DemandState {
+            initialized: true,
+            listing_hash: stable_id("demand-listing", &paths.join("\0")),
+            paths,
+            manifests,
+            config_hash: fingerprint,
+            analysis_usage: None,
+        };
+        session.graph = Some(catalog_graph(session));
+        session.analysis_mode = "on-demand".into();
+        session.status = "catalog".into();
+        session.dirty = false;
+        session.warnings = warnings;
+        Ok(())
+    }
+
+    pub(super) fn analyze_demand_scope(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+        node_id: &str,
+    ) -> Result<Value> {
+        let node = self.node(session, node_id)?;
+        let pending = if let Some(pending) = node.pending_source {
+            pending
+        } else if node.kind == "file" && !node.external {
+            let source = node.source.ok_or_else(|| {
+                BridgeError::new("SOURCE_UNAVAILABLE", "此文件没有可读取的项目来源")
+            })?;
+            PendingSource {
+                path: source.path,
+                kind: "file".into(),
+            }
+        } else {
+            return Err(BridgeError::new(
+                "INVALID_SCOPE",
+                "请选择文件或目录进行按需解析",
+            ));
+        };
+        let selection = AnalysisSelection {
+            path: pending.path,
+            kind: pending.kind,
+            label: node.name,
+        };
+        self.analyze_demand_selection(session, project, &selection)
+    }
+
+    pub(super) fn analyze_demand_selection(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+        selection: &AnalysisSelection,
+    ) -> Result<Value> {
+        let selection = valid_selection(session, selection)?;
+        if !session.demand.initialized {
+            self.refresh_demand(session, project, false)?;
+        }
+        // 旧页面或普通目录浏览只拿结构。显式目录分析由独立后台任务接管，
+        // 不再通过重复点击在这里轮换 16 个文件并丢失上一页的源码图。
+        if !selection.is_file() {
+            self.refresh_demand(session, project, false)?;
+            let mut state = self.state(session);
+            let id = pending_id(
+                &session.workspace.config.project_id,
+                "directory",
+                &selection.path,
+            );
+            state["selectedNodeId"] = json!(session.graph.as_ref().and_then(|graph| {
+                graph
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == id)
+                    .map(|node| &node.id)
+            }));
+            return Ok(state);
+        }
+
+        let task = host::begin_task("Atlas：按需解析所选源码", true);
+        let targets = vec![selection.path.clone()];
+        let (input, mut warnings) = collect_inputs(project, session, &targets, true, &task)?;
+        let (graph, cache_hit, cache_warnings) =
+            analyze_fragment(project, &input, Some(&selection), &task)?;
+        warnings.extend(cache_warnings);
+        if task.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        let selected = graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "file" && !node.external)
+            .find(|node| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|source| source.path == selection.path)
+            })
+            .map(|node| node.id.clone());
+        session.demand.analysis_usage = Some(measure_usage(&input, &graph)?);
+        session.graph = Some(attach_catalog(graph, session));
+        session.analysis_mode = "on-demand".into();
+        session.status = "partial".into();
+        session.dirty = false;
+        session.warnings = warnings;
+        self.file_analysis_errors.remove(&session.root);
+        let mut state = self.state(session);
+        state["demandScope"] = json!({
+            "path":selection.path,"kind":selection.kind,"completed":1,"total":1,
+            "hasMore":false,"cacheHit":cache_hit,"listingTruncated":false,
+            "inputFiles":input.files.iter().map(|file| &file.path).collect::<Vec<_>>(),
+        });
+        state["selectedNodeId"] = json!(selected);
+        Ok(state)
+    }
+
+    pub(super) fn prepare_demand_overview(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+    ) -> Result<()> {
+        if !session.demand.initialized {
+            self.refresh_demand(session, project, false)?;
+        }
+        let task = host::begin_task("Atlas：准备有界架构入口证据", true);
+        let targets = overview_targets(&session.demand.paths);
+        let (input, mut warnings) = collect_inputs(project, session, &targets, false, &task)?;
+        let (graph, _, cache_warnings) = analyze_fragment(project, &input, None, &task)?;
+        warnings.extend(cache_warnings);
+        if task.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        session.demand.analysis_usage = Some(measure_usage(&input, &graph)?);
+        session.graph = Some(attach_catalog(graph, session));
+        session.analysis_mode = "on-demand".into();
+        session.status = "partial".into();
+        session.dirty = false;
+        session.warnings = warnings;
+        self.file_analysis_roots.remove(&session.root);
+        Ok(())
+    }
+}
