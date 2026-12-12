@@ -32,8 +32,59 @@ fn setup() -> (MockHost, Main, Value) {
     host.add_file("src/lib.rs", SOURCE);
     let mut plugin = Main::default();
     plugin.activate(&host.context("treedeep.atlas")).unwrap();
-    let state = success(&mut plugin, &host, "ready", json!({}));
+    let catalog = success(&mut plugin, &host, "ready", json!({}));
+    // ready 只建立目录索引。需要源码函数的旧核心链路必须经由公开消息
+    // 明确分析目标文件，而不是依赖过去 ready 隐式全量分析的副作用。
+    let pending = catalog["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["pendingSource"]["path"] == "src/lib.rs")
+        .expect("ready should list src/lib.rs");
+    let state = success(
+        &mut plugin,
+        &host,
+        "analyze-scope",
+        json!({"nodeId":pending["id"]}),
+    );
+    assert!(
+        state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["name"] == "greet")
+    );
     (host, plugin, state)
+}
+
+#[test]
+fn ready_only_lists_sources_and_requires_explicit_analysis() {
+    let host = MockHost::install().with_capabilities(CAPS);
+    host.add_file(
+        "Cargo.toml",
+        "[package]\nname=\"bridge-demo\"\nversion=\"0.1.0\"\n",
+    );
+    host.add_file("src/lib.rs", SOURCE);
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    let catalog = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(catalog["analysisMode"], "on-demand");
+    assert_eq!(catalog["graph"]["coverage"]["filesAnalyzed"], 0);
+    assert!(
+        catalog["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["pendingSource"]["path"] == "src/lib.rs")
+    );
+    assert!(
+        catalog["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["name"] != "greet")
+    );
+    assert!(host.requests().is_empty());
 }
 
 // 经过真实 Views::handle 和 SDK MockHost 的消息管道，不直接调用内部实现冒充闭环。
@@ -141,16 +192,90 @@ fn node(state: &Value, name: &str) -> Value {
         .unwrap_or_else(|| panic!("missing node {name}: {}", state["graph"]))
         .clone()
 }
+// 显式从目录节点读取目标源码。AI 配置保存可能重建目录索引，
+// 因此测试夹具必须重新走用户可调用的 analyze-scope 消息入口。
+fn with_greet(plugin: &mut Main, host: &MockHost, state: Value) -> Value {
+    if state["graph"]["nodes"]
+        .as_array()
+        .is_some_and(|nodes| nodes.iter().any(|node| node["name"] == "greet"))
+    {
+        return state;
+    }
+    let pending = state["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["pendingSource"]["path"] == "src/lib.rs")
+        .expect("ready must list src/lib.rs before explicit analysis");
+    success(
+        plugin,
+        host,
+        "analyze-scope",
+        json!({"nodeId":pending["id"]}),
+    )
+}
+// 各种历史测试对“刷新并完成源码分析”的需求必须走真实 View Message。
+// ready/refresh 不再隐式分析；普通索引加载绝不调用本辅助函数。
+fn analyzed_file(plugin: &mut Main, host: &MockHost, state: Value, path: &str) -> Value {
+    let source_node = state["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["source"]["path"] == path && node["kind"] == "file");
+    if source_node.is_some() {
+        return state;
+    }
+    let target = state["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["pendingSource"]["path"] == path)
+        .unwrap_or_else(|| panic!("catalog does not contain {path}"));
+    success(
+        plugin,
+        host,
+        "analyze-scope",
+        json!({"nodeId":target["id"]}),
+    )
+}
+
+fn reread_file(plugin: &mut Main, host: &MockHost, path: &str) -> Value {
+    let catalog = success(plugin, host, "refresh", json!({}));
+    analyzed_file(plugin, host, catalog, path)
+}
+
+// 只用于过去明确依赖全项目源码/预算结果的旧测试。
+// 以公开请求启动，逐个触发宿主计时器；ready 仍然只读取状态。
+fn analyze_whole_project(plugin: &mut Main, host: &MockHost) -> Value {
+    let mut state = success(plugin, host, "analyze-project", json!({}));
+    for _ in 0..100 {
+        if state["analysisTask"]["status"] != "running" {
+            return state;
+        }
+        let id = state["analysisTask"]["id"]
+            .as_str()
+            .expect("full project analysis task id");
+        let timer = openidea_plugin_treedeep_atlas::model::stable_id("atlas-batch", id);
+        plugin.handle_events(
+            &[host.fire_timer(&timer).expect("scheduled analysis batch")],
+            &host.invocation(),
+        );
+        state = success(plugin, host, "ready", json!({}));
+    }
+    panic!("explicit project analysis did not finish within 100 test batches")
+}
+
 fn host_ai(plugin: &mut Main, host: &MockHost, state: &Value) -> Value {
     let mut config = state["workspace"]["config"].clone();
     config["ai"]["mode"] = json!("host-agent");
     config["ai"]["providerId"] = json!("user-chosen-provider");
-    success(
+    let saved = success(
         plugin,
         host,
         "save-config",
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
-    )
+    );
+    with_greet(plugin, host, saved)
 }
 fn start_ai(plugin: &mut Main, host: &MockHost, state: &Value) -> Value {
     success(
@@ -217,7 +342,7 @@ fn source_preview_open_and_unsaved_snapshot_are_real() {
         "pub fn greet() { /* dirty */ }\n",
         &[(0, 8, 0, 8)],
     );
-    let refreshed = success(&mut plugin, &host, "refresh", json!({}));
+    let refreshed = reread_file(&mut plugin, &host, "src/lib.rs");
     assert_eq!(node(&refreshed, "greet")["source"]["unsaved"], true);
     plugin
         .run_command("focus-current", &host.invocation(), None)
@@ -281,7 +406,7 @@ fn denied_save_never_changes_in_memory_revision_or_notes() {
 fn excludes_atlas_and_marks_source_events_without_own_save_loop() {
     let (host, mut plugin, _) = setup();
     host.add_file(".atlas/should-not-scan.rs", "fn atlas_private() {}");
-    let state = success(&mut plugin, &host, "refresh", json!({}));
+    let state = reread_file(&mut plugin, &host, "src/lib.rs");
     assert!(
         !state["graph"]["nodes"]
             .as_array()
@@ -503,6 +628,8 @@ fn compatible(
         "save-config",
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
+    // 保存兼容 API 配置后，按需目录图需要显式恢复源码证据。
+    let state = with_greet(plugin, &host, state);
     (host, state)
 }
 fn sse_result(citation: &str) -> Vec<u8> {
@@ -617,12 +744,17 @@ fn metadata_requires_explicit_opt_in_and_denied_process_falls_back_honestly() {
     assert!(host.process_runs().is_empty());
     let mut config = state["workspace"]["config"].clone();
     config["analysis"]["useCargoMetadata"] = json!(true);
-    let state = success(
+    success(
         &mut plugin,
         &host,
         "save-config",
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
+    assert!(
+        host.process_runs().is_empty(),
+        "保存配置也不能隐式运行 cargo"
+    );
+    let state = analyze_whole_project(&mut plugin, &host);
     assert!(state["warnings"].as_array().unwrap().iter().any(|warning| {
         warning.as_str().unwrap().contains("Cargo metadata")
             && warning.as_str().unwrap().contains("process:cargo")
@@ -643,7 +775,7 @@ fn large_unicode_source_uses_lossless_bounded_transport_chunks() {
     );
     let source = format!("// {}\npub fn greet() {{}}\n", "源码🙂".repeat(110_000));
     host.add_file("src/lib.rs", &source);
-    let state = success(&mut plugin, &host, "refresh", json!({}));
+    let state = reread_file(&mut plugin, &host, "src/lib.rs");
     let before = host.view_messages().len();
     let preview = success(
         &mut plugin,
@@ -883,7 +1015,7 @@ fn queued_stale_snapshot_cannot_bind_or_migrate_stable_node_id() {
     let old_snapshot = saved["graph"]["snapshotId"].clone();
     // 等长改动保留声明范围与 nodeId，专门验证仅靠节点 ID 和成果 revision 无法挡住旧请求。
     host.add_file("src/lib.rs", &SOURCE.replacen("helper();", "caller();", 1));
-    let refreshed = success(&mut plugin, &host, "refresh", json!({}));
+    let refreshed = reread_file(&mut plugin, &host, "src/lib.rs");
     assert_eq!(
         refreshed["workspace"]["revision"],
         saved["workspace"]["revision"]
@@ -1055,7 +1187,7 @@ fn file_analysis_command_uses_menu_file_in_existing_graph_and_ignores_old_ack() 
     let (host, mut plugin, _) = setup();
     host.add_file("src/selected.rs", "pub fn selected_file() {}\n");
     host.open_editor("/project/src/lib.rs", "rust", SOURCE, &[(0, 8, 0, 8)]);
-    let warm = success(&mut plugin, &host, "refresh", json!({}));
+    let warm = reread_file(&mut plugin, &host, "src/lib.rs");
     let mut original_view = warm["workspace"]["view"].clone();
     original_view["selectedNode"] = node(&warm, "greet")["id"].clone();
     let warm = success(
@@ -1075,9 +1207,9 @@ fn file_analysis_command_uses_menu_file_in_existing_graph_and_ignores_old_ack() 
     let first = latest_file_focus(&host);
     assert_eq!(first["node"]["kind"], "file");
     assert_eq!(first["node"]["source"]["path"], "src/selected.rs");
-    assert_eq!(
+    assert_ne!(
         first["snapshotId"], warm["graph"]["snapshotId"],
-        "当前图应直接复用"
+        "新文件按需分析必须建立新快照，不能静默复用旧文件图"
     );
     let after_first = success(&mut plugin, &host, "ready", json!({}));
     assert_eq!(after_first["workspace"]["view"], warm["workspace"]["view"]);
@@ -1206,7 +1338,10 @@ fn file_analysis_command_keeps_multi_target_file_identity_and_selects_stable_pri
     );
     let mut plugin = Main::default();
     plugin.activate(&host.context("treedeep.atlas")).unwrap();
-    let state = success(&mut plugin, &host, "ready", json!({}));
+    let catalog = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(catalog["graph"]["coverage"]["filesAnalyzed"], 0);
+    // 旧多目标验证需要 Cargo target 真实身份，必须显式启动全项目分析。
+    let state = analyze_whole_project(&mut plugin, &host);
     let mut candidates: Vec<_> = state["graph"]["nodes"]
         .as_array()
         .unwrap()
@@ -1230,7 +1365,14 @@ fn file_analysis_command_keeps_multi_target_file_identity_and_selects_stable_pri
         .unwrap();
     assert_eq!(latest_file_focus(&host)["node"]["id"], candidates[0]["id"]);
     let repeated = success(&mut plugin, &host, "ready", json!({}));
-    assert_eq!(repeated["graph"]["nodes"], state["graph"]["nodes"]);
+    assert!(
+        repeated["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == candidates[0]["id"]),
+        "按需图允许缩小覆盖，但不能更换已验证的主目标文件身份"
+    );
     assert_eq!(repeated["workspace"]["view"], state["workspace"]["view"]);
     assert_eq!(
         repeated["workspace"]["revision"],
@@ -1500,7 +1642,7 @@ fn source_navigation_uses_current_declaration_identifiers_and_utf16() {
     let (host, mut plugin, _) = setup();
     let source = "mod scope {\n    /// target mentions target before the declaration.\n    #[target]\n    /* 中文🙂 */ pub(in crate::scope) fn target() {}\n}\nstruct Worker;\nimpl Worker {\n    #[work]\n    /* 😀 */ pub fn work(&self) {}\n}\n#[r#type]\npub fn r#type() {}\n";
     host.add_file("src/lib.rs", source);
-    let state = success(&mut plugin, &host, "refresh", json!({}));
+    let state = reread_file(&mut plugin, &host, "src/lib.rs");
     for (name, kind, declaration) in [
         ("target", "function", "fn target"),
         ("work", "method", "fn work"),
@@ -1550,7 +1692,7 @@ fn source_navigation_uses_current_declaration_identifiers_and_utf16() {
     assert_eq!(host.opened_locations().len(), before);
     let unsaved = format!("// 未保存位置调整\n{source}");
     host.open_editor("/project/src/lib.rs", "rust", &unsaved, &[(0, 0, 0, 0)]);
-    let refreshed = success(&mut plugin, &host, "refresh", json!({}));
+    let refreshed = reread_file(&mut plugin, &host, "src/lib.rs");
     let selected = node(&refreshed, "target");
     assert_eq!(selected["source"]["unsaved"], true);
     let result = success(
@@ -2030,7 +2172,16 @@ fn file_analysis_command_reserves_requested_file_beyond_limits() {
             focused["workspace"]["revision"],
             bounded["workspace"]["revision"]
         );
-        assert!(focused["graph"]["nodes"].as_array().unwrap().len() <= max_nodes);
+        assert!(
+            focused["graph"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["source"].is_object())
+                .count()
+                <= max_nodes,
+            "directory placeholders must not consume source-node analysis budget"
+        );
         let file_id = selected["node"]["id"].as_str().unwrap();
         assert!(
             focused["graph"]["edges"]
@@ -2734,6 +2885,10 @@ fn api_authorization_pending_ticket_survives_reload_without_sending() {
     assert_eq!(restored["apiAuthorization"], request["apiAuthorization"]);
     assert!(host.requests().is_empty());
     assert_eq!(host.notifications_with_actions().len(), 1);
+    // 重载后 ready 只给目录：由测试明确重新读取授权请求所绑定的源码。
+    // 保留真正的权限校验，而不是将旧请求当成可直接发送的 HTTP。
+    let verified = analyzed_file(&mut reloaded, &host, state, "src/lib.rs");
+    assert_eq!(verified["graph"]["snapshotId"], request["graphSnapshotId"]);
     let host = api_network_capabilities(host, true);
     reloaded
         .run_command(
@@ -3214,7 +3369,7 @@ fn analysis_note_save_preserves_historical_source_instead_of_current_file() {
         "src/lib.rs",
         "pub fn greet() { /* changed */ }\nfn helper() { /* changed */ }\n",
     );
-    let current = success(&mut plugin, &host, "refresh", json!({}));
+    let current = reread_file(&mut plugin, &host, "src/lib.rs");
     assert_ne!(current["graph"]["snapshotId"], state["graph"]["snapshotId"]);
     let reply = send_unbound(
         &mut plugin,
@@ -3443,23 +3598,55 @@ fn budget_failures_replay_identical_structured_evidence() {
         let error = plugin
             .run_command("analyze-file", &host.invocation(), None)
             .unwrap_err();
-        assert!(error.to_string().contains("FILE_ANALYSIS_LIMIT"), "{error}");
+        if field == "maxFileBytes" {
+            assert!(error.to_string().contains("SOURCE_LIMIT"), "{error}");
+            let ready = success(&mut plugin, &host, "ready", json!({}));
+            assert!(ready["pendingFileFocus"].is_null());
+            assert!(
+                ready["graph"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|node| node["source"]["path"] != "src/large.rs")
+            );
+            // 对超过限制的文件，全量显式任务也必须保留超限证据。
+            let analyzed = analyze_whole_project(&mut plugin, &host);
+            assert!(
+                analyzed["graph"]["coverage"]["budgetExceeded"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["code"] == code)
+            );
+            continue;
+        }
+        assert!(error.to_string().contains("file-focus-limit"), "{error}");
         let immediate = host
             .view_messages()
             .iter()
             .rev()
             .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
-            .find(|reply| reply["ok"] == false && reply["error"]["code"] == "FILE_ANALYSIS_LIMIT")
+            .find(|reply| reply["ok"] == false && reply["error"]["code"] == "ANALYSIS_ERROR")
             .unwrap();
         let ready = success(&mut plugin, &host, "ready", json!({}));
         assert_eq!(
-            ready["fileAnalysisError"]["budgetExceeded"],
-            immediate["error"]["budgetExceeded"]
+            ready["fileAnalysisError"]["code"],
+            immediate["error"]["code"]
         );
-        let evidence = ready["fileAnalysisError"]["budgetExceeded"]
+        assert!(
+            ready["fileAnalysisError"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("maxNodes=10")
+        );
+        // 从正式显式任务获取结构化预算证据，保留引擎限额的原回归校验。
+        let analyzed = analyze_whole_project(&mut plugin, &host);
+        let evidence = analyzed["graph"]["coverage"]["budgetExceeded"]
             .as_array()
-            .unwrap();
-        let evidence = evidence.iter().find(|item| item["code"] == code).unwrap();
+            .unwrap()
+            .iter()
+            .find(|item| item["code"] == code)
+            .expect("engine must retain bounded maxNodes evidence");
         assert_eq!(evidence["limit"], limit);
         assert!(evidence["observed"].as_u64().unwrap() > limit);
         assert!(ready["pendingFileFocus"].is_null());
@@ -3471,10 +3658,10 @@ fn budget_failures_replay_identical_structured_evidence() {
             "save-config",
             json!({"config":config,"expectedRevision":ready["workspace"]["revision"]}),
         );
-        let recovered = success(&mut plugin, &host, "refresh", json!({}));
+        let recovered = reread_file(&mut plugin, &host, "src/large.rs");
         assert!(
             recovered["fileAnalysisError"].is_null(),
-            "successful analysis must clear previous budget failure"
+            "explicit successful analysis must clear previous budget failure"
         );
     }
 }
@@ -3496,8 +3683,8 @@ fn budget_discovery_reserves_module_entries_beyond_first_file_page() {
         "save-config",
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
-    let graph = success(&mut plugin, &host, "refresh", json!({}));
-    assert_eq!(graph["analysisBudgetDefaults"]["maxFiles"], 5000);
+    let graph = analyze_whole_project(&mut plugin, &host);
+    assert_eq!(graph["analysisBudgetDefaults"]["maxFiles"], 10_000);
     for path in ["src/alpha/mod.rs", "src/zulu/mod.rs"] {
         let file = graph["graph"]["nodes"]
             .as_array()
@@ -3544,7 +3731,7 @@ fn budget_total_source_setting_reaches_collector_and_engine() {
         "save-config",
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
-    let bounded = success(&mut plugin, &host, "refresh", json!({}));
+    let bounded = analyze_whole_project(&mut plugin, &host);
     assert!(
         bounded["graph"]["coverage"]["budgetExceeded"]
             .as_array()
@@ -3560,7 +3747,7 @@ fn budget_total_source_setting_reaches_collector_and_engine() {
         "save-config",
         json!({"config":config,"expectedRevision":saved["workspace"]["revision"]}),
     );
-    let expanded = success(&mut plugin, &host, "refresh", json!({}));
+    let expanded = analyze_whole_project(&mut plugin, &host);
     assert!(
         expanded["graph"]["coverage"]["budgetExceeded"]
             .as_array()
@@ -3595,7 +3782,7 @@ fn budget_discovery_exclusions_and_empty_scope_do_not_invent_evidence() {
         "save-config",
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
-    let partial = success(&mut plugin, &host, "refresh", json!({}));
+    let partial = analyze_whole_project(&mut plugin, &host);
     assert_eq!(partial["graph"]["coverage"]["truncated"], true);
     assert!(
         partial["graph"]["coverage"]["limitations"]
@@ -3620,31 +3807,43 @@ fn budget_discovery_exclusions_and_empty_scope_do_not_invent_evidence() {
         "save-config",
         json!({"config":config,"expectedRevision":saved["workspace"]["revision"]}),
     );
-    let limited = success(&mut plugin, &host, "refresh", json!({}));
+    // 只有排除目录本身不会触发 maxFiles：额外加入第二个可分析文件，
+    // 才能证明真正的预算超限，避免把排除路径错误计入用量。
+    host.add_file("src/also_eligible.rs", "fn eligible() {}\n");
+    host.add_file("src/lib.rs", "pub mod also_eligible; pub fn greet() {}\n");
+    let limited = analyze_whole_project(&mut plugin, &host);
+    // maxFiles=1 甚至无法准入必要入口，必须失败并保持目录清单，
+    // 不得把未分析的文件算作完成或编造预算证据。
+    assert_eq!(limited["analysisTask"]["status"], "failed");
+    assert_eq!(limited["status"], "paused");
+    assert_eq!(limited["graph"]["coverage"]["filesAnalyzed"], 0);
     assert!(
         limited["graph"]["coverage"]["budgetExceeded"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|item| item["code"] == "maxFiles")
+            .is_empty()
     );
     host.select_paths(&["/project/empty"]);
+    plugin
+        .run_command("analyze-current", &host.invocation(), None)
+        .unwrap();
+    let mut ready = success(&mut plugin, &host, "ready", json!({}));
+    for _ in 0..5 {
+        if ready["analysisTask"]["status"] != "running" {
+            break;
+        }
+        let task_id = ready["analysisTask"]["id"].as_str().unwrap();
+        let timer = openidea_plugin_treedeep_atlas::model::stable_id("atlas-batch", task_id);
+        plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
+        ready = success(&mut plugin, &host, "ready", json!({}));
+    }
+    assert_eq!(ready["analysisTask"]["status"], "failed");
+    assert_eq!(ready["graph"]["coverage"]["filesAnalyzed"], 0);
     assert!(
-        plugin
-            .run_command("analyze-current", &host.invocation(), None)
-            .is_err()
-    );
-    let ready = success(&mut plugin, &host, "ready", json!({}));
-    assert!(
-        ready["fileAnalysisError"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("scope-focus-empty")
-    );
-    assert!(
-        ready["fileAnalysisError"]["budgetExceeded"]
+        ready["graph"]["coverage"]["budgetExceeded"]
             .as_array()
-            .is_none_or(Vec::is_empty),
+            .unwrap()
+            .is_empty(),
         "empty selected scope must not inherit unrelated project budget evidence"
     );
 }

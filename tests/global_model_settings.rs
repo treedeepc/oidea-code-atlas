@@ -84,7 +84,7 @@ fn model_backend_is_global_while_budget_remains_project_scoped() {
     plugin.activate(&host.context("treedeep.atlas")).unwrap();
     let state = send(&mut plugin, &host, "ready", json!({}));
     assert_eq!(state["workspace"]["config"]["ai"]["model"], "shared-model");
-    assert_eq!(state["workspace"]["config"]["analysis"]["maxFiles"], 5000);
+    assert_eq!(state["workspace"]["config"]["analysis"]["maxFiles"], 10_000);
     assert_eq!(host.storage().get(KEY).unwrap(), &persisted);
     let mut replacement: Value = serde_json::from_str(&persisted).unwrap();
     replacement["model"] = json!("global-updated-model");
@@ -94,7 +94,7 @@ fn model_backend_is_global_while_budget_remains_project_scoped() {
         next["workspace"]["config"]["ai"]["model"],
         "global-updated-model"
     );
-    assert_eq!(next["workspace"]["config"]["analysis"]["maxFiles"], 5000);
+    assert_eq!(next["workspace"]["config"]["analysis"]["maxFiles"], 10_000);
 }
 
 #[test]
