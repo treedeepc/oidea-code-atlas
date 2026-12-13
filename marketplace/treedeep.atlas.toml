@@ -1,4 +1,4 @@
-# 0.1.28 发布候选；新包尚未上传到下方的 GitHub Release 地址。
+# 0.1.29 发布候选；新包尚未上传到下方的 GitHub Release 地址。
 # 目标：l0ng-ai/openidea-plugins/plugins/treedeep.atlas.toml。
 # 发布时先读取并合并官方最新版本记录，再追加本版本；不要覆盖并行发布。
 # suggest 为宿主支持的精确项目相对路径（最多 8 项），不支持扩展名通配。
@@ -49,3 +49,8 @@ sha256 = "2e8e088ab844ee4fbee9100eeae3b0fcab4cdaa3bcfa345642ce9a9721197ee7"
 version = "0.1.28"
 package = "https://github.com/treedeepc/oidea-code-atlas/releases/download/v0.1.28/treedeep.atlas-0.1.28.oiplugin"
 sha256 = "51c16fa1eb5ae1db09c31f550f92bbce677c4b4de7dc97816aa20001c84615bf"
+
+[[versions]]
+version = "0.1.29"
+package = "https://github.com/treedeepc/oidea-code-atlas/releases/download/v0.1.29/treedeep.atlas-0.1.29.oiplugin"
+sha256 = "a83133b800abd7efbcf822b4e463d43fbfd4ed861726b326a757faffda539880"
