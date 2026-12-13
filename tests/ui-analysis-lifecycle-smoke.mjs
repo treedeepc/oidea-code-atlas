@@ -108,6 +108,14 @@ export async function verifyAnalysisLifecycle(page, check) {
     memory.analysisOldGraph = document.querySelector("#graph-nodes").firstElementChild;
     window.openidea.postMessage = raw => {
       const message = JSON.parse(raw);
+      if (message.type === "analysis-status") {
+        memory.messages.push(message);
+        if (memory.heartbeatData) queueMicrotask(() => memory.emit({
+          requestId:message.requestId, type:message.type, ok:true,
+          data:structuredClone(memory.heartbeatData)
+        }));
+        return;
+      }
       if (!["analyze-project", "analysis-cancel", "analyze-scope"].includes(message.type)) return original(raw);
       memory.messages.push(message); memory.analysisHeld.push(message);
     };
@@ -117,15 +125,21 @@ export async function verifyAnalysisLifecycle(page, check) {
       analysisTask: { id, requestId: message.requestId, status },
       analysisProgress: status === "running" ? { phase: "analyzing", completed, total: 96, batchSize: 32, resumable: true } : null
     });
-    memory.analysisEmit = (data, request = null) => memory.emit({
-      requestId: request?.requestId || null, type: request?.type || "analysis-progress", ok: true, data
-    });
+    memory.analysisEmit = (data, request = null) => {
+      if (data.analysisTask && data.projectRoot === memory.state.projectRoot) memory.heartbeatData = structuredClone(data);
+      memory.emit({ requestId: request?.requestId || null,
+        type: request?.type || "analysis-progress", ok: true, data });
+    };
   });
+  const restartFull = async () => {
+    await page.locator("#analyze-project").click();
+    await page.locator("#analysis-restart").click();
+  };
   const manualCount = () => page.evaluate(() => window.__ATLAS_TEST__.messages.filter(m => m.type === "analyze-project").length);
   const scopeCount = () => page.evaluate(() => window.__ATLAS_TEST__.messages.filter(m => m.type === "analyze-scope").length);
   check(await manualCount() === 0 && await scopeCount() === 0 &&
     (await page.locator("#refresh").textContent()).includes("更新目录"), "初次目录状态不隐式发起全量或按需源码解析");
-  await page.locator("#analyze-project").click();
+  await restartFull();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__; memory.taskARequest = memory.analysisHeld.at(-1);
     const wrong = memory.analysisData(memory.taskARequest, "task-a", "running", 64);
@@ -165,7 +179,7 @@ export async function verifyAnalysisLifecycle(page, check) {
   });
   check(await page.locator("#analyze-project").isEnabled() && await page.locator("#analysis-cancel").isHidden() &&
     (await page.locator("#connection-status").textContent()).includes("分析待续"), "cancelled确认后释放按钮，保留已分析地图");
-  await page.locator("#analyze-project").click();
+  await restartFull();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__; memory.taskBRequest = memory.analysisHeld.at(-1);
     memory.analysisEmit(memory.analysisData(memory.taskBRequest, "task-b", "running", 32), memory.taskBRequest);
@@ -190,14 +204,14 @@ export async function verifyAnalysisLifecycle(page, check) {
     await page.locator("#note-body").inputValue() === "分批分析期间必须保留的未保存笔记",
     "终态完整图完成后恢复操作，迟到启动回执不能回滚成loading，笔记仍未改写");
 
-  await page.locator("#analyze-project").click();
+  await restartFull();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__; memory.taskCRequest = memory.analysisHeld.at(-1); memory.pushState();
   });
   await page.clock.fastForward(45001);
-  check((await page.locator("#toast-region").textContent()).includes("尚未收到「分析全项目」的宿主回执") &&
+  check((await page.locator("#toast-region").textContent()).includes("尚未收到「重新分析」的宿主回执") &&
     await page.locator("#analyze-project").isEnabled(), "没有匹配ack或任务进度时仍有真实回执超时，普通state不能伪造成功");
-  await page.locator("#analyze-project").click();
+  await restartFull();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__; memory.taskDRequest = memory.analysisHeld.at(-1);
     memory.analysisEmit(memory.analysisData(memory.taskCRequest, "task-c", "running", 64), memory.taskCRequest);

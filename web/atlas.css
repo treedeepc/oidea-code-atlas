@@ -214,7 +214,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .map-subbar-actions .text-button { padding-inline: 7px; }
 
 /* 固定浮层不参与画布的拖动/空白点击；主题色沿用宿主 token，尺寸与其它操作一致。 */
-.node-context-menu { position: fixed; z-index: 80; width: 184px; padding: 4px; overflow: auto; background: var(--surface); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+.node-context-menu { position: fixed; z-index: 80; width: 210px; padding: 4px; overflow: auto; background: var(--surface); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
 .node-context-menu > button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: var(--control-height); padding: 5px 8px; border: 0; border-radius: 2px; background: transparent; color: inherit; text-align: left; }
 .node-context-menu > button:hover:not(:disabled), .node-context-menu > button:focus-visible { background: var(--hover); color: var(--strong); outline-offset: -2px; }
 .node-context-menu > button:disabled { color: var(--muted); opacity: .65; }
@@ -753,3 +753,16 @@ dialog .field { margin: 15px 0; }
 .analysis-actions { display: flex; justify-content: flex-start; margin-top: 8px; }
 .note-analysis-context { margin-top: 8px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .note-analysis-context summary { cursor: pointer; }
+
+/* 全项目分析是明确的二级操作，不把展开下拉误当成重新扫描。 */
+.analysis-action { position: relative; display: inline-flex; align-items: center; }
+.analysis-project-menu[hidden] { display: none; }
+.analysis-project-menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 230px;
+  z-index: 40; padding: 6px; border: 1px solid var(--border, #d6dce3); border-radius: 9px;
+  background: var(--surface, #fff); color: var(--text, #27303a); box-shadow: 0 8px 24px #0002; }
+.analysis-project-menu button { display: block; width: 100%; text-align: left; padding: 8px 10px;
+  border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; font: inherit; }
+.analysis-project-menu button small { display: block; margin-top: 2px; color: var(--muted, #697684); font-size: 11px; }
+.analysis-project-menu button:focus-visible, .analysis-project-menu button:hover:not(:disabled) {
+  outline: 2px solid #5c90dc; outline-offset: -2px; background: #5589cc15; }
+.analysis-project-menu button:disabled { opacity: .5; cursor: not-allowed; }

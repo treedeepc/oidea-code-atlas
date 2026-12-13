@@ -483,6 +483,7 @@ impl<'a> AtlasStore<'a> {
                 || !pointer.sha256.bytes().all(|c| c.is_ascii_hexdigit())
                 || pointer.bytes <= CACHE_PART_BYTES
                 || pointer.bytes > MAX_CACHE_BYTES
+                || (name == "staging" && pointer.bytes > 12 * 1024 * 1024)
                 || pointer.parts.len() < 2
                 || pointer.parts.len() > 9
             {
@@ -509,6 +510,13 @@ impl<'a> AtlasStore<'a> {
         } else {
             raw
         };
+        // 老版本可能留下大于 Wasm 可安全恢复体积的阶段缓存；
+        // 在反序列化前拒绝，不让 JSON 文本、Graph 对象与新批次同时撑爆 256 MiB。
+        if name == "staging" && text.len() > 12 * 1024 * 1024 {
+            return Err(
+                "阶段图缓存超过 12 MiB Wasm 安全恢复上限；请选择重新分析，原阶段文件已保留".into(),
+            );
+        }
         let graph: Graph = parse(&text, &cache_path)?;
         schema(graph.schema_version)?;
         Ok(Some(graph))

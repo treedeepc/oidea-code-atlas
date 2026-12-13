@@ -53,6 +53,15 @@ pub(super) fn effective_config(saved: &AnalysisConfig) -> AnalysisConfig {
     config
 }
 
+/// 分层阅读使用与普通按需一致的每批 8 MiB/6000 节点安全界限，
+/// 但允许批次之间累积项目配置中的文件数和读取字节账本；避免固定 40 文件后无法再前进。
+pub(super) fn cumulative_config(saved: &AnalysisConfig) -> AnalysisConfig {
+    let mut config = effective_config(saved);
+    config.max_files = saved.max_files;
+    config.max_total_bytes = saved.max_total_bytes;
+    config
+}
+
 // 用与图传输相同的 serde 编码计数；不为统计额外分配完整 JSON 缓冲区。
 #[derive(Default)]
 struct JsonByteCounter(usize);
@@ -233,6 +242,22 @@ pub(super) fn detach_catalog(mut graph: Graph) -> Graph {
     graph
 }
 
+/// 已完成的本层目录与仍待解析的子目录分别标记，不依赖全项目任务终态。
+pub(super) fn mark_layer_complete(graph: &mut Graph, path: &str) {
+    for node in &mut graph.nodes {
+        if matches!(node.kind.as_str(), "directory" | "project")
+            && (node
+                .pending_source
+                .as_ref()
+                .is_some_and(|p| p.kind == "directory" && p.path == path)
+                || node.qualified_name == path)
+        {
+            node.pending_source = None;
+            node.summary = "当前层已解析；直接子文件已合并，子目录仍待解析".into();
+        }
+    }
+}
+
 pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
     let catalog = catalog_graph(session);
     let actual_files: BTreeMap<_, _> = graph
@@ -254,7 +279,9 @@ pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
             })
         {
             // 真实项目根同时提供目录入口，保留其名称、说明和源码图身份。
-            existing.pending_source = node.pending_source.clone();
+            if !existing.summary.starts_with("当前层已解析") {
+                existing.pending_source = node.pending_source.clone();
+            }
             continue;
         }
         if let Some(pending) = &node.pending_source
@@ -291,6 +318,180 @@ pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
             .into(),
     );
     graph
+}
+
+/// 单文件/单层右键结果合成一张有上限的可复用源码图。
+/// 目录占位从已有地图剥离后重新根据当前真实清单挂载，避免“解析当前”反复生成重复节点。
+fn combine_reading_fragments(previous: Graph, mut next: Graph) -> Result<Graph> {
+    let previous = detach_catalog(previous);
+    if previous.project.id != next.project.id
+        || normalize_root(&previous.project.root) != normalize_root(&next.project.root)
+        || serde_json::to_value(&previous.config).ok() != serde_json::to_value(&next.config).ok()
+    {
+        return Ok(next);
+    }
+    let old_files = previous.coverage.files_analyzed;
+    let completed_layers: BTreeSet<String> = previous
+        .nodes
+        .iter()
+        .filter(|node| {
+            ["directory", "project"].contains(&node.kind.as_str())
+                && node.summary.starts_with("当前层已解析")
+        })
+        .map(|node| {
+            if node.kind == "project" {
+                String::new()
+            } else {
+                node.qualified_name.clone()
+            }
+        })
+        .collect();
+    let mut nodes: BTreeMap<String, GraphNode> = previous
+        .nodes
+        .into_iter()
+        .map(|node| (node.id.clone(), node))
+        .collect();
+    let fresh: BTreeSet<_> = next.nodes.iter().map(|n| n.id.clone()).collect();
+    for node in std::mem::take(&mut next.nodes) {
+        nodes.insert(node.id.clone(), node);
+    }
+    let mut edges: BTreeMap<String, GraphEdge> = previous
+        .edges
+        .into_iter()
+        .map(|edge| (edge.id.clone(), edge))
+        .collect();
+    for edge in std::mem::take(&mut next.edges) {
+        edges.insert(edge.id.clone(), edge);
+    }
+    let mut packages: BTreeMap<String, PackageIdentity> = previous
+        .packages
+        .into_iter()
+        .map(|package| (package.id.clone(), package))
+        .collect();
+    for package in std::mem::take(&mut next.packages) {
+        packages.insert(package.id.clone(), package);
+    }
+    next.nodes = nodes.into_values().collect();
+    for path in completed_layers {
+        mark_layer_complete(&mut next, &path);
+    }
+    next.edges = edges.into_values().collect();
+    next.packages = packages.into_values().collect();
+    next.coverage.files_discovered = next
+        .coverage
+        .files_discovered
+        .max(previous.coverage.files_discovered);
+    next.coverage.files_analyzed = old_files.max(next.coverage.files_analyzed);
+    next.coverage.errors.extend(previous.coverage.errors);
+    next.coverage
+        .limitations
+        .extend(previous.coverage.limitations);
+    next.coverage.errors.sort();
+    next.coverage.errors.dedup();
+    next.coverage.limitations.sort();
+    next.coverage.limitations.dedup();
+    // 由已解析真实文件的哈希集合决定复合快照；反复解析同一未变更文件保持幂等。
+    let file_identities: BTreeSet<_> = next
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "file" && !node.external)
+        .filter_map(|node| node.source.as_ref())
+        .map(|source| {
+            (
+                source.path.as_str(),
+                source.content_hash.as_str(),
+                source.unsaved,
+            )
+        })
+        .collect();
+    next.snapshot_id = stable_id(
+        "demand-reading-cumulative",
+        &format!("{}:{:?}", next.project.id, file_identities),
+    );
+    for node in &mut next.nodes {
+        if let Some(source) = &mut node.source {
+            source.snapshot_id.clone_from(&next.snapshot_id);
+        }
+    }
+    for edge in &mut next.edges {
+        if let Some(source) = &mut edge.source {
+            source.snapshot_id.clone_from(&next.snapshot_id);
+        }
+    }
+    incremental::stitch_cross_batch_calls(&mut next, &fresh);
+    if next.nodes.len() > next.config.max_nodes
+        || next.edges.len() > next.config.max_edges
+        || json_bytes(&next)? > next.config.max_graph_bytes.min(8 * 1024 * 1024)
+    {
+        return Err(BridgeError::new(
+            "ANALYSIS_MEMORY_BUDGET",
+            "累计解析图达到 8 MiB Wasm 安全上限；当前结果已保留，可缩小范围继续分层阅读",
+        ));
+    }
+    Ok(next)
+}
+
+/// 只在用户明确继续解析时验证和载入上次已保存图；ready 本身始终只列目录。
+pub(super) fn reusable_cache(project: &Project, session: &Session) -> Option<Graph> {
+    let files = HostFiles { project };
+    let graph = AtlasStore::new(&files, &session.root)
+        .load_cached_graph()
+        .ok()??;
+    if graph.project.id != session.workspace.config.project_id
+        || normalize_root(&graph.project.root) != normalize_root(&session.root)
+        || serde_json::to_value(&graph.config).ok()
+            != serde_json::to_value(cumulative_config(&session.workspace.config.analysis)).ok()
+        || graph.coverage.files_analyzed == 0
+    {
+        return None;
+    }
+    // 旧片的哈希和 unsaved 来源都必须再次核验；避免重载后静默把历史源码当成当前快照。
+    let open: BTreeSet<_> = host::open_editors()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|editor| relative_path(&session.root, &editor.path))
+        .collect();
+    let mut validated = BTreeSet::new();
+    for anchor in graph
+        .nodes
+        .iter()
+        .filter_map(|node| node.source.as_ref())
+        .chain(graph.edges.iter().filter_map(|edge| edge.source.as_ref()))
+    {
+        if anchor.project_id != graph.project.id {
+            return None;
+        }
+        if anchor.unsaved && !open.contains(&anchor.path) {
+            return None;
+        }
+        let key = (
+            anchor.path.as_str(),
+            anchor.content_hash.as_str(),
+            anchor.unsaved,
+        );
+        if !validated.insert(key) {
+            continue;
+        }
+        if !session.demand.known_paths().contains(&anchor.path)
+            && !project.exists(&anchor.path).ok()?
+        {
+            return None;
+        }
+        let source = project.read_file(&anchor.path).ok()?;
+        if source.len() > session.workspace.config.analysis.max_file_bytes
+            || content_hash(&source) != anchor.content_hash
+        {
+            return None;
+        }
+        let unsaved = open.contains(&anchor.path)
+            && project.read_bytes(&anchor.path).map_or(true, |bytes| {
+                String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}') != source
+            });
+        if unsaved != anchor.unsaved {
+            return None;
+        }
+    }
+    Some(graph)
 }
 
 fn valid_selection(session: &Session, selection: &AnalysisSelection) -> Result<AnalysisSelection> {
@@ -779,6 +980,80 @@ impl AtlasBridge {
             label: node.name,
         };
         self.analyze_demand_selection(session, project, &selection)
+    }
+
+    /// 右键解析单个文件或函数所在文件。旧“分析此文件”接口仍保留其独立范围行为。
+    pub(super) fn analyze_demand_current_file(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+        selection: &AnalysisSelection,
+    ) -> Result<Value> {
+        let selection = valid_selection(session, selection)?;
+        if !selection.is_file() {
+            return Err(BridgeError::new(
+                "INVALID_SCOPE",
+                "请选择实际 Rust 源码文件",
+            ));
+        }
+        if !session.demand.initialized {
+            self.refresh_demand(session, project, false)?;
+        }
+        let task = host::begin_task("Atlas：解析当前文件", true);
+        let targets = vec![selection.path.clone()];
+        let (mut input, mut warnings) = collect_inputs(project, session, &targets, true, &task)?;
+        input.config = cumulative_config(&session.workspace.config.analysis);
+        let (fragment, cached, fragments_warnings) =
+            analyze_fragment(project, &input, Some(&selection), &task)?;
+        warnings.extend(fragments_warnings);
+        if task.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        let selected = fragment
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "file" && !node.external)
+            .find(|node| {
+                node.source
+                    .as_ref()
+                    .is_some_and(|source| source.path == selection.path)
+            })
+            .map(|node| node.id.clone());
+        let previous = session
+            .graph
+            .as_ref()
+            .filter(|graph| graph.nodes.iter().any(|n| n.source.is_some()))
+            .cloned()
+            .or_else(|| reusable_cache(project, session));
+        let graph = if let Some(previous) = previous {
+            combine_reading_fragments(previous, fragment)?
+        } else {
+            fragment
+        };
+        let usage = measure_usage(&input, &graph)?;
+        let graph = attach_catalog(graph, session);
+        if json_bytes(&graph)? > 8 * 1024 * 1024 {
+            return Err(BridgeError::new(
+                "ANALYSIS_MEMORY_BUDGET",
+                "当前层源码及目录合计已达到 8 MiB 显示预算；请缩小范围",
+            ));
+        }
+        let files = HostFiles { project };
+        AtlasStore::new(&files, &session.root)
+            .cache_graph(&graph)
+            .map_err(|error| BridgeError::new("CACHE_ERROR", error))?;
+        session.demand.analysis_usage = Some(usage);
+        session.graph = Some(graph);
+        session.analysis_mode = "on-demand".into();
+        session.status = "partial".into();
+        session.dirty = false;
+        session.warnings = warnings;
+        self.file_analysis_errors.remove(&session.root);
+        let mut state = self.state(session);
+        state["selectedNodeId"] = json!(selected);
+        state["demandScope"] = json!({"path":selection.path,"kind":"file","completed":1,
+            "total":1,"hasMore":false,"cacheHit":cached,"reusable":true});
+        Ok(state)
     }
 
     pub(super) fn analyze_demand_selection(

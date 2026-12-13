@@ -756,8 +756,10 @@ async function verifyNodeMenu(page) {
     "Tab 离开菜单关闭浮层，不触发源码跳转");
 
   await nodeMenu(page, "graph", "root");
-  check(await page.locator("#node-context-source").isDisabled(), "没有源码锚点的项目节点显示禁用的跳转项");
-  await page.keyboard.press("Enter"); await page.keyboard.press("Escape");
+  check(await page.locator("#node-context-source").isDisabled() &&
+    await page.locator("#node-context-analyze").isEnabled(),
+    "没有源码锚点的项目不能跳转，但可以按层解析当前目录");
+  await page.keyboard.press("Escape");
   await nodeMenu(page, "graph", "dep");
   check(await page.locator("#node-context-source").isDisabled() && (await opens()).length === 3,
     "外部依赖不会绕过现有源码定位边界");
@@ -819,6 +821,17 @@ async function verifyNodeMenu(page) {
   await page.evaluate(() => window.__ATLAS_TEST__.pushState());
   check(await page.locator("#node-context-menu").isHidden() && (await opens()).length === 3,
     "图状态重绘关闭旧菜单，旧目标不会延后发送导航");
+  await nodeMenu(page, "navigation", "center-work");
+  check(await page.locator("#node-context-analyze").isEnabled(),
+    "源码节点可用右键「解析当前」，不要求先分析全项目");
+  const beforeCurrent = await page.evaluate(() => window.__ATLAS_TEST__.messages.length);
+  await page.locator("#node-context-analyze").click();
+  check(await page.evaluate(before => {
+    const messages = window.__ATLAS_TEST__.messages.slice(before);
+    return messages.filter(m => m.type === "analyze-current").length === 1 &&
+      messages.find(m => m.type === "analyze-current")?.payload.nodeId === "center-work" &&
+      !messages.some(m => m.type === "analyze-project");
+  }, beforeCurrent), "解析当前仅发送绑定 nodeId 的明确请求，不启动隐式全项目分析");
   check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message =>
     ["execute-command", "open-directory", "open-file", "set-window-mode"].includes(message.type))),
     "全部节点交互没有旁路命令、目录打开或宿主窗口副作用");

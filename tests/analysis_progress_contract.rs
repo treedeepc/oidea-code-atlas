@@ -145,14 +145,22 @@ fn full_analysis_ack_is_small_batches_only_send_progress_and_final_state_is_sent
         "ack must not parse sources synchronously"
     );
     let id = timer(ack);
-    for completed in [32, 64] {
+    for completed in (1..=8).map(|batch| batch * 8) {
         let messages = tick(&mut plugin, &host, &id);
         assert_eq!(messages.len(), 1);
         let update = &messages[0];
         assert_eq!(update["type"], "analysis-progress");
         assert_eq!(update["data"]["projectId"], ack["projectId"]);
         assert_eq!(update["data"]["projectRoot"], ROOT);
-        assert_eq!(update["data"]["analysisTask"], ack["analysisTask"]);
+        assert_eq!(
+            update["data"]["analysisTask"]["id"],
+            ack["analysisTask"]["id"]
+        );
+        assert_eq!(update["data"]["analysisTask"]["status"], "running");
+        assert_eq!(
+            update["data"]["analysisTask"]["result"]["completed"],
+            completed
+        );
         assert_eq!(update["data"]["analysisProgress"]["completed"], completed);
         assert_eq!(update["data"]["analysisProgress"]["total"], 65);
         assert!(update["data"].get("workspace").is_none());
@@ -214,7 +222,7 @@ fn queued_refresh_timer_during_full_analysis_cannot_retransmit_the_old_map() {
     let progress = tick(&mut plugin, &host, &timer(&ack));
     assert_eq!(progress.len(), 1);
     assert_eq!(progress[0]["type"], "analysis-progress");
-    assert_eq!(progress[0]["data"]["analysisProgress"]["completed"], 32);
+    assert_eq!(progress[0]["data"]["analysisProgress"]["completed"], 8);
     assert!(progress[0]["data"].get("graph").is_none());
 }
 
@@ -356,9 +364,17 @@ fn first_batch_without_an_existing_map_can_deliver_one_real_preview() {
     let second = tick(&mut plugin, &host, &id);
     assert_eq!(second[0]["type"], "analysis-progress");
     assert!(second[0]["data"].get("graph").is_none());
-    let done = tick(&mut plugin, &host, &id);
-    assert_eq!(done[0]["type"], "state");
-    assert_eq!(done[0]["data"]["analysisTask"]["status"], "completed");
+    let mut done = Value::Null;
+    for _ in 0..12 {
+        let update = tick(&mut plugin, &host, &id);
+        if update[0]["type"] == "state" {
+            done = update[0]["data"].clone();
+            break;
+        }
+        assert_eq!(update[0]["type"], "analysis-progress");
+        assert!(update[0]["data"].get("graph").is_none());
+    }
+    assert_eq!(done["analysisTask"]["status"], "completed");
 }
 
 #[test]
@@ -876,4 +892,276 @@ fn directory_source_change_fails_the_task_but_preserves_committed_graph_and_usag
         graph_records(&displayed, "edges")
     );
     assert!(!host.timers().contains_key(&id));
+}
+
+#[test]
+fn analyze_current_reads_one_level_only_and_merges_across_clicks_and_reloads() {
+    let (host, mut plugin) = fixture(3);
+    host.add_dir("src/nested");
+    host.add_file("src/nested/deep.rs", "pub fn deep() {}\n");
+    host.add_dir("src/nested/more");
+    host.add_file("src/nested/more/skip.rs", "pub fn skip() {}\n");
+    let catalog = success(&mut plugin, &host, "ready", json!({}));
+    let find = |state: &Value, path: &str| -> String {
+        state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| {
+                n["pendingSource"]["path"] == path && n["pendingSource"]["kind"] == "directory"
+            })
+            .unwrap_or_else(|| panic!("missing directory {path}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let root_id = find(&catalog, "");
+    let src_id = find(&catalog, "src");
+    let nested_id = find(&catalog, "src/nested");
+
+    // 根本层没有 Rust 源文件时无需误报失败、更无需递归 src。
+    let root = success(
+        &mut plugin,
+        &host,
+        "analyze-current",
+        json!({"nodeId":root_id}),
+    );
+    assert!(
+        root["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == root_id)
+            .unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("当前层已解析")
+    );
+    assert!(root["analysisTask"].is_null());
+    assert_eq!(root["graph"]["coverage"]["filesAnalyzed"], 0);
+
+    let src = success(
+        &mut plugin,
+        &host,
+        "analyze-current",
+        json!({"nodeId":src_id}),
+    );
+    assert_eq!(src["analysisTask"]["status"], "running");
+    assert_eq!(src["analysisTask"]["scope"]["kind"], "layer");
+    let mut done = Value::Null;
+    for _ in 0..12 {
+        let messages = tick(&mut plugin, &host, &timer(&src));
+        if let Some(final_state) = messages.iter().find(|m| m["type"] == "state") {
+            done = final_state["data"].clone();
+            break;
+        }
+    }
+    assert_eq!(done["analysisTask"]["status"], "completed", "{done}");
+    let nodes = done["graph"]["nodes"].as_array().unwrap();
+    assert!(nodes.iter().any(|n| n["source"]["path"] == "src/lib.rs"));
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["source"]["path"] == "src/item_000.rs")
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n["source"]["path"] == "src/nested/deep.rs")
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n["source"]["path"] == "src/nested/more/skip.rs")
+    );
+    assert!(
+        nodes.iter().find(|n| n["id"] == src_id).unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("当前层已解析")
+    );
+    assert_eq!(
+        nodes.iter().find(|n| n["id"] == src_id).unwrap()["pendingSource"],
+        Value::Null
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["id"] == nested_id && n["pendingSource"]["kind"] == "directory")
+    );
+
+    // 明确解析子目录，第二个图应保留已解析的 lib.rs 与 item_xxx，而非覆盖前一层。
+    let nested = success(
+        &mut plugin,
+        &host,
+        "analyze-current",
+        json!({"nodeId":nested_id}),
+    );
+    assert_eq!(nested["analysisTask"]["status"], "running");
+    let next = tick(&mut plugin, &host, &timer(&nested));
+    let state = next.iter().find(|m| m["type"] == "state").unwrap()["data"].clone();
+    assert!(
+        state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["source"]["path"] == "src/lib.rs")
+    );
+    assert!(
+        state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["source"]["path"] == "src/nested/deep.rs")
+    );
+    assert!(
+        !state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["source"]["path"] == "src/nested/more/skip.rs")
+    );
+
+    // 崩溃/关闭插件后 ready 不自动读源码；下一次用户解析才从 .atlas 缓存验证并合并。
+    let mut restarted = Main::default();
+    restarted.activate(&host.context("treedeep.atlas")).unwrap();
+    let recovered = success(&mut restarted, &host, "ready", json!({}));
+    assert_eq!(recovered["graph"]["coverage"]["filesAnalyzed"], 0);
+    let deep_id = find(&recovered, "src/nested/more");
+    let deep = success(
+        &mut restarted,
+        &host,
+        "analyze-current",
+        json!({"nodeId":deep_id}),
+    );
+    let final_update = tick(&mut restarted, &host, &timer(&deep));
+    let merged = &final_update.iter().find(|m| m["type"] == "state").unwrap()["data"];
+    let merged_nodes = merged["graph"]["nodes"].as_array().unwrap();
+    for path in [
+        "src/lib.rs",
+        "src/nested/deep.rs",
+        "src/nested/more/skip.rs",
+    ] {
+        assert!(
+            merged_nodes.iter().any(|n| n["source"]["path"] == path),
+            "lost {path}"
+        );
+    }
+    let actual = merged_nodes
+        .iter()
+        .filter(|n| n["kind"] == "file" && n["source"].is_object())
+        .filter_map(|n| n["source"]["path"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        actual.len(),
+        6,
+        "should have 3+1+1 direct Rust files without duplicates"
+    );
+}
+
+#[test]
+fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
+    let (host, mut plugin) = fixture(27);
+    let catalog = success(&mut plugin, &host, "ready", json!({}));
+    let started = success(&mut plugin, &host, "analyze-project", json!({}));
+    let old_timer = timer(&started);
+    for expected in [8, 16] {
+        let update = tick(&mut plugin, &host, &old_timer);
+        assert_eq!(update[0]["data"]["analysisProgress"]["completed"], expected);
+    }
+    let checkpoint = cached_text(&host, PROGRESS);
+    let stored: Value = serde_json::from_str(&checkpoint).unwrap();
+    assert_eq!(stored["cursor"], 16);
+    let cancelled = success(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":started["analysisTask"]["id"]}),
+    );
+    assert_eq!(cancelled["analysisTask"]["status"], "cancelled");
+    assert_eq!(cancelled["analysisResume"]["completed"], 16);
+    assert_eq!(cached_text(&host, PROGRESS), checkpoint);
+
+    let mut resumed_plugin = Main::default();
+    resumed_plugin
+        .activate(&host.context("treedeep.atlas"))
+        .unwrap();
+    let ready = success(&mut resumed_plugin, &host, "ready", json!({}));
+    assert_eq!(ready["graph"]["snapshotId"], catalog["graph"]["snapshotId"]);
+    assert_eq!(
+        ready["graph"]["coverage"]["filesAnalyzed"], 0,
+        "cold ready must not deserialize stage graph"
+    );
+    assert_eq!(ready["analysisTask"]["status"], "cancelled");
+    assert_eq!(ready["analysisResume"]["completed"], 16);
+    assert_eq!(ready["analysisResume"]["total"], 28);
+    let resumed = success(&mut resumed_plugin, &host, "analysis-resume", json!({}));
+    assert_eq!(resumed["analysisTask"]["status"], "running");
+    assert_ne!(resumed["analysisTask"]["id"], started["analysisTask"]["id"]);
+    assert_eq!(resumed["analysisProgress"]["completed"], 16);
+    assert_eq!(resumed["analysisProgress"]["total"], 28);
+    // 过期的旧定时器不继续旧任务，不移动新的游标。
+    let before = host.view_messages().len();
+    resumed_plugin.handle_events(&[Event::Timer(old_timer)], &host.invocation());
+    assert_eq!(host.view_messages().len(), before);
+    let mut completed = Value::Null;
+    for _ in 0..10 {
+        let messages = tick(&mut resumed_plugin, &host, &timer(&resumed));
+        if messages[0]["type"] == "state" {
+            completed = messages[0]["data"].clone();
+            break;
+        }
+        assert!(
+            messages[0]["data"]["analysisProgress"]["completed"]
+                .as_u64()
+                .unwrap()
+                > 16
+        );
+    }
+    assert_eq!(completed["analysisTask"]["status"], "completed");
+    assert_eq!(completed["graph"]["coverage"]["filesAnalyzed"], 28);
+    assert!(cached_text(&host, PROGRESS).is_empty());
+    assert_eq!(
+        completed["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["kind"] == "file" && n["source"].is_object())
+            .filter_map(|n| n["source"]["path"].as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        28
+    );
+}
+
+#[test]
+fn status_heartbeat_detects_old_wasm_instance_without_restarting_the_scan() {
+    let (host, mut plugin) = fixture(22);
+    let ready = success(&mut plugin, &host, "ready", json!({}));
+    let started = success(&mut plugin, &host, "analyze-project", json!({}));
+    tick(&mut plugin, &host, &timer(&started));
+    let progress = cached_text(&host, PROGRESS);
+    let mut restarted = Main::default();
+    restarted.activate(&host.context("treedeep.atlas")).unwrap();
+    let heartbeat = success(&mut restarted, &host, "analysis-status", json!({}));
+    assert_eq!(
+        heartbeat["analysisTask"]["id"],
+        started["analysisTask"]["id"]
+    );
+    assert_eq!(heartbeat["analysisTask"]["status"], "cancelled");
+    assert_eq!(heartbeat["analysisResume"]["completed"], 8);
+    assert_eq!(heartbeat["analysisResume"]["total"], 23);
+    assert!(heartbeat["analysisProgress"].is_null());
+    assert!(
+        heartbeat.get("workspace").is_none() && heartbeat.get("graph").is_none(),
+        "status heartbeat must not transfer a full project graph"
+    );
+    assert_eq!(
+        cached_text(&host, PROGRESS),
+        progress,
+        "no new source was read"
+    );
+    let after = success(&mut restarted, &host, "ready", json!({}));
+    assert_eq!(after["graph"]["snapshotId"], ready["graph"]["snapshotId"]);
+    assert_eq!(after["analysisResume"]["completed"], 8);
 }

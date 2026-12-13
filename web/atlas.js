@@ -27,6 +27,7 @@ let view = restoreView(null, null);
 let graphIndex = indexGraph(null);
 const ui = {
   tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true, showExternalUsers: true,
+  stagedFullTaskId: null, stagedFullPaths: new Set(),
   direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, nodeDetailOpen: false, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
   layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
@@ -54,7 +55,21 @@ const uid = prefix => prefix + "-" + (globalThis.crypto?.randomUUID?.() || Date.
 const selectedNode = () => graphIndex.nodes.get(view.selectedNode) || null;
 const revision = () => state.workspace.revision;
 const isBusy = type => [...ui.pending].some(id => gate.get(id)?.type === type);
-const ANALYSIS_REQUESTS = new Set(["ready", "refresh", "analyze-project", "analyze-scope"]);
+const ANALYSIS_REQUESTS = new Set(["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current"]);
+const canResumeFullScan = () => state.analysisResume && Number.isInteger(state.analysisResume.completed) &&
+  state.analysisResume.completed > 0 && state.analysisResume.total > state.analysisResume.completed &&
+  state.analysisTask?.status !== "running";
+function closeProjectAnalysisMenu() {
+  $("analysis-project-menu").hidden = true;
+  $("analyze-project").setAttribute("aria-expanded", "false");
+}
+function reconcileAnalysisState(reason) {
+  // Wasm 限额 trap 会直接销毁后端实例；停止命令会收到“任务不存在/已结束”。
+  // 不复活旧任务，也不伪造停止成功；读取宿主真实小状态并展示已保存断点。
+  closeProjectAnalysisMenu();
+  showBanner(reason + "；正在同步宿主实际任务状态，已保存进度不会被清空。", "warning", "analysis-sync");
+  if (!isBusy("ready")) send("ready", {}, { analysisStatusSync: true });
+}
 const analysisRunning = () => state.analysisTask?.status === "running" || Boolean(state.analysisProgress) ||
   state.status === "loading" && ui.initialProject !== null;
 const analysisBusy = () => analysisRunning() || [...ANALYSIS_REQUESTS].some(isBusy);
@@ -64,14 +79,14 @@ const catalogPending = () => state.analysisMode === "on-demand" && state.status 
 const onDemandCoverageText = coverage => state.analysisMode === "scope" && state.analysisTask?.status === "running" ?
   "目录范围 · 后台分批读取" : ["on-demand", "scope"].includes(state.analysisMode) && ["partial", "paused"].includes(state.status) ?
     coverage?.filesAnalyzed < coverage?.filesDiscovered ? "按需范围 · 其余源码尚未解析" : "按需范围 · 仅覆盖本次解析范围" : "";
-const scopeTask = () => state.analysisTask?.mode === "scope" && state.analysisTask.scope?.kind === "directory" ? state.analysisTask : null;
+const scopeTask = () => state.analysisTask?.mode === "scope" && ["directory", "layer"].includes(state.analysisTask.scope?.kind) ? state.analysisTask : null;
 function scopeProgressText(task = scopeTask()) {
   if (!task) return "";
   const result = task.result || state.demandScope || {}, progress = state.analysisProgress || {};
   const completed = result.completed ?? progress.completed ?? 0;
   const attempted = result.attempted ?? progress.attempted ?? completed, total = result.total ?? progress.total ?? 0;
   const target = task.scope.label || task.scope.path || "项目目录";
-  return target + (total ? " · 已完成 " + completed + " / " + total + " 个文件 · 已尝试 " + attempted +
+  return (task.scope.kind === "layer" ? "当前层：" : "") + target + (total ? " · 已完成 " + completed + " / " + total + " 个文件 · 已尝试 " + attempted +
     " · 尚未读取 " + Math.max(0, total - attempted) : " · 正在准备目录范围");
 }
 function scopeStopMessage(task = scopeTask()) {
@@ -226,9 +241,10 @@ function recoverStaleSource(entry) {
 function readRecoveryTarget(node) {
   if (!node || node.external) return null;
   const pending = node.pendingSource;
-  if (!pending && node.source?.projectId !== currentProject(state)) return null;
-  const kind = pending?.kind || "file";
-  let path = pending ? pending.path : node.source?.path;
+  const directory = ["project", "directory"].includes(node.kind);
+  if (!pending && !directory && node.source?.projectId !== currentProject(state)) return null;
+  const kind = pending?.kind || (directory ? "directory" : "file");
+  let path = pending ? pending.path : directory ? node.kind === "project" ? "" : node.qualifiedName : node.source?.path;
   if (!["file", "directory"].includes(kind) || typeof path !== "string" || /[\\\0]/.test(path)) return null;
   const root = text(state.projectRoot).replace(/\/+$/, "");
   if (path.startsWith("/")) {
@@ -312,7 +328,7 @@ function send(type, payload = {}, meta = {}) {
   if (!connected) { showBanner("尚未连接宿主。请在 OpenIDEA 的 Atlas 工具窗口中打开此页面。", "warning"); return null; }
   const replaceDirectory = type === "analyze-scope" && payload.directoryAnalysis === true &&
     canReplaceDirectoryTask(graphIndex.nodes.get(payload.nodeId));
-  if (["refresh", "analyze-project", "analyze-scope"].includes(type) && analysisBusy() && !replaceDirectory) {
+  if (["refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current"].includes(type) && analysisBusy() && !replaceDirectory) {
     toast("当前项目仍在分析，请等待完成或先停止当前任务。"); return null;
   }
   if (type === "analysis-cancel" && (state.analysisTask?.status !== "running" ||
@@ -321,7 +337,7 @@ function send(type, payload = {}, meta = {}) {
   const requestId = gate.begin(type, state, payload);
   const request = gate.get(requestId);
   Object.assign(request, meta);
-  if (["select-node", "analyze-scope"].includes(type)) {
+  if (["select-node", "analyze-scope", "analyze-current"].includes(type)) {
     request.readTarget = readRecoveryTarget(graphIndex.nodes.get(payload.nodeId));
     request.readSelectionVersion = meta.explicitRead && payload.nodeId === view.selectedNode ? ui.selectionVersion : null;
   }
@@ -344,7 +360,11 @@ function send(type, payload = {}, meta = {}) {
         showBanner("地图更新尚未完成，请稍后重新分析。未保存内容已保留。", "warning", "stale-source");
       }
       renderStatus();
-      const name = ({ ready: "载入目录", refresh: "更新目录", "analyze-project": "分析全项目", "analyze-scope": "分析所选源码", "analysis-cancel": "停止分析" })[type] || type;
+      if (type === "analysis-cancel") {
+        reconcileAnalysisState("停止请求未收到确认（插件可能因内存不足重启）");
+        return;
+      }
+      const name = ({ ready: "载入目录", refresh: "更新目录", "analyze-project": "重新分析", "analysis-resume": "继续分析", "analyze-scope": "分析所选源码", "analyze-current": "解析当前", "analysis-cancel": "停止分析" })[type] || type;
       toast("尚未收到「" + name + "」的宿主回执。" +
         (analysisRunning() ? "当前分析状态与已保存进度仍保留。" : "输入已保留，可稍后重试。"), "error");
     }, type === "ai-request" ? 120000 : 45000));
@@ -378,7 +398,7 @@ function observeAnalysisTask(data, fullState = false) {
       task.requestId != null && (typeof task.requestId !== "string" || !task.requestId) ||
       !projectId || !root) return false;
   if (!fullState && (projectId !== currentProject(state) || root !== state.projectRoot)) return false;
-  if (task.mode === "scope" && (task.scope?.kind !== "directory" || !normalizeAnalysisScope(task.scope))) return false;
+  if (task.mode === "scope" && (!["directory", "layer"].includes(task.scope?.kind) || !normalizeAnalysisScope(task.scope))) return false;
   if (data.graphDelta && (task.mode !== "scope" || data.graphDelta.project?.id !== projectId ||
       data.graphDelta.project?.root !== root || projectId !== currentProject(state) || root !== state.projectRoot)) return false;
   const key = JSON.stringify([projectId, root, task.id]), previous = ui.analysisBinding;
@@ -396,6 +416,8 @@ function observeAnalysisTask(data, fullState = false) {
     origin.id === gate.latestSnapshotRequest && origin.projectId === projectId && origin.root === root &&
     (!origin.analysisTaskId || origin.analysisTaskId === task.id) &&
     (task.mode !== "scope" || origin.type === "analyze-scope" && origin.payload.directoryAnalysis === true &&
+      origin.readTarget?.kind === "directory" && origin.readTarget.path === task.scope.path ||
+      origin.type === "analyze-current" && task.scope?.kind === "layer" &&
       origin.readTarget?.kind === "directory" && origin.readTarget.path === task.scope.path);
   if (!sameTask && !fullState && !originMatches) return false;
   if (sameTask && ((previous.requestId || null) !== (task.requestId || null) ||
@@ -450,8 +472,24 @@ function applyAnalysisDelta(delta) {
   return true;
 }
 function applyAnalysisProgress(data) {
-  // 任务身份已核验；每批只合并累计图，不改变后续选择或改写任何笔记锚点。
+  // 任务身份已核验；进度只携带本批已解析路径，不复制大图或伪造源码锚点。
+  if (data.analysisTask.mode === "full" && data.analysisTask.status === "running") {
+    if (ui.stagedFullTaskId !== data.analysisTask.id) {
+      ui.stagedFullTaskId = data.analysisTask.id; ui.stagedFullPaths.clear();
+    }
+    for (const path of array(data.analyzedPaths).slice(0, 64)) {
+      if (typeof path === "string" && path.length <= 2048 && !path.includes("\0")) ui.stagedFullPaths.add(path);
+    }
+  } else {
+    ui.stagedFullTaskId = null; ui.stagedFullPaths.clear();
+  }
   state.analysisTask = { ...data.analysisTask };
+  if (Object.hasOwn(data, "analysisResume")) state.analysisResume = data.analysisResume;
+  else if (data.analysisTask.mode === "full" && data.analysisTask.status !== "running") {
+    const r = data.analysisTask.result;
+    state.analysisResume = r?.completed > 0 && r?.completed < r?.total ?
+      { completed:r.completed, total:r.total, unread:r.total-r.completed, reason:data.analysisTask.reason } : null;
+  } else state.analysisResume = null;
   state.analysisProgress = data.analysisTask.status === "running" ? data.analysisProgress ?? state.analysisProgress : null;
   state.status = data.analysisTask.status === "running" ? "loading" :
     data.status && data.status !== "loading" ? data.status :
@@ -468,7 +506,10 @@ function applyAnalysisProgress(data) {
   else if (data.analysisTask.status === "running" && ui.bannerOwner === "analysis-task") showBanner("");
   if (data.graphDelta && applyAnalysisDelta(data.graphDelta)) return;
   if (Object.hasOwn(data, "graph") && data.graph) acceptState({ ...state, ...data, workspace: state.workspace });
-  else { renderStatus(); renderArchitectureOverview(); renderSource(); analysisBudgets.update(state); }
+  else {
+    renderStatus(); renderArchitectureOverview(); renderSource(); analysisBudgets.update(state);
+    if (data.analysisTask.mode === "full" && ui.tab === "map" && ui.layout?.positions) renderSvg();
+  }
 }
 function responseHasState(data) { return data && data.workspace && Object.hasOwn(data, "graph"); }
 async function receive(raw) {
@@ -509,6 +550,11 @@ async function receive(raw) {
       showBanner("当前文件或地图快照已更新，未执行 Source 跳转。请在地图中重新选择源码后重试。", "warning", "source-navigation");
       renderStatus(); return;
     }
+    if (entry?.type === "analysis-cancel" &&
+        ["STALE_ANALYSIS_TASK", "ANALYSIS_TASK_FINISHED", "ANALYSIS_TASK_NOT_FOUND"].includes(code)) {
+      reconcileAnalysisState("旧分析任务已不在运行，停止命令无需重复执行");
+      return;
+    }
     if (code === "NO_GRAPH" && recoverMissingGraph(entry, explanation)) { renderStatus(); return; }
     if ((entry?.graphRecoveryReady || entry?.graphRecoveryAttempt) && currentGraphRecovery(entry)) {
       failGraphRecovery(explanation + " [" + code + "]。自动恢复已停止，未保存内容已保留。"); renderStatus(); return;
@@ -530,6 +576,12 @@ async function receive(raw) {
     return;
   }
   const data = message.data || {};
+  if (entry?.type === "analysis-status" &&
+      (!data.analysisTask || data.analysisTask.id !== state.analysisTask?.id)) {
+    if (message.requestId) finishRequest(message.requestId);
+    reconcileAnalysisState("原分析任务已不存在或被新的宿主实例替换");
+    return;
+  }
   if (entry?.type && ui.lastErrorType === entry.type) { showBanner(""); ui.lastErrorType = null; }
   if (message.type === "analysis-progress" || data.analysisTask) {
     if (!observeAnalysisTask(data, responseHasState(data))) {
@@ -699,6 +751,10 @@ function acceptState(data, entry) {
   if (projectChanged) { ui.staleRecovery = null; ui.staleRecoveryCutoff = null; if (ui.bannerOwner === "stale-source") showBanner(""); }
   if (projectChanged && ui.reading?.dirty) ui.readingDrafts.set(ui.reading.projectId + ":" + ui.reading.id, ui.reading);
   state = incoming;
+  if (state.analysisTask?.status !== "running" || state.analysisTask.mode !== "full") {
+    ui.stagedFullTaskId = null;
+    ui.stagedFullPaths.clear();
+  }
   graphIndex = indexGraph(state.graph);
   finishGraphRecovery(entry);
   if (projectChanged || ui.initialProject === null) {
@@ -1031,6 +1087,11 @@ function renderStatus() {
   $("empty-analyze").disabled = !connected || busy;
   $("analyze-project").disabled = !connected || !currentProject(state) || busy;
   $("analyze-project").hidden = state.analysisTask?.status === "running";
+  if ($("analyze-project").disabled || $("analyze-project").hidden) closeProjectAnalysisMenu();
+  $("analysis-resume").disabled = !connected || busy || !canResumeFullScan();
+  $("analysis-resume-hint").textContent = canResumeFullScan() ?
+    `从 ${state.analysisResume.completed} / ${state.analysisResume.total} 个文件继续` : "没有可继续的断点";
+  $("analysis-restart").disabled = !connected || busy;
   $("analysis-cancel").hidden = state.analysisTask?.status !== "running";
   $("analysis-cancel").disabled = !connected || isBusy("analysis-cancel");
   $("analysis-cancel").textContent = isBusy("analysis-cancel") ? "停止中…" : "停止分析";
@@ -1438,7 +1499,8 @@ function renderSvg() {
     const name = svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name);
     const meta = svgElement("text", { class: "node-meta", x: 14, y: isFile ? 46 : 47 });
     const type = svgElement("tspan", { class: "node-type" }, label(node.kind));
-    const packageLabel = node.kind === "project" ? "" : node.kind === "package" ? context.packageVersion :
+    const staged = node.pendingSource?.kind === "file" && ui.stagedFullPaths.has(node.pendingSource.path);
+    const packageLabel = staged ? "已解析·待整合" : node.kind === "project" ? "" : node.kind === "package" ? context.packageVersion :
       context.packageLabel || (node.pendingSource ? "待解析" : isFile ? "包信息未记录" : "");
     const metadata = (node.external ? " · 外部" : node.entryPoint ? " · 入口" : "") + (packageLabel ? " · " + packageLabel : "");
     const packageText = svgElement("tspan", { class: "node-package" }, metadata);
@@ -1652,7 +1714,13 @@ function openNodeMenu(event, nodeElement, surface, keyboard = false) {
   event.preventDefault(); event.stopPropagation();
   ui.cancelGraphDrag?.();
   closeNodeMenu();
-  const menu = $("node-context-menu"), action = $("node-context-source");
+  const menu = $("node-context-menu"), action = $("node-context-source"), analyze = $("node-context-analyze");
+  const canAnalyze = !node.external && (node.kind === "project" || node.kind === "directory" ||
+    node.pendingSource?.kind === "file" || !!node.source?.path);
+  analyze.disabled = !connected || !canAnalyze || analysisBusy();
+  analyze.title = analyze.disabled ? "当前节点不可解析或有分析任务正在进行" :
+    ["project", "directory"].includes(node.kind) ? "仅解析当前目录与直接下一层 .rs 文件，子目录不递归" :
+      "解析当前源码文件，并复用和合并已解析的其它文件与关系";
   const trigger = surface === "graph" ? nodeElement : nodeElement.querySelector(".node-select");
   const anchor = trigger.getBoundingClientRect();
   const frame = $(surface === "graph" ? "graph-viewport" : "node-list").getBoundingClientRect();
@@ -1669,12 +1737,24 @@ function openNodeMenu(event, nodeElement, surface, keyboard = false) {
   const x = keyboard ? anchor.left : event.clientX, y = keyboard ? anchor.bottom : event.clientY;
   menu.style.left = clamp(x, left, Math.max(left, right - bounds.width)) + "px";
   menu.style.top = clamp(y, top, Math.max(top, bottom - bounds.height)) + "px";
-  (action.disabled ? menu : action).focus({ preventScroll: true });
+  (action.disabled ? analyze.disabled ? menu : analyze : action).focus({ preventScroll: true });
 }
 function setupNodeMenu() {
   const menu = $("node-context-menu"), action = $("node-context-source");
   let activationGuard = null;
   action.prepend(icon("window"));
+  const analyze = $("node-context-analyze");
+  analyze.prepend(icon("code"));
+  analyze.addEventListener("click", () => {
+    const target = ui.nodeMenu;
+    if (!target) return;
+    activationGuard = { until: performance.now() + 350, bounds: menu.getBoundingClientRect() };
+    closeNodeMenu(true);
+    if (target.projectId !== currentProject(state) || target.snapshotId !== snapshot(state)) {
+      toast("项目地图已更新，请在新节点上重新选择「解析当前」。", "warning"); return;
+    }
+    if (connected) send("analyze-current", { nodeId:target.nodeId }, {explicitRead:true});
+  });
   action.addEventListener("click", () => {
     const target = ui.nodeMenu;
     if (!target) return;
@@ -1724,7 +1804,7 @@ function setupNodeMenu() {
     } else if (event.key === "Tab") closeNodeMenu(true);
     else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
       event.preventDefault(); event.stopPropagation();
-      (action.disabled ? menu : action).focus({ preventScroll: true });
+      (action.disabled ? analyze.disabled ? menu : analyze : action).focus({ preventScroll: true });
     }
   }, true);
   document.addEventListener("wheel", () => closeNodeMenu(), { capture: true, passive: true });
@@ -1842,9 +1922,14 @@ function renderSource() {
     const entry = gate.get(id); return entry?.type === "analyze-scope" && entry.payload.nodeId === node.id;
   });
   let notice = ui.sourceError || (node.pendingSource ? demandPending ? "正在分析所选" + pendingLabel + "，已有地图与草稿保持可读…" :
+    node.pendingSource.kind === "file" && ui.stagedFullPaths.has(node.pendingSource.path) ?
+      "此文件已完成分批源码解析，静态关系将在全项目任务结束时合并展示。已保存进度可继续。" :
     "此" + pendingLabel + "来自项目目录，尚未解析源码。点击分析此" + pendingLabel + "后显示真实符号与关系。" :
     ui.sourceLoading ? "正在读取已验证来源的源码…" : "");
   if (!notice && source?.historical) notice = "当前展示分析时的历史快照。项目源码状态更新后需重新核验，旧内容不会标记为当前源码。";
+  if (!notice && !node.pendingSource && ["project", "directory"].includes(node.kind)
+      && node.summary?.startsWith("当前层已解析"))
+    notice = "当前目录及直接子级源码已解析并缓存。更深层目录仍需右键选择「解析当前」，已分析结果会累计合并。";
   if (!notice && !source?.available) notice = source?.error || (node.source?.excerpt ? "完整源码暂不可用，显示分析时保存的源码摘录。" : "此节点暂未获得可预览源码。");
   if (!notice && node.external) notice = "外部依赖使用 Atlas 自有预览；记录仍保存在当前项目。";
   $("source-notice").hidden = !notice; $("source-notice").textContent = notice;
@@ -2536,7 +2621,29 @@ function setupEvents() {
   });
   $("refresh").addEventListener("click", () => send(currentProject(state) ? "refresh" : "ready"));
   $("empty-analyze").addEventListener("click", () => send(currentProject(state) ? "refresh" : "ready"));
-  $("analyze-project").addEventListener("click", () => send("analyze-project"));
+  $("analyze-project").addEventListener("click", () => {
+    if ($("analyze-project").disabled) return;
+    const menu = $("analysis-project-menu");
+    menu.hidden = !menu.hidden;
+    $("analyze-project").setAttribute("aria-expanded", String(!menu.hidden));
+    if (!menu.hidden) ($("analysis-resume").disabled ? $("analysis-restart") : $("analysis-resume")).focus();
+  });
+  $("analysis-resume").addEventListener("click", () => {
+    closeProjectAnalysisMenu();
+    if (canResumeFullScan()) send("analysis-resume");
+    else toast("当前没有有效的全项目断点，请选择重新分析。", "warning");
+  });
+  $("analysis-restart").addEventListener("click", () => {
+    closeProjectAnalysisMenu(); send("analyze-project");
+  });
+  document.addEventListener("click", event => {
+    if (!event.target.closest(".analysis-action")) closeProjectAnalysisMenu();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !$("analysis-project-menu").hidden) {
+      closeProjectAnalysisMenu(); $("analyze-project").focus();
+    }
+  });
   $("analysis-cancel").addEventListener("click", () => send("analysis-cancel", { taskId: state.analysisTask?.id }));
   $("settings-open").addEventListener("click", openSettings);
   $("ai-settings").addEventListener("click", openSettings);
@@ -2931,6 +3038,12 @@ if (connected) {
   if (typeof host.onThemeChange === "function") host.onThemeChange(applyTheme);
   host.onMessage(raw => { receive(raw).catch(error => showBanner("处理宿主响应失败：" + errorMessage(error), "error")); });
   setInterval(() => { if (transport.expire().length) showBanner("大型消息未在 30 秒内完整送达，请重新分析或刷新视图。", "warning"); }, 5000);
+  // 15 秒一次的小任务回执心跳。Wasm 进程被宿主强制关闭时没有终态事件，
+  // 下次心跳会重建轻会话并把“停止分析”自动切换为“继续分析/重新分析”。
+  setInterval(() => {
+    if (state.analysisTask?.status !== "running" || isBusy("analysis-status") || !currentProject(state)) return;
+    send("analysis-status", { taskId: state.analysisTask.id });
+  }, 15000);
   send("ready");
 } else {
   showBanner("当前为静态页面，未连接 OpenIDEA 宿主。没有加载任何演示项目或模拟结果。", "warning");

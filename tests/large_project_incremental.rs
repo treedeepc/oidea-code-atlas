@@ -97,9 +97,9 @@ fn explicit_full_analysis_uses_bounded_batches_and_reload_requires_a_new_request
     plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
     let after_one = request(&mut plugin, &host, "ready", json!({}));
     assert_eq!(after_one["status"], "loading");
-    assert_eq!(after_one["analysisProgress"]["completed"], 32);
+    assert_eq!(after_one["analysisProgress"]["completed"], 8);
     assert_eq!(after_one["analysisProgress"]["total"], 97);
-    // 旧图及上下游关系直到新阶段全部完成仍保持可读，不被32个文件的阶段图覆盖。
+    // 旧图及上下游关系直到新阶段全部完成仍保持可读，不被8个文件的阶段图覆盖。
     assert_eq!(
         after_one["graph"]["snapshotId"],
         previous["graph"]["snapshotId"]
@@ -130,14 +130,18 @@ fn explicit_full_analysis_uses_bounded_batches_and_reload_requires_a_new_request
     .unwrap();
     assert_eq!(cached["snapshotId"], previous["graph"]["snapshotId"]);
     plugin.handle_events(&[Event::Timer(timer)], &host.invocation());
-    let restarted = request(&mut plugin, &host, "analyze-project", json!({}));
-    assert_eq!(restarted["analysisProgress"]["completed"], 0);
+    assert_eq!(paused["analysisResume"]["completed"], 8);
+    let restarted = request(&mut plugin, &host, "analysis-resume", json!({}));
+    assert_eq!(restarted["analysisProgress"]["completed"], 8);
     assert_ne!(restarted["analysisTask"]["id"], state["analysisTask"]["id"]);
     let timer = stable_id(
         "atlas-batch",
         restarted["analysisTask"]["id"].as_str().unwrap(),
     );
-    for _ in 0..4 {
+    for _ in 0..20 {
+        if !host.timers().contains_key(&timer) {
+            break;
+        }
         plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
     }
     let final_state = request(&mut plugin, &host, "ready", json!({}));
@@ -225,7 +229,7 @@ fn source_edits_during_batches_pause_without_replacing_previous_relationships() 
     plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
     assert_eq!(
         request(&mut plugin, &host, "ready", json!({}))["analysisProgress"]["completed"],
-        32
+        8
     );
     plugin.handle_events(
         &[Event::FilesChanged(FilesChanged {

@@ -186,10 +186,17 @@ impl AnalysisSelection {
     }
     fn contains_path(&self, path: &str) -> bool {
         if self.is_file() {
-            path == self.path
-        } else {
-            self.path.is_empty() || path.starts_with(&format!("{}/", self.path))
+            return path == self.path;
         }
+        if self.kind == "layer" {
+            // “解析当前”只分析当前目录的直接 .rs 文件（包括 mod.rs）。
+            // 兄弟形式的 src/foo.rs 作为当前目录的声明入口，不递归到 foo/bar.rs。
+            return path
+                .rsplit_once('/')
+                .map_or(self.path.is_empty(), |(dir, _)| dir == self.path)
+                || !self.path.is_empty() && path == format!("{}.rs", self.path);
+        }
+        self.path.is_empty() || path.starts_with(&format!("{}/", self.path))
     }
 }
 
@@ -330,9 +337,37 @@ impl AtlasBridge {
         if let Some(task) = &mut analysis_task {
             if task.status == "running" {
                 task.status = "cancelled".into();
+                task.reason = Some("interrupted".into());
                 warnings.push(
-                    "先前分析任务已暂停；当前可按需阅读，目录或全项目任务需要重新启动。".into(),
+                    "上次分析已暂停；可明确选择“继续分析”从已保存进度开始，不会自动扫描。".into(),
                 );
+            }
+        }
+        // 只读小检查点，不读取阶段图。休眠/崩溃后的宿主 ready 仍然是按需目录清单。
+        if let Ok(Some(progress)) = incremental::resumable_checkpoint(
+            &files,
+            &workspace.config.project_id,
+            &workspace.config.analysis,
+        ) {
+            if analysis_task
+                .as_ref()
+                .is_some_and(|task| task.mode.as_deref() == Some("full") || task.mode.is_none())
+            {
+                let task = analysis_task.as_mut().expect("checked task");
+                task.mode = Some("full".into());
+                task.result = Some(incremental::ScopeResult {
+                    completed: progress.cursor,
+                    attempted: progress.cursor,
+                    total: progress.total,
+                    retained_files: 0,
+                    unread: progress.total - progress.cursor,
+                    budget_exceeded: vec![],
+                });
+            }
+        } else if let Some(task) = &mut analysis_task {
+            // 失效或删除的进度不能再显示“可续扫”。
+            if task.mode.as_deref() == Some("full") && task.status != "completed" {
+                task.result = None;
             }
         }
         let dirty = true;
@@ -388,6 +423,7 @@ impl AtlasBridge {
         json!({
             "graph":session.graph,"workspace":workspace,"projectRoot":session.root,
             "analysisTask":session.analysis_task,"analysisMode":session.analysis_mode,
+            "analysisResume":incremental::resume_notice(session.analysis_task.as_ref()),
             "analysisUsage":analysis_usage,
             "demandScope":scope_state,
             "activeAnalysisConfig":(session.analysis_mode == "on-demand")
@@ -961,11 +997,76 @@ impl AtlasBridge {
                 Ok(self.state(session))
             }
             "analyze-project" => {
+                // 兼容旧版显式全量命令；新界面必须明确选择“重新分析”。
                 self.file_analysis_roots.remove(&session.root);
                 self.begin_bounded_refresh(session, project, request_id)
             }
+            "analysis-resume" => {
+                self.file_analysis_roots.remove(&session.root);
+                self.resume_bounded_refresh(session, project, request_id)
+            }
             "analysis-cancel" => {
                 self.cancel_bounded_refresh(session, project, required(payload, "taskId")?)
+            }
+            "analysis-status" => {
+                // 256 MiB Wasm 被宿主强制回收后，前端只需极小回执核验运行状态。
+                // 不载入阶段图、不刷新目录、不自动重启任务，不改变已保存游标。
+                Ok(self.analysis_ack(session))
+            }
+            "analyze-current" => {
+                // 右键明确发起：只向宿主提交受 nodeId 约束的目标，不接受任意路径字符串。
+                // 文件/函数仅分析其来源文件；目录仅分析自己和直接子级，不递归。
+                if session
+                    .analysis_task
+                    .as_ref()
+                    .is_some_and(|task| task.status == "running")
+                {
+                    return Err(BridgeError::new(
+                        "ANALYSIS_BUSY",
+                        "已有分析任务运行，请停止或完成后解析当前",
+                    ));
+                }
+                let node = self.node(session, required(payload, "nodeId")?)?;
+                if node.external {
+                    return Err(BridgeError::new(
+                        "INVALID_SCOPE",
+                        "外部包不属于当前项目按需解析范围",
+                    ));
+                }
+                if node.kind == "directory" || node.kind == "project" {
+                    let path = node
+                        .pending_source
+                        .as_ref()
+                        .filter(|pending| pending.kind == "directory")
+                        .map(|pending| pending.path.clone())
+                        .unwrap_or_else(|| {
+                            if node.kind == "project" {
+                                String::new()
+                            } else {
+                                node.qualified_name.clone()
+                            }
+                        });
+                    return self.begin_bounded_scope(
+                        session,
+                        project,
+                        request_id,
+                        AnalysisSelection {
+                            kind: "layer".into(),
+                            path,
+                            label: node.name,
+                        },
+                    );
+                }
+                let path = node
+                    .pending_source
+                    .as_ref()
+                    .filter(|p| p.kind == "file")
+                    .map(|p| p.path.clone())
+                    .or_else(|| node.source.as_ref().map(|s| s.path.clone()))
+                    .ok_or_else(|| {
+                        BridgeError::new("INVALID_SCOPE", "此节点不包含可解析的项目文件或目录")
+                    })?;
+                self.analyze_demand_current_file(session, project, &AnalysisSelection::file(path))
             }
             "analyze-scope" => {
                 let node_id = required(payload, "nodeId")?;

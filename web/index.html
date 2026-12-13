@@ -25,7 +25,13 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg>
         </button>
         <button class="button primary compact" id="refresh" title="更新目录和已选择的源码范围"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg><span>更新目录</span></button>
-        <button class="button compact" id="analyze-project" title="手动执行全项目分析，可请求停止">分析全项目</button>
+        <div class="analysis-action">
+          <button class="button compact" id="analyze-project" type="button" aria-haspopup="menu" aria-controls="analysis-project-menu" aria-expanded="false" title="选择继续上次进度或从头重新分析">分析全项目 <span aria-hidden="true">⌄</span></button>
+          <div class="analysis-project-menu" id="analysis-project-menu" role="menu" aria-label="全项目分析操作" hidden>
+            <button id="analysis-resume" role="menuitem" type="button">继续分析 <small id="analysis-resume-hint">从已保存进度继续</small></button>
+            <button id="analysis-restart" role="menuitem" type="button">重新分析 <small>清空本次断点，从头分析</small></button>
+          </div>
+        </div>
         <button class="button compact" id="analysis-cancel" hidden>停止分析</button>
       </div>
     </header>
@@ -298,7 +304,10 @@
     </form>
   </dialog>
 
-  <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="节点操作" tabindex="-1" hidden><button id="node-context-source" type="button" role="menuitem" tabindex="-1">跳转 Source</button></div>
+  <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="节点操作" tabindex="-1" hidden>
+    <button id="node-context-analyze" type="button" role="menuitem" tabindex="-1" title="只解析当前文件，或当前目录及其直接子级 Rust 源码；其它目录保持待解析">解析当前</button>
+    <button id="node-context-source" type="button" role="menuitem" tabindex="-1">跳转 Source</button>
+  </div>
 
   <section id="source-comment-tooltip" class="source-comment-tooltip" role="tooltip" hidden>
     <div class="source-comment-heading"><strong>源码注释</strong><span>只读预览</span></div>

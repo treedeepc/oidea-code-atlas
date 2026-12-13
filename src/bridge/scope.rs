@@ -79,7 +79,11 @@ fn list_targets(
         format!("{}/", scope.path)
     };
     let raw = project.find_files(
-        &format!("{prefix}**/*.rs"),
+        &if scope.kind == "layer" {
+            format!("{prefix}*.rs")
+        } else {
+            format!("{prefix}**/*.rs")
+        },
         config.max_files.saturating_add(1) as u32,
     )?;
     let mut clipped = raw.len() > config.max_files;
@@ -90,6 +94,12 @@ fn list_targets(
             path.ends_with(".rs") && scope.contains_path(path) && !excluded(path, config)
         })
         .collect();
+    if scope.kind == "layer" && !scope.path.is_empty() {
+        let sibling = format!("{}.rs", scope.path);
+        if !excluded(&sibling, config) && project.exists(&sibling)? {
+            paths.insert(sibling);
+        }
+    }
     // 尚未写盘的项目编辑器文件也属于真实输入，但其它目录的编辑器不能扩大范围。
     for editor in host::open_editors().unwrap_or_default() {
         if let Some(path) = relative_path(root, &editor.path)
@@ -129,7 +139,7 @@ impl ScopeRun {
                 "目录任务属于另一个项目",
             ));
         }
-        if !matches!(selection.kind.as_str(), "directory" | "package") {
+        if !matches!(selection.kind.as_str(), "directory" | "package" | "layer") {
             return Err(BridgeError::new(
                 "INVALID_SCOPE",
                 "后台目录分析必须选择真实目录",
@@ -154,8 +164,13 @@ impl ScopeRun {
             path,
             ..selection.clone()
         };
+        let listing_config = if scope.kind == "layer" {
+            demand::cumulative_config(&config.analysis)
+        } else {
+            config.analysis.clone()
+        };
         let (targets, listing_truncated, listing_hash) =
-            list_targets(project, &root, &config.analysis, &scope)?;
+            list_targets(project, &root, &listing_config, &scope)?;
         if targets.is_empty() {
             return Err(BridgeError::new(
                 "SOURCE_UNAVAILABLE",
@@ -164,14 +179,19 @@ impl ScopeRun {
         }
         known_paths.extend(targets.iter().cloned());
         Ok(Self {
-            scope,
+            scope: scope.clone(),
             cursor: 0,
             total: targets.len(),
             listing_hash,
             listing_truncated,
             root,
             project_id: config.project_id.clone(),
-            config: config.analysis.clone(),
+            // 与单文件按需结果使用相同的物理预算和图契约，便于跨层复用。
+            config: if scope.kind == "layer" {
+                demand::cumulative_config(&config.analysis)
+            } else {
+                config.analysis.clone()
+            },
             targets,
             known_paths,
             ledger: BTreeMap::new(),

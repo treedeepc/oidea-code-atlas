@@ -13,6 +13,20 @@ describe("按需与全量请求门禁", () => {
     expect(gate.accepts({ requestId: scope, type: "state", responseType: "analyze-scope", data: state }, state)).toBe(false);
     expect(gate.accepts({ requestId: next, type: "state", data: state }, state)).toBe(true);
   });
+  test("解析当前与断点续扫都参与快照门禁，旧项目回执不能覆盖新结果", () => {
+    const state = makeFixture(), gate = new RequestGate();
+    const catalog = gate.begin("ready", state);
+    const layer = gate.begin("analyze-current", state, { nodeId: "lib" });
+    expect(gate.latestSnapshotRequest).toBe(layer);
+    expect(gate.accepts({requestId:catalog,type:"state",responseType:"ready",data:state},state)).toBe(false);
+    expect(gate.accepts({requestId:layer,type:"state",responseType:"analyze-current",data:state},state)).toBe(true);
+    const resume = gate.begin("analysis-resume", state);
+    expect(gate.latestSnapshotRequest).toBe(resume);
+    expect(gate.accepts({requestId:layer,type:"state",responseType:"analyze-current",data:state},state)).toBe(false);
+    const wrong = {...state,projectRoot:"/foreign"};
+    expect(gate.accepts({requestId:resume,type:"state",responseType:"analysis-resume",data:wrong},state)).toBe(false);
+    expect(gate.accepts({requestId:resume,type:"state",responseType:"analysis-resume",data:state},state)).toBe(true);
+  });
   test("按需请求携带原快照，已发布的新图回执仍能完成关联", () => {
     const state = makeFixture(), gate = new RequestGate();
     const payload = boundPayload("analyze-scope", state, { nodeId: "build", expectedSnapshotId: "forged" });

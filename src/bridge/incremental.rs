@@ -3,7 +3,12 @@
 //! 每批内可以确认语法调用；跨批关系不冒充已确认边，覆盖标记始终明确。
 use super::*;
 
-pub(super) const BATCH_FILES: usize = 32;
+// Wasm 宿主只给 256 MiB，单批缩到 8 个源码文件，避免 AST、增量图与 JSON 同驻峰值。
+pub(super) const BATCH_FILES: usize = 8;
+// 全量地图一旦超过这个体积，降级为结构摘要，详细函数在文件点击时按需分析。
+// 这不是用户调整的逻辑分析预算，而是 256 MiB Wasm 的物理内存保护阀。
+pub(super) const FULL_STAGING_MAX_BYTES: usize = 12 * 1024 * 1024;
+const FULL_STAGING_COMPACT_AT: usize = 9 * 1024 * 1024;
 const PROGRESS_PATH: &str = ".atlas/cache/analysis-progress.json";
 const MAX_PROGRESS_BYTES: usize = 4096;
 const TASK_PATH: &str = ".atlas/cache/analysis-task.json";
@@ -56,10 +61,9 @@ fn valid_task(task: &AnalysisTask) -> bool {
             .mode
             .as_deref()
             .is_none_or(|mode| matches!(mode, "full" | "scope"))
-        && task
-            .scope
-            .as_ref()
-            .is_none_or(|scope| scope.kind == "directory" && scope.path.len() <= 2048)
+        && task.scope.as_ref().is_none_or(|scope| {
+            matches!(scope.kind.as_str(), "directory" | "layer") && scope.path.len() <= 2048
+        })
         && task
             .reason
             .as_ref()
@@ -163,6 +167,45 @@ pub(super) fn load_progress(files: &HostFiles<'_>) -> Result<Option<AnalysisProg
     Ok(Some(progress))
 }
 
+/// 只读取约 4 KiB 的恢复信息，打开目录不会载入庞大的阶段图。
+/// 旧任务或其他项目、配置的记录不能被当成可恢复断点。
+pub(super) fn resumable_checkpoint(
+    files: &HostFiles<'_>,
+    project_id: &str,
+    config: &AnalysisConfig,
+) -> Result<Option<AnalysisProgress>> {
+    let Some(progress) = load_progress(files)? else {
+        return Ok(None);
+    };
+    if progress.project_id != project_id
+        || progress.config_hash != config_hash(config)
+        || progress.scope.is_some()
+        || progress.listing_hash.is_empty()
+        || progress.cursor == 0
+        || progress.cursor >= progress.total
+        || !files.project.exists(".atlas/cache/staging.json")?
+    {
+        return Ok(None);
+    }
+    Ok(Some(progress))
+}
+
+pub(super) fn resume_notice(task: Option<&AnalysisTask>) -> Option<Value> {
+    let task = task?;
+    if task.mode.as_deref() != Some("full")
+        || task.status == "completed"
+        || task.status == "running"
+    {
+        return None;
+    }
+    let result = task.result.as_ref()?;
+    if result.completed == 0 || result.completed >= result.total {
+        return None;
+    }
+    Some(json!({"completed":result.completed,"total":result.total,
+        "unread":result.total - result.completed,"reason":task.reason}))
+}
+
 pub(super) fn discard_progress(project: &Project) -> Result<()> {
     save_progress(&HostFiles { project }, None)
 }
@@ -185,7 +228,7 @@ fn save_progress(files: &HostFiles<'_>, progress: Option<&AnalysisProgress>) -> 
 /// resolved same-package paths. Never infer dynamic method dispatch or ambiguous aliases.
 /// This supplies genuine candidate edges to the Upstream/Downstream UI without a full
 /// reparse of the project in one Wasm invocation.
-fn stitch_cross_batch_calls(graph: &mut Graph, fresh_ids: &BTreeSet<String>) {
+pub(super) fn stitch_cross_batch_calls(graph: &mut Graph, fresh_ids: &BTreeSet<String>) {
     use syn::visit::Visit;
     struct Calls(Vec<Vec<String>>);
     impl<'ast> Visit<'ast> for Calls {
@@ -343,6 +386,69 @@ fn stitch_cross_batch_calls(graph: &mut Graph, fresh_ids: &BTreeSet<String>) {
     }
 }
 
+// 流式统计 compact JSON 字节数，不分配完整 JSON 中间字符串。
+fn bounded_json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    scope_json_bytes(value)
+}
+
+fn truncate_bytes(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut at = max;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    text.truncate(at);
+}
+
+/// 全项目既要扫完所有文件，也不能让巨型函数/关系图直接把 Wasm 顶至 256 MiB。
+/// 结构证据（项目/包/目标/模块/文件）始终保留；函数和详细关系在明确点开时按需读取。
+fn compact_full_graph(graph: &mut Graph) -> Result<()> {
+    if bounded_json_len(graph) <= FULL_STAGING_COMPACT_AT {
+        return Ok(());
+    }
+    // 先去掉关系上重复携带的整份源码锚点，而不是丢掉确定的关系本身。
+    for edge in &mut graph.edges {
+        edge.source = None;
+        truncate_bytes(&mut edge.evidence, 160);
+    }
+    for node in &mut graph.nodes {
+        if let Some(source) = node.source.as_mut() {
+            truncate_bytes(&mut source.excerpt, 256);
+        }
+        truncate_bytes(&mut node.documentation, 256);
+        truncate_bytes(&mut node.summary, 192);
+    }
+    if bounded_json_len(graph) > FULL_STAGING_COMPACT_AT {
+        // 保留所有物理文件和模块关系，函数内部细节交给按需解析。
+        graph.nodes.retain(|node| {
+            matches!(
+                node.kind.as_str(),
+                "project" | "package" | "target" | "module" | "file"
+            )
+        });
+        let ids: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
+        graph
+            .edges
+            .retain(|edge| ids.contains(edge.from.as_str()) && ids.contains(edge.to.as_str()));
+        graph.coverage.limitations.push(
+            "full-scan-memory-summary: Wasm 256 MiB 保护，保留项目/包/模块/文件结构；函数与调用细节请按需展开".into(),
+        );
+    } else {
+        graph.coverage.limitations.push(
+            "full-scan-memory-compact: Wasm 256 MiB 保护，缩短了已索引函数摘录和关系来源；需要完整源码请按需展开".into(),
+        );
+    }
+    if bounded_json_len(graph) > FULL_STAGING_MAX_BYTES {
+        return Err(BridgeError::new(
+            "ANALYSIS_MEMORY_BUDGET",
+            "全项目结构图已达到 Wasm 安全内存预算；已保留上一批断点。可分目录继续阅读，无需重扫已保存文件。",
+        ));
+    }
+    Ok(())
+}
+
 fn add_fragment(
     previous: Option<Graph>,
     mut piece: Graph,
@@ -441,6 +547,7 @@ fn add_fragment(
     piece.edges.sort_by(|a, b| a.id.cmp(&b.id));
     piece.packages.sort_by(|a, b| a.id.cmp(&b.id));
     stitch_cross_batch_calls(&mut piece, &fresh_ids);
+    compact_full_graph(&mut piece)?;
     piece.snapshot_id = snapshot_id;
     for node in &mut piece.nodes {
         if let Some(source) = &mut node.source {
@@ -757,6 +864,7 @@ impl AtlasBridge {
             "status":session.status,
             "analysisMode":session.analysis_mode,
             "analysisTask":session.analysis_task,
+            "analysisResume":resume_notice(session.analysis_task.as_ref()),
             "analysisProgress":session.progress.as_ref().map(|progress| json!({
                 "phase":if progress.cursor == 0 {"preparing"} else {"analyzing"},
                 "completed":scope_result.map_or(progress.cursor, |result| result.completed),
@@ -772,6 +880,135 @@ impl AtlasBridge {
                 "filesDiscovered":graph.coverage.files_discovered
             }))
         })
+    }
+
+    /// 显式继续以前的全量分析。只在此入口读 staging，绝不在 ready 中自动恢复。
+    pub(super) fn resume_bounded_refresh(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+        request_id: &str,
+    ) -> Result<Value> {
+        if request_id.is_empty() || request_id.len() > 200 {
+            return Err(BridgeError::new(
+                "INVALID_REQUEST",
+                "继续分析缺少有效请求标识",
+            ));
+        }
+        if session
+            .analysis_task
+            .as_ref()
+            .is_some_and(|t| t.status == "running")
+        {
+            return Err(BridgeError::new(
+                "ANALYSIS_BUSY",
+                "已有分析任务运行，请先停止",
+            ));
+        }
+        validate_analysis_config(&session.workspace.config.analysis)?;
+        let files = HostFiles { project };
+        let mut progress = resumable_checkpoint(
+            &files,
+            &session.workspace.config.project_id,
+            &session.workspace.config.analysis,
+        )?
+        .ok_or_else(|| {
+            BridgeError::new(
+                "ANALYSIS_CHECKPOINT",
+                "当前没有可继续的全项目断点，或分析配置已经变化；请选择重新分析",
+            )
+        })?;
+        let staging = AtlasStore::new(&files, &session.root)
+            .load_staging_graph()
+            .map_err(|error| BridgeError::new("ANALYSIS_CHECKPOINT", error))?
+            .ok_or_else(|| {
+                BridgeError::new("ANALYSIS_CHECKPOINT", "阶段图缓存已丢失，请重新分析")
+            })?;
+        if staging.project.id != progress.project_id
+            || staging.project.root != session.root
+            || staging.snapshot_id != progress.snapshot_id
+        {
+            return Err(BridgeError::new(
+                "ANALYSIS_CHECKPOINT",
+                "阶段图与已保存游标的项目或快照不匹配，不能继续旧结果",
+            ));
+        }
+        // 崩溃或进程回收期间文件可能变化。只在用户明确续扫时核验已提交前缀的
+        // 文件内容哈希；丢弃旧图会破坏笔记锚点，静默继续会拼接两个不同版本的源码。
+        // 逐个读取+哈希，不把历史源码一并装入 256 MiB 的 Wasm 内存。
+        let mut checked = BTreeMap::<String, String>::new();
+        for node in &staging.nodes {
+            if node.external || node.kind != "file" {
+                continue;
+            }
+            let Some(source) = node.source.as_ref() else {
+                continue;
+            };
+            if source.project_id != progress.project_id
+                || !source_file(&source.path)
+                || excluded(&source.path, &session.workspace.config.analysis)
+            {
+                return Err(BridgeError::new(
+                    "ANALYSIS_CHECKPOINT",
+                    "阶段图包含不匹配的来源身份或已排除文件，请重新分析",
+                ));
+            }
+            if let Some(hash) = checked.get(&source.path) {
+                if hash != &source.content_hash {
+                    return Err(BridgeError::new(
+                        "ANALYSIS_CHECKPOINT",
+                        "同一文件的阶段来源哈希不一致，请重新分析",
+                    ));
+                }
+                continue;
+            }
+            let text = project.read_file(&source.path).map_err(|_| {
+                BridgeError::new(
+                    "ANALYSIS_CHECKPOINT",
+                    "之前分析过的文件已无法读取，请重新分析",
+                )
+            })?;
+            if text.len() > session.workspace.config.analysis.max_file_bytes
+                || content_hash(&text) != source.content_hash
+            {
+                return Err(BridgeError::new(
+                    "ANALYSIS_CHECKPOINT",
+                    "已读取源码在暂停期间发生变化，不能把旧结果并入新批次；请选择重新分析",
+                ));
+            }
+            checked.insert(source.path.clone(), source.content_hash.clone());
+        }
+        let task = AnalysisTask {
+            id: stable_id(
+                "atlas-analysis-task",
+                &format!("{}:{request_id}", progress.project_id),
+            ),
+            request_id: request_id.into(),
+            status: "running".into(),
+            mode: Some("full".into()),
+            scope: None,
+            reason: None,
+            result: Some(ScopeResult {
+                completed: progress.cursor,
+                attempted: progress.cursor,
+                total: progress.total,
+                retained_files: staging.coverage.files_analyzed,
+                unread: progress.total.saturating_sub(progress.cursor),
+                budget_exceeded: vec![],
+            }),
+        };
+        progress.task = Some(task.clone());
+        save_progress(&files, Some(&progress))?;
+        save_task(&files, &progress.project_id, &task)?;
+        host::schedule(&analysis_timer(&task.id), 250)?;
+        session.analysis_task = Some(task);
+        session.scope_analysis = None;
+        session.analysis_mode = "full".into();
+        session.progress = Some(progress);
+        session.staging_graph = Some(staging);
+        session.status = "loading".into();
+        session.dirty = false;
+        Ok(self.analysis_ack(session))
     }
 
     /// 全量任务只由显式请求开始；所有项目先小回执，再由定时器解析首批。
@@ -807,10 +1044,10 @@ impl AtlasBridge {
             ),
             request_id: request_id.into(),
             status: "running".into(),
-            mode: None,
+            mode: Some("full".into()),
             scope: None,
             reason: None,
-            result: None,
+            result: Some(ScopeResult::default()),
         };
         let progress = AnalysisProgress {
             project_id: session.workspace.config.project_id.clone(),
@@ -869,7 +1106,23 @@ impl AtlasBridge {
             return Ok(self.analysis_ack(session));
         }
         host::cancel_schedule(&analysis_timer(&task.id));
-        session.analysis_task.as_mut().expect("checked task").status = "cancelled".into();
+        let resumable = session.progress.as_ref().map(|p| (p.cursor, p.total));
+        let task = session.analysis_task.as_mut().expect("checked task");
+        task.status = "cancelled".into();
+        task.reason = Some("user-cancelled".into());
+        if let Some((cursor, total)) = resumable {
+            task.result = Some(ScopeResult {
+                completed: cursor,
+                attempted: cursor,
+                total,
+                retained_files: session
+                    .staging_graph
+                    .as_ref()
+                    .map_or(0, |g| g.coverage.files_analyzed),
+                unread: total.saturating_sub(cursor),
+                budget_exceeded: vec![],
+            });
+        }
         session.progress = None;
         session.staging_graph = None;
         session.analysis_mode = "on-demand".into();
@@ -922,6 +1175,20 @@ impl AtlasBridge {
         }
         host::cancel_schedule(&analysis_timer(&task.id));
         task.status = "failed".into();
+        task.reason = Some("failed".into());
+        if let Some(progress) = &session.progress {
+            task.result = Some(ScopeResult {
+                completed: progress.cursor,
+                attempted: progress.cursor,
+                total: progress.total,
+                retained_files: session
+                    .staging_graph
+                    .as_ref()
+                    .map_or(0, |g| g.coverage.files_analyzed),
+                unread: progress.total.saturating_sub(progress.cursor),
+                budget_exceeded: vec![],
+            });
+        }
         session.progress = None;
         session.staging_graph = None;
         session.analysis_mode = "on-demand".into();
@@ -1016,6 +1283,14 @@ impl AtlasBridge {
         let mut part = part.map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
         part.coverage.files_discovered = part.coverage.files_discovered.max(discovered);
         apply_budget_evidence(&mut part.coverage, &warnings);
+        // 只发送本批已形成真实文件锚点的路径（几百字节），不传输累计图副本。
+        // 前端可立即将对应节点标记为“本批已解析·关系待整合”，不冒充已交付的源码图。
+        let staged_paths: Vec<String> = part
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "file" && !node.external)
+            .filter_map(|node| node.source.as_ref().map(|source| source.path.clone()))
+            .collect();
         let next_cursor = (progress.cursor + BATCH_FILES).min(page.total);
         let previous = if progress.cursor == 0 {
             None
@@ -1031,6 +1306,17 @@ impl AtlasBridge {
         )?;
         progress.cursor = next_cursor;
         progress.snapshot_id.clone_from(&graph.snapshot_id);
+        if let Some(task) = &mut session.analysis_task {
+            task.result = Some(ScopeResult {
+                completed: next_cursor,
+                attempted: next_cursor,
+                total: page.total,
+                retained_files: graph.coverage.files_analyzed,
+                unread: page.total.saturating_sub(next_cursor),
+                budget_exceeded: vec![],
+            });
+            progress.task = Some(task.clone());
+        }
         let files = HostFiles { project };
         let storage = AtlasStore::new(&files, &session.root);
         let complete = next_cursor == page.total;
@@ -1048,6 +1334,9 @@ impl AtlasBridge {
         } else {
             storage.cache_staging_graph(&graph)?;
             save_progress(&files, Some(&progress))?;
+            if let Some(task) = &session.analysis_task {
+                save_task(&files, &session.workspace.config.project_id, task)?;
+            }
             if first_preview {
                 // 仅首次无图保留一个小批预览；其后阶段图以所有权移动，避免每批克隆整图。
                 session.graph = Some(graph.clone());
@@ -1068,6 +1357,7 @@ impl AtlasBridge {
             self.post(None, "state", self.state(session))?;
         } else {
             let mut update = self.analysis_ack(session);
+            update["analyzedPaths"] = json!(staged_paths);
             if first_preview {
                 update["graph"] = serde_json::to_value(&session.graph)
                     .map_err(|error| BridgeError::new("ANALYSIS_ERROR", error.to_string()))?;
@@ -1101,7 +1391,9 @@ impl AtlasBridge {
             selection.path = relative_path(&session.root, &selection.path)
                 .ok_or_else(|| BridgeError::new("INVALID_PATH", "目录必须位于当前项目内"))?;
         }
-        selection.kind = "directory".into();
+        if selection.kind != "layer" {
+            selection.kind = "directory".into();
+        }
         if excluded(&selection.path, &session.workspace.config.analysis) {
             return Err(BridgeError::new(
                 "INVALID_SCOPE",
@@ -1142,6 +1434,26 @@ impl AtlasBridge {
             }
         }
         validate_analysis_config(&session.workspace.config.analysis)?;
+        if selection.kind == "layer"
+            && !session
+                .demand
+                .known_paths()
+                .iter()
+                .any(|path| path.ends_with(".rs") && selection.contains_path(path))
+        {
+            // 根目录通常仅有 src 等子目录；“解析当前”应完成本层而不是报“无源码”。
+            if let Some(graph) = session.graph.as_mut() {
+                demand::mark_layer_complete(graph, &selection.path);
+                let files = HostFiles { project };
+                if let Err(error) = AtlasStore::new(&files, &session.root).cache_graph(graph) {
+                    session.warnings.push(format!("当前层标记未缓存：{error}"));
+                }
+            }
+            let mut state = self.state(session);
+            state["message"] =
+                json!("当前层没有直接 Rust 源文件；子目录已列出，可继续右键「解析当前」。");
+            return Ok(state);
+        }
         let task = AnalysisTask {
             id: stable_id(
                 "atlas-scope-task",
@@ -1168,6 +1480,19 @@ impl AtlasBridge {
             task: Some(task.clone()),
         };
         let files = HostFiles { project };
+        if progress
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.kind == "layer")
+            && !session
+                .graph
+                .as_ref()
+                .is_some_and(|graph| graph.nodes.iter().any(|node| node.source.is_some()))
+        {
+            if let Some(cached) = demand::reusable_cache(project, session) {
+                session.graph = Some(demand::attach_catalog(cached, session));
+            }
+        }
         save_progress(&files, Some(&progress))?;
         save_task(&files, &progress.project_id, &task)?;
         host::schedule(&analysis_timer(&task.id), 250)?;
@@ -1201,6 +1526,19 @@ impl AtlasBridge {
         session.progress = None;
         session.staging_graph = None;
         session.scope_analysis = None;
+        if status == "completed" {
+            if let Some(scope) = session
+                .analysis_task
+                .as_ref()
+                .and_then(|task| task.scope.as_ref())
+            {
+                if scope.kind == "layer" {
+                    if let Some(graph) = session.graph.as_mut() {
+                        demand::mark_layer_complete(graph, &scope.path);
+                    }
+                }
+            }
+        }
         session.analysis_mode = "scope".into();
         session.dirty = false;
         session.status = if status == "completed" {
@@ -1426,7 +1764,26 @@ impl AtlasBridge {
         let touched_nodes = part.nodes.iter().map(|node| node.id.clone()).collect();
         let touched_edges = part.edges.iter().map(|edge| edge.id.clone()).collect();
         let old_display = session.graph.take();
-        let (previous, fallback) = if old_completed == 0 {
+        let previous_known_files: BTreeSet<_> = old_display
+            .as_ref()
+            .into_iter()
+            .flat_map(|graph| &graph.nodes)
+            .filter(|node| node.kind == "file" && !node.external)
+            .filter_map(|node| node.source.as_ref().map(|s| s.path.as_str()))
+            .collect();
+        let cumulative_files = if selection.kind == "layer" {
+            old_display
+                .as_ref()
+                .map_or(0, |g| g.coverage.files_analyzed)
+                + batch
+                    .targets
+                    .iter()
+                    .filter(|path| !previous_known_files.contains(path.as_str()))
+                    .count()
+        } else {
+            input_files
+        };
+        let (previous, fallback) = if old_completed == 0 && selection.kind != "layer" {
             (None, old_display)
         } else {
             (old_display.map(demand::detach_catalog), None)
@@ -1437,7 +1794,7 @@ impl AtlasBridge {
             &batch.aggregate_snapshot_id,
             completed,
             batch.total,
-            input_files,
+            cumulative_files,
         );
         if !exceeded.is_empty() {
             session.graph = merged
