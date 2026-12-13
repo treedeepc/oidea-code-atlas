@@ -12,6 +12,7 @@ import { makeAnalysisLifecycleFixture, verifyAnalysisLifecycle, makeDemandCatalo
 import { verifyNoGraphRecovery } from "./ui-no-graph-smoke.mjs";
 import { verifyCoverageBoundary } from "./ui-coverage-boundary-smoke.mjs";
 import { verifyDirectoryTask } from "./ui-directory-task-smoke.mjs";
+import { makeLanguageScopeFixture, verifyLanguageScope } from "./ui-language-scope-smoke.mjs";
 
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
@@ -3758,6 +3759,7 @@ try {
     process.env.ATLAS_UI_ONLY?.startsWith("compact-") ? makeCompactLayoutFixture() :
     process.env.ATLAS_UI_ONLY === "edge-alignment" ? makeEdgeAlignmentFixture() :
     process.env.ATLAS_UI_ONLY === "module-expansion" ? makeModuleExpansionFixture() :
+    process.env.ATLAS_UI_ONLY === "language-scope" ? makeLanguageScopeFixture() :
     process.env.ATLAS_UI_ONLY === "demand-catalog" ? makeDemandCatalogFixture() :
     ["analysis-lifecycle", "no-graph-recovery", "directory-task"].includes(process.env.ATLAS_UI_ONLY) ? makeAnalysisLifecycleFixture() :
     process.env.ATLAS_UI_ONLY === "analysis-budgets" ? makeAnalysisBudgetFixture() :
@@ -3798,6 +3800,8 @@ try {
     await verifySourceComments(page);
   } else if (process.env.ATLAS_UI_ONLY === "module-expansion") {
     await verifyModuleExpansion(page);
+  } else if (process.env.ATLAS_UI_ONLY === "language-scope") {
+    await verifyLanguageScope(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "demand-catalog") {
     await verifyDemandCatalog(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "no-graph-recovery") {

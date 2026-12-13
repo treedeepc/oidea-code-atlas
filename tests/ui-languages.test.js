@@ -43,3 +43,95 @@ describe('Atlas 顶栏语言识别', () => {
     for (const language of ['HTML', 'Sass', 'Stylus']) expect(result.tooltip).toContain(language + '：2 个（22.2%）');
   });
 });
+
+
+describe('Atlas 当前范围与待解析源码语言', () => {
+  const catalog = () => ({
+    project: { root: '/work/project', language: 'mixed' },
+    nodes: [
+      { id: 'root', kind: 'project', name: 'project' },
+      { id: 'src', kind: 'directory', name: 'src', qualifiedName: 'src', parentId: 'root',
+        pendingSource: { path: 'src', kind: 'directory' } },
+      { id: 'rust', kind: 'file', name: 'lib.rs', parentId: 'src',
+        pendingSource: { path: 'src/lib.rs', kind: 'file' } },
+      { id: 'web', kind: 'directory', name: 'web', qualifiedName: 'web', parentId: 'root' },
+      { id: 'js', kind: 'file', parentId: 'web', source: { path: 'web/main.js' } },
+      { id: 'sibling', kind: 'file', source: { path: 'src-old/legacy.py' } },
+      { id: 'external', kind: 'file', external: true, source: { path: 'vendor/other.cpp' } }
+    ],
+    edges: [{ kind: 'calls', from: 'js', to: 'rust' }]
+  });
+  test('待解析文件按扩展名识别，同时明确尚未解析', () => {
+    const result = projectLanguages({ nodes: [catalog().nodes[2]] });
+    expect(result.caption).toBe('Rust');
+    expect(result.tooltip).toContain('已载入 0 个 · 待解析 1 个');
+    expect(result.tooltip).not.toContain('已分析源码文件');
+  });
+  test('聚焦目录只统计其路径范围，目录完成本层后仍保持范围', () => {
+    const graph = catalog();
+    for (const pending of [true, false]) {
+      if (!pending) delete graph.nodes[1].pendingSource;
+      const result = projectLanguages(graph, { focusedNode: 'src' });
+      expect(result.caption).toBe('Rust');
+      expect(result.tooltip).toContain('当前目录：src');
+      expect(result.tooltip).not.toContain('JavaScript：');
+      expect(result.tooltip).not.toContain('Python：');
+    }
+  });
+  test('目录分析范围优先于邻居节点，不把上游语言混入中心范围', () => {
+    const result = projectLanguages(catalog(), { focusedNode: 'js',
+      analysisScope: { kind: 'directory', path: 'src', label: 'src' } });
+    expect(result.caption).toBe('Rust');
+    expect(result.tooltip).toContain('已载入 0 个 · 待解析 1 个');
+  });
+  test('文件及其符号聚焦使用本文件语言，返回项目恢复已发现语言', () => {
+    const graph = catalog();
+    graph.nodes.push({ id: 'symbol', kind: 'function', parentId: 'js',
+      source: { path: 'web/main.js' } });
+    for (const focusedNode of ['js', 'symbol']) {
+      expect(projectLanguages(graph, { focusedNode }).caption).toBe('JavaScript');
+    }
+    const result = projectLanguages(graph, { focusedNode: 'root' });
+    for (const language of ['Rust', 'JavaScript', 'Python']) expect(result.tooltip).toContain(language + '：1 个');
+    expect(result.tooltip).not.toContain('C++');
+  });
+  test('Rust 文件聚焦不把 mod 后代的其它源码文件计入本文件', () => {
+    const graph = { nodes: [
+      { id: 'lib', kind: 'file', source: { path: 'src/lib.rs' } },
+      { id: 'mod', kind: 'module', parentId: 'lib', source: { path: 'src/lib.rs' } },
+      { id: 'child', kind: 'file', parentId: 'mod', source: { path: 'src/child.rs' } }
+    ] };
+    const result = projectLanguages(graph, { focusedNode: 'lib' });
+    expect(result.tooltip).toContain('Rust：1 个（100.0%）');
+    expect(result.tooltip).toContain('已载入 1 个 · 待解析 0 个');
+  });
+  test('同一 Windows 文件的绝对和相对路径合并，解析状态与顺序无关', () => {
+    const nodes = [
+      { kind: 'file', pendingSource: { path: 'src\\lib.RS' } },
+      file('c:\\Work\\Project\\SRC\\lib.rs'),
+      file('C:/work/project/src/./lib.rs')
+    ];
+    for (const ordered of [nodes, [...nodes].reverse()]) {
+      const result = projectLanguages({ project: { root: 'C:/Work/Project' }, nodes: ordered });
+      expect(result.tooltip).toContain('Rust：1 个（100.0%）');
+      expect(result.tooltip).toContain('已载入 1 个 · 待解析 0 个');
+    }
+  });
+  test('明确的空范围不回退全图；包范围也包含待解析源码', () => {
+    const graph = catalog();
+    const empty = projectLanguages(graph, { analysisScope: { kind: 'directory', path: 'missing', label: 'missing' } });
+    expect(empty.caption).toBe('代码地图');
+    expect(empty.tooltip).not.toContain('JavaScript');
+    const pkg = projectLanguages(graph, { analysisScope: { kind: 'package', path: 'src', label: 'core' } });
+    expect(pkg.caption).toBe('Rust');
+    expect(pkg.tooltip).toContain('当前包：core');
+    const root = projectLanguages(graph, { analysisScope: { kind: 'package', path: '', label: 'project' } });
+    expect(root.tooltip).toContain('Rust：1 个');
+    expect(root.tooltip).toContain('JavaScript：1 个');
+  });
+  test('Unix 区分大小写文件，扩展名不区分大小写', () => {
+    const result = projectLanguages({ project: { root: '/work/project' },
+      nodes: [file('src/Utils.rs'), file('src/utils.RS')] });
+    expect(result.tooltip).toContain('Rust：2 个（100.0%）');
+  });
+});

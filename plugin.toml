@@ -1,7 +1,7 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.24"
+version = "0.1.25"
 description = "Rust 与前端多语言源码阅读工作区：JS/TS、React/Vue、HTML/CSS，支持代码地图、阅读向导、笔记与 AI 协作。"
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
@@ -70,7 +70,7 @@ menu = "editor.context"
 command = "analyze-editor-file"
 when = "editorLangId==rust||editorLangId==typescript||editorLangId==javascript||editorLangId==typescriptreact||editorLangId==javascriptreact||editorLangId==tsx||editorLangId==jsx||editorLangId==vue||editorLangId==html||editorLangId==css||editorLangId==scss||editorLangId==sass||editorLangId==less||editorLangId==stylus"
 
-# 每条 when 最多 512 字节；包清单/目录与普通源码互斥，同一命令只出现一次。
+# 每条 when 最多 512 字节；范围与源码使用不同命令，避免宿主按 menu/command 去重覆盖。
 [[contributes.menus]]
 menu = "projectView.context"
 command = "analyze-current"
@@ -78,7 +78,7 @@ when = "resourceSelectionCount==1&&(resourceIsDir||resourceFilename==Cargo.toml|
 
 [[contributes.menus]]
 menu = "projectView.context"
-command = "analyze-current"
+command = "analyze-file"
 when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.rs||resourceExtname==.ts||resourceExtname==.tsx||resourceExtname==.mts||resourceExtname==.cts||resourceExtname==.js||resourceExtname==.jsx||resourceExtname==.mjs||resourceExtname==.cjs||resourceExtname==.vue||resourceExtname==.html||resourceExtname==.htm||resourceExtname==.css||resourceExtname==.scss||resourceExtname==.sass||resourceExtname==.less||resourceExtname==.styl||resourceExtname==.stylus)"
 
 [[contributes.menus]]
@@ -88,7 +88,7 @@ when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==Cargo.toml
 
 [[contributes.menus]]
 menu = "editorTab.context"
-command = "analyze-current"
+command = "analyze-file"
 when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.rs||resourceExtname==.ts||resourceExtname==.tsx||resourceExtname==.mts||resourceExtname==.cts||resourceExtname==.js||resourceExtname==.jsx||resourceExtname==.mjs||resourceExtname==.cjs||resourceExtname==.vue||resourceExtname==.html||resourceExtname==.htm||resourceExtname==.css||resourceExtname==.scss||resourceExtname==.sass||resourceExtname==.less||resourceExtname==.styl||resourceExtname==.stylus)"
 
 # 原生通知入口只接收请求 ID；网页消息不能代替用户执行网络授权。

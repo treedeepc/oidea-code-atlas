@@ -1085,7 +1085,9 @@ function setTab(tab) {
 }
 function renderStatus() {
   readingGuide.updateActions();
-  const languages = projectLanguages(state.graph);
+  const languages = projectLanguages(state.graph, ui.tab === "map" ? {
+    focusedNode: view.focusedNode, analysisScope: ui.analysisScope, index: graphIndex
+  } : {});
   $("brand-language").textContent = languages.caption;
   $("brand-language").title = languages.tooltip;
   const busy = analysisBusy();
