@@ -14,7 +14,7 @@ const WORKING_GRAPH_BYTES: usize = 12 * 1024 * 1024;
 const CACHE_RECORD_BYTES: usize = WORKING_GRAPH_BYTES + 4 * 1024;
 const CACHE_SLOTS: usize = 4;
 // 分批上下文与工作区身份规则变化后重建片段，避免混用旧版包名与覆盖结果。
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 
 #[derive(Default)]
 pub(super) struct DemandState {
@@ -121,7 +121,7 @@ fn config_hash(config: &AnalysisConfig) -> String {
     stable_id(
         "demand-config",
         &format!(
-            "multilanguage-inputs-v2\0{}",
+            "multilanguage-inputs-v3-jvm\0{}",
             serde_json::to_string(config).unwrap_or_default()
         ),
     )
@@ -650,6 +650,9 @@ pub(super) fn required_manifests(
     config: &AnalysisConfig,
     path: &str,
 ) -> Result<Vec<String>> {
+    if language::is_jvm_path(path) {
+        return required_java_manifests(project, config, path);
+    }
     let rust = path.ends_with(".rs");
     let mut directory = parent_path(path);
     let mut manifests = Vec::new();
@@ -693,6 +696,46 @@ pub(super) fn required_manifests(
         "WORKING_SET_LIMIT",
         format!(
             "目标 {path:?} 的必要包/配置祖先超过规划边界（limit=64，observed>=65）；未猜测包身份，已提交结果保留"
+        ),
+    ))
+}
+
+// Java package identity is bound to supplied build descriptors. Ancestor Maven
+// descriptors and Gradle settings are retained for provenance; no build is run.
+fn required_java_manifests(
+    project: &Project,
+    config: &AnalysisConfig,
+    path: &str,
+) -> Result<Vec<String>> {
+    let mut directory = parent_path(path);
+    let mut manifests = Vec::new();
+    let mut module_found = false;
+    for _ in 0..64 {
+        let mut found_here = false;
+        for name in language::JAVA_MANIFEST_NAMES {
+            if module_found && matches!(*name, "build.gradle" | "build.gradle.kts") {
+                continue;
+            }
+            let candidate = if directory.is_empty() {
+                (*name).to_string()
+            } else {
+                format!("{directory}/{name}")
+            };
+            if !excluded(&candidate, config) && project.exists(&candidate)? {
+                found_here |= matches!(*name, "pom.xml" | "build.gradle" | "build.gradle.kts");
+                manifests.push(candidate);
+            }
+        }
+        module_found |= found_here;
+        if directory.is_empty() {
+            return Ok(manifests);
+        }
+        directory = parent_path(directory);
+    }
+    Err(BridgeError::new(
+        "WORKING_SET_LIMIT",
+        format!(
+            "目标 {path:?} 的 JVM 模块/构建清单祖先超过规划边界（limit=64，observed>=65）；已提交结果保留"
         ),
     ))
 }
@@ -1063,6 +1106,18 @@ pub(super) fn context_paths(
             continue;
         }
         scanned_bytes += text.len();
+        if language::is_jvm_path(&path) {
+            let dependencies = analysis::jvm_dependency_paths(&path, &text, &known);
+            if dependencies.len() >= 128 {
+                collector.notice("dependency-window", &path, 128, dependencies.len() as u64);
+            }
+            for dependency in dependencies.into_iter().take(128) {
+                if collector.source(&dependency) {
+                    queue.push_back(dependency);
+                }
+            }
+            continue;
+        }
         let dependencies = analysis::source_dependencies(&path, &text);
         if dependencies.len() >= 128 {
             collector.notice("dependency-window", &path, 128, dependencies.len() as u64);

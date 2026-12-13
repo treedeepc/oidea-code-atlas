@@ -8,7 +8,7 @@ const text = value => typeof value === "string" ? value : "";
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const limitNumber = (value, fallback, min, max) =>
   Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
-const callable = node => ["function", "method", "macro", "component"].includes(node?.kind);
+const callable = node => ["function", "method", "constructor", "macro", "component"].includes(node?.kind);
 // JSX / Vue 模板中的组件使用是有向阅读关系，保留 renders 身份，不改写成函数调用。
 export const isReadingRelation = edge => ["calls", "renders"].includes(edge?.kind);
 export const readingEdgeLabel = edge => edge?.kind === "renders" ? "组件渲染" : "调用";

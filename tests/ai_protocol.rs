@@ -1079,6 +1079,7 @@ fn api_permission_classification_does_not_relabel_secret_or_redirect_failures() 
     };
     assert!(matches!(error, openidea_plugin::Error::Denied(ref cap) if cap == "secrets"));
     assert!(!error.to_string().contains("AI_NETWORK_PERMISSION"));
+    assert!(!error.to_string().contains(CREDENTIAL));
     assert!(mock.requests().is_empty());
     drop(mock);
 
@@ -1092,9 +1093,14 @@ fn api_permission_classification_does_not_relabel_secret_or_redirect_failures() 
         Ok(_) => panic!("redirect permission must be checked"),
         Err(error) => error,
     };
+    // SDK 0.1.60 Mock masks handler errors after a request has expanded secrets.
     assert!(
-        matches!(error, openidea_plugin::Error::Denied(ref cap) if cap == "net:redirect.example")
+        matches!(error, openidea_plugin::Error::Failed(ref message)
+            if message == "HTTP request using secrets failed"),
+        "{error}"
     );
+    assert!(!error.to_string().contains(CREDENTIAL));
+    assert!(!error.to_string().contains("redirect.example"));
     assert!(!error.to_string().contains("AI_NETWORK_PERMISSION"));
     assert_eq!(mock.requests().len(), 1, "首跳已经发出，不能标为尚未发送");
 }

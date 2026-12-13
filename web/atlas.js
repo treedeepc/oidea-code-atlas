@@ -204,7 +204,7 @@ function icon(name, className = "") {
 }
 function nodeIcon(kind) {
   return ({ project: "project", directory: "project", package: "package", target: "target", file: "file", configuration: "file", module: "module",
-    function: "function", method: "function", component: "component", class: "type", interface: "type", macro: "macro", struct: "type", enum: "type", trait: "type",
+    function: "function", method: "function", constructor: "function", component: "component", class: "type", interface: "type", record: "type", annotation: "type", object: "type", field: "code", property: "code", macro: "macro", struct: "type", enum: "type", trait: "type",
     element: "code", selector: "style", "style-variable": "style", impl: "type", type: "type", union: "type", constant: "code" })[kind] || "code";
 }
 function installActionIcons() {

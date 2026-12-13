@@ -275,13 +275,13 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 [data-node-kind] { --node-type-color: var(--muted); }
 [data-node-kind="file"], [data-node-kind="target"], [data-node-kind="configuration"] { --node-type-color: var(--type-file); }
 [data-node-kind="directory"], [data-node-kind="module"], [data-node-kind="package"] { --node-type-color: var(--type-module); }
-[data-node-kind="function"], [data-node-kind="method"], [data-node-kind="component"] { --node-type-color: var(--type-function); }
-[data-node-kind="struct"], [data-node-kind="type"], [data-node-kind="class"] { --node-type-color: var(--type-struct); }
+[data-node-kind="function"], [data-node-kind="method"], [data-node-kind="constructor"], [data-node-kind="component"] { --node-type-color: var(--type-function); }
+[data-node-kind="struct"], [data-node-kind="type"], [data-node-kind="class"], [data-node-kind="record"], [data-node-kind="object"] { --node-type-color: var(--type-struct); }
 [data-node-kind="enum"], [data-node-kind="union"] { --node-type-color: var(--type-enum); }
-[data-node-kind="trait"], [data-node-kind="interface"] { --node-type-color: var(--type-trait); }
+[data-node-kind="trait"], [data-node-kind="interface"], [data-node-kind="annotation"] { --node-type-color: var(--type-trait); }
 [data-node-kind="impl"] { --node-type-color: var(--type-impl); }
 [data-node-kind="macro"] { --node-type-color: var(--type-macro); }
-[data-node-kind="constant"], [data-node-kind="static"], [data-node-kind="style-variable"] { --node-type-color: var(--type-constant); }
+[data-node-kind="constant"], [data-node-kind="static"], [data-node-kind="field"], [data-node-kind="property"], [data-node-kind="style-variable"] { --node-type-color: var(--type-constant); }
 [data-node-kind="element"] { --node-type-color: var(--type-file); }
 [data-node-kind="selector"] { --node-type-color: var(--type-trait); }
 .node-type { color: var(--node-type-color, var(--muted)); font-size: 10px; font-weight: 400; margin-left: auto; flex: 0 0 auto; max-width: 58px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

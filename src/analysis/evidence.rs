@@ -13,8 +13,13 @@ pub(super) fn build(mut engine: Engine<'_>, catalog: cargo::Catalog) -> Result<G
     let web_catalog = engine
         .files
         .keys()
-        .any(|path| is_source_path(path) && !path.ends_with(".rs"))
+        .any(|path| is_web_path(path))
         .then(|| script::Catalog::build(&mut engine));
+    let java_catalog = engine
+        .files
+        .keys()
+        .any(|path| crate::language::is_jvm_path(path))
+        .then(|| java::Catalog::build(&mut engine));
     let paths: Vec<_> = engine
         .files
         .keys()
@@ -35,6 +40,11 @@ pub(super) fn build(mut engine: Engine<'_>, catalog: cargo::Catalog) -> Result<G
                 engine.graph.packages.push(record.identity.clone());
             }
             record.identity
+        } else if crate::language::is_jvm_path(&path) {
+            let catalog = java_catalog.as_ref().expect("Java source catalog");
+            let package = catalog.owner(&path).clone();
+            catalog.add_package(&mut engine, &package);
+            package
         } else {
             let catalog = web_catalog.as_ref().expect("web source catalog");
             let package = catalog.owner(&path).clone();

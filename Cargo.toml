@@ -1,6 +1,6 @@
 [package]
 name = "openidea-plugin-treedeep-atlas"
-version = "0.1.31"
+version = "0.1.32"
 edition = "2024"
 publish = false
 
@@ -27,6 +27,13 @@ oxc_span = "=0.162.0"
 oxc_syntax = "=0.162.0"
 html5gum = "=0.9.1"
 cssparser = "=0.38.0"
+java-lang = "=0.6.0"
+roxmltree = "=0.21.3"
+ktrs-parser = "=0.5.1"
+ktrs-syntax = "=0.5.1"
+ktrs-lexer = "=0.5.1"
+tree-sitter = "=0.27.2"
+dekobon-tree-sitter-groovy = "=0.7.0"
 
 [profile.release]
 opt-level = "s"

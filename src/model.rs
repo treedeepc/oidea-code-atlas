@@ -248,6 +248,8 @@ impl Default for AnalysisConfig {
                 ".git".into(),
                 "target".into(),
                 "node_modules".into(),
+                ".gradle".into(),
+                "build".into(),
             ],
             use_cargo_metadata: false,
         }

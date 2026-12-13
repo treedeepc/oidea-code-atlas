@@ -15,14 +15,24 @@ FIXTURE_REVISION = "5530ad00f0acfa9c5aeac47cd664038aeb53f4ac"
 FULL_FIXTURE_REVISION = "315adb91c0969ba213610cb1b0a31da649332422"
 # Match src/language.rs and the default excluded directories. Only tracked
 # analysis inputs are copied; a real project cache, credentials, and outputs are never inputs.
-SOURCE_SUFFIXES = {".rs", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
+SOURCE_SUFFIXES = {".rs", ".java", ".kt", ".kts", ".groovy", ".gvy", ".gy", ".gsh", ".gradle",
+                   ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
                    ".vue", ".html", ".htm", ".css", ".scss", ".sass", ".less", ".styl", ".stylus"}
-MANIFEST_NAMES = {"Cargo.toml", "Cargo.lock", "package.json", "tsconfig.json", "jsconfig.json"}
-EXCLUDED_DIRS = {".atlas", ".git", "target", "node_modules"}
+MANIFEST_NAMES = {"Cargo.toml", "Cargo.lock", "package.json", "tsconfig.json", "jsconfig.json",
+                  "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"}
+EXCLUDED_DIRS = {".atlas", ".git", "target", "node_modules", ".gradle", "build"}
 MAX_FIXTURE_INPUTS = 10_000
+SOURCE_NAMES = {"Jenkinsfile"}
 NORMAL_FUEL = 5_000_000_000
 BACKGROUND_FUEL = 60_000_000_000
 MEMORY_BYTES = 256 << 20
+
+
+def is_source_path(name: str) -> bool:
+    path = Path(name)
+    return path.name not in MANIFEST_NAMES and (
+        path.suffix in SOURCE_SUFFIXES or path.name in SOURCE_NAMES
+    )
 
 
 def sha256(data: bytes) -> str:
@@ -88,14 +98,14 @@ def prepare_fixture(
         object_mode, name = parts
         if mode in {"full", "ai-scope"} and (
             EXCLUDED_DIRS & set(Path(name).parts[:-1])
-            or not (Path(name).suffix in SOURCE_SUFFIXES or Path(name).name in MANIFEST_NAMES)
+            or not (is_source_path(name) or Path(name).name in MANIFEST_NAMES)
         ):
             continue
         if object_mode not in {"100644", "100755"}:
             raise RuntimeError(f"Refusing non-regular tracked input (mode {object_mode}): {name}")
         paths.append(name)
     if mode in {"full", "ai-scope"}:
-        source_count = sum(Path(name).suffix in SOURCE_SUFFIXES for name in paths)
+        source_count = sum(is_source_path(name) for name in paths)
         if revision == FULL_FIXTURE_REVISION and (len(paths) != 108 or source_count != 104):
             raise RuntimeError("The pinned full fixture must contain 108 inputs including 104 source files.")
         if not source_count or len(paths) > MAX_FIXTURE_INPUTS:
@@ -270,7 +280,7 @@ def main() -> int:
     fixture, files = prepare_fixture(source_repo, artifacts, source_commit, args.mode)
     project_root = args.project_root.absolute() if args.project_root is not None else fixture
     project_id = "project-" + sha256(project_root.as_posix().encode("utf-8"))
-    source_count = sum(Path(row["path"]).suffix in SOURCE_SUFFIXES for row in files)
+    source_count = sum(is_source_path(row["path"]) for row in files)
     expected_targets = source_count if args.mode != "scope" else 40
     run_limits = execution_limits(args.mode, source_count)
     output = artifacts / args.label

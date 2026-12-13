@@ -2,6 +2,15 @@
 //! React is expressed by JSX/TSX syntax; it is not a separate source language.
 pub const SOURCE_GLOBS: &[&str] = &[
     "**/*.rs",
+    "**/*.java",
+    "**/*.kt",
+    "**/*.kts",
+    "**/*.groovy",
+    "**/*.gvy",
+    "**/*.gy",
+    "**/*.gsh",
+    "**/*.gradle",
+    "**/Jenkinsfile",
     "**/*.ts",
     "**/*.tsx",
     "**/*.js",
@@ -24,6 +33,11 @@ pub const SOURCE_GLOBS: &[&str] = &[
 pub const MANIFEST_NAMES: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
     "package.json",
     "tsconfig.json",
     "jsconfig.json",
@@ -31,6 +45,15 @@ pub const MANIFEST_NAMES: &[&str] = &[
 
 pub const ANALYSIS_GLOBS: &[&str] = &[
     "**/*.rs",
+    "**/*.java",
+    "**/*.kt",
+    "**/*.kts",
+    "**/*.groovy",
+    "**/*.gvy",
+    "**/*.gy",
+    "**/*.gsh",
+    "**/*.gradle",
+    "**/Jenkinsfile",
     "**/*.ts",
     "**/*.tsx",
     "**/*.js",
@@ -50,6 +73,11 @@ pub const ANALYSIS_GLOBS: &[&str] = &[
     "**/*.stylus",
     "**/Cargo.toml",
     "**/Cargo.lock",
+    "**/pom.xml",
+    "**/build.gradle",
+    "**/build.gradle.kts",
+    "**/settings.gradle",
+    "**/settings.gradle.kts",
     "**/package.json",
     "**/tsconfig.json",
     "**/jsconfig.json",
@@ -58,6 +86,13 @@ pub const ANALYSIS_GLOBS: &[&str] = &[
 pub const CONTEXT_NAMES: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "module-info.java",
+    "package-info.java",
     "package.json",
     "tsconfig.json",
     "jsconfig.json",
@@ -84,13 +119,40 @@ pub const CONTEXT_NAMES: &[&str] = &[
     "index.htm",
 ];
 
+pub const JAVA_MANIFEST_NAMES: &[&str] = &[
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+];
+
+pub const PACKAGE_MANIFEST_NAMES: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+];
+
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 pub fn language_id(path: &str) -> Option<&'static str> {
+    if is_manifest_path(path) {
+        return None;
+    }
+    if file_name(path) == "Jenkinsfile" {
+        return Some("groovy");
+    }
     match file_name(path).rsplit_once('.')?.1 {
         "rs" => Some("rust"),
+        "java" => Some("java"),
+        "kt" | "kts" => Some("kotlin"),
+        "groovy" | "gvy" | "gy" | "gsh" | "gradle" => Some("groovy"),
         "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
         "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
         "vue" => Some("vue"),
@@ -105,6 +167,30 @@ pub fn language_id(path: &str) -> Option<&'static str> {
 
 pub fn is_source_path(path: &str) -> bool {
     language_id(path).is_some()
+}
+
+pub fn is_java_path(path: &str) -> bool {
+    language_id(path) == Some("java")
+}
+
+pub fn is_kotlin_path(path: &str) -> bool {
+    language_id(path) == Some("kotlin")
+}
+
+pub fn is_groovy_path(path: &str) -> bool {
+    language_id(path) == Some("groovy")
+}
+
+pub fn is_jvm_path(path: &str) -> bool {
+    matches!(language_id(path), Some("java" | "kotlin" | "groovy"))
+}
+
+pub fn is_web_path(path: &str) -> bool {
+    is_script_path(path) || is_markup_path(path) || is_style_path(path)
+}
+
+pub fn is_package_manifest(path: &str) -> bool {
+    PACKAGE_MANIFEST_NAMES.contains(&file_name(path))
 }
 
 pub fn is_script_path(path: &str) -> bool {

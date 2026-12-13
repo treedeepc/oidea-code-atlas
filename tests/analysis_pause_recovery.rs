@@ -67,6 +67,8 @@ fn fixture() -> (MockHost, Value, String) {
     plugin.activate(&host.context("treedeep.atlas")).unwrap();
     request(&mut plugin, &host, "ready", json!({}), 1);
     let started = request(&mut plugin, &host, "analyze-project", json!({}), 2);
+    let batch_size = started["analysisProgress"]["batchSize"].as_u64().unwrap();
+    assert!(batch_size > 0);
     let timer = stable_id(
         "atlas-batch",
         started["analysisTask"]["id"].as_str().unwrap(),
@@ -75,11 +77,19 @@ fn fixture() -> (MockHost, Value, String) {
     let project = host.invocation().project().unwrap();
     let checkpoint = project.read_file(PROGRESS).unwrap();
     let progress: Value = serde_json::from_str(&checkpoint).unwrap();
-    assert_eq!(progress["cursor"], 32);
+    let total = progress["total"].as_u64().unwrap();
+    assert_eq!(total, 41);
+    assert!(
+        (1..total).contains(&batch_size),
+        "fixture must retain a resumable prefix"
+    );
+    let completed = progress["cursor"].as_u64().unwrap();
+    assert_eq!(completed, batch_size.min(total));
+    assert!(completed + 2 <= total);
     let mut task: Value = serde_json::from_str(&project.read_file(TASK).unwrap()).unwrap();
     task["task"]["status"] = json!("cancelled");
     task["task"]["reason"] = json!("working-set-limit");
-    task["task"]["result"]["attempted"] = json!(34);
+    task["task"]["result"]["attempted"] = json!(completed + 2);
     task["task"]["result"]["budgetExceeded"] = json!([{
         "code":"maxEdgeBytes", "limit":4194304, "observed":4195530, "unit":"bytes",
     }]);
@@ -89,6 +99,9 @@ fn fixture() -> (MockHost, Value, String) {
 #[test]
 fn restart_preserves_matching_pause_reason_attempted_count_and_budget_evidence() {
     let (host, task, checkpoint) = fixture();
+    let progress: Value = serde_json::from_str(&checkpoint).unwrap();
+    let completed = progress["cursor"].as_u64().unwrap();
+    let total = progress["total"].as_u64().unwrap();
     let stored = serde_json::to_string(&task).unwrap();
     host.add_file(TASK, &stored);
     let mut restarted = Main::default();
@@ -96,15 +109,15 @@ fn restart_preserves_matching_pause_reason_attempted_count_and_budget_evidence()
     let ready = request(&mut restarted, &host, "ready", json!({}), 3);
     assert_eq!(ready["analysisTask"]["status"], "cancelled");
     assert_eq!(ready["analysisTask"]["reason"], "working-set-limit");
-    assert_eq!(ready["analysisTask"]["result"]["completed"], 32);
-    assert_eq!(ready["analysisTask"]["result"]["attempted"], 34);
-    assert_eq!(ready["analysisTask"]["result"]["retainedFiles"], 32);
-    assert_eq!(ready["analysisTask"]["result"]["unread"], 9);
+    assert_eq!(ready["analysisTask"]["result"]["completed"], completed);
+    assert_eq!(ready["analysisTask"]["result"]["attempted"], completed + 2);
+    assert_eq!(ready["analysisTask"]["result"]["retainedFiles"], completed);
+    assert_eq!(ready["analysisTask"]["result"]["unread"], total - completed);
     assert_eq!(
         ready["analysisTask"]["result"]["budgetExceeded"],
         task["task"]["result"]["budgetExceeded"]
     );
-    assert_eq!(ready["analysisResume"]["completed"], 32);
+    assert_eq!(ready["analysisResume"]["completed"], completed);
     assert_eq!(ready["analysisResume"]["total"], 41);
     assert!(ready["analysisProgress"].is_null());
     let project = host.invocation().project().unwrap();
@@ -115,13 +128,15 @@ fn restart_preserves_matching_pause_reason_attempted_count_and_budget_evidence()
 #[test]
 fn unrelated_terminal_task_cannot_attach_its_budget_evidence_to_another_checkpoint() {
     let (host, mut task, checkpoint) = fixture();
+    let progress: Value = serde_json::from_str(&checkpoint).unwrap();
+    let completed = progress["cursor"].as_u64().unwrap();
     task["task"]["id"] = json!("another-analysis-task");
     host.add_file(TASK, &task.to_string());
     let mut restarted = Main::default();
     restarted.activate(&host.context("treedeep.atlas")).unwrap();
     let ready = request(&mut restarted, &host, "ready", json!({}), 3);
-    assert_eq!(ready["analysisTask"]["result"]["completed"], 32);
-    assert_eq!(ready["analysisTask"]["result"]["attempted"], 32);
+    assert_eq!(ready["analysisTask"]["result"]["completed"], completed);
+    assert_eq!(ready["analysisTask"]["result"]["attempted"], completed);
     assert_eq!(ready["analysisTask"]["result"]["retainedFiles"], 0);
     assert!(
         ready["analysisTask"]["result"]

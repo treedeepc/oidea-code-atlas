@@ -1,8 +1,8 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.31"
-description = "Rust 与前端多语言源码阅读工作区：JS/TS、React/Vue、HTML/CSS，支持代码地图、阅读向导、笔记与 AI 协作。"
+version = "0.1.32"
+description = "Rust、Java、Kotlin、Groovy 与前端多语言源码阅读工作区：JS/TS、React/Vue、HTML/CSS，支持代码地图、阅读向导、笔记与 AI 协作。"
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"
@@ -51,6 +51,13 @@ title = "Atlas：分析当前"
 category = "Atlas"
 hidden = true
 
+# JVM 源码单独贡献菜单，避免全部扩展名超过宿主 when 长度限制。
+[[contributes.commands]]
+id = "analyze-jvm-file"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
 # 正文菜单不携带 selected_paths；独立命令从本次编辑器上下文取得目标，不能与文件选择入口混用。
 [[contributes.commands]]
 id = "analyze-editor-file"
@@ -58,7 +65,7 @@ title = "Atlas：分析当前"
 category = "Atlas"
 hidden = true
 
-# 同一入口支持项目树中的源码、目录与 Cargo/npm 包；旧 analyze-file 保留兼容。
+# 同一入口支持项目树中的源码、目录与 Cargo/npm/Maven/Gradle 包；旧 analyze-file 保留兼容。
 [[contributes.commands]]
 id = "analyze-current"
 title = "Atlas：分析当前"
@@ -68,13 +75,13 @@ hidden = true
 [[contributes.menus]]
 menu = "editor.context"
 command = "analyze-editor-file"
-when = "editorLangId==rust||editorLangId==typescript||editorLangId==javascript||editorLangId==typescriptreact||editorLangId==javascriptreact||editorLangId==tsx||editorLangId==jsx||editorLangId==vue||editorLangId==html||editorLangId==css||editorLangId==scss||editorLangId==sass||editorLangId==less||editorLangId==stylus"
+when = "editorLangId==rust||editorLangId==java||editorLangId==kotlin||editorLangId==groovy||editorLangId==typescript||editorLangId==javascript||editorLangId==typescriptreact||editorLangId==javascriptreact||editorLangId==tsx||editorLangId==jsx||editorLangId==vue||editorLangId==html||editorLangId==css||editorLangId==scss||editorLangId==sass||editorLangId==less||editorLangId==stylus"
 
 # 每条 when 最多 512 字节；范围与源码使用不同命令，避免宿主按 menu/command 去重覆盖。
 [[contributes.menus]]
 menu = "projectView.context"
 command = "analyze-current"
-when = "resourceSelectionCount==1&&(resourceIsDir||resourceFilename==Cargo.toml||resourceFilename==package.json)"
+when = "resourceSelectionCount==1&&(resourceIsDir||resourceFilename==Cargo.toml||resourceFilename==package.json||resourceFilename==pom.xml||resourceFilename==build.gradle||resourceFilename==build.gradle.kts||resourceFilename==settings.gradle||resourceFilename==settings.gradle.kts)"
 
 [[contributes.menus]]
 menu = "projectView.context"
@@ -84,12 +91,22 @@ when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.rs||resour
 [[contributes.menus]]
 menu = "editorTab.context"
 command = "analyze-current"
-when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==Cargo.toml||resourceFilename==package.json)"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==Cargo.toml||resourceFilename==package.json||resourceFilename==pom.xml||resourceFilename==build.gradle||resourceFilename==build.gradle.kts||resourceFilename==settings.gradle||resourceFilename==settings.gradle.kts)"
 
 [[contributes.menus]]
 menu = "editorTab.context"
 command = "analyze-file"
 when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.rs||resourceExtname==.ts||resourceExtname==.tsx||resourceExtname==.mts||resourceExtname==.cts||resourceExtname==.js||resourceExtname==.jsx||resourceExtname==.mjs||resourceExtname==.cjs||resourceExtname==.vue||resourceExtname==.html||resourceExtname==.htm||resourceExtname==.css||resourceExtname==.scss||resourceExtname==.sass||resourceExtname==.less||resourceExtname==.styl||resourceExtname==.stylus)"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-jvm-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&resourceFilename!=build.gradle.kts&&resourceFilename!=settings.gradle.kts&&resourceFilename!=build.gradle&&resourceFilename!=settings.gradle&&(resourceExtname==.java||resourceExtname==.kt||resourceExtname==.kts||resourceExtname==.groovy||resourceExtname==.gvy||resourceExtname==.gy||resourceExtname==.gsh||resourceExtname==.gradle||resourceFilename==Jenkinsfile)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-jvm-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&resourceFilename!=build.gradle.kts&&resourceFilename!=settings.gradle.kts&&resourceFilename!=build.gradle&&resourceFilename!=settings.gradle&&(resourceExtname==.java||resourceExtname==.kt||resourceExtname==.kts||resourceExtname==.groovy||resourceExtname==.gvy||resourceExtname==.gy||resourceExtname==.gsh||resourceExtname==.gradle||resourceFilename==Jenkinsfile)"
 
 # 原生通知入口只接收请求 ID；网页消息不能代替用户执行网络授权。
 [[contributes.commands]]

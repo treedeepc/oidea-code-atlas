@@ -131,7 +131,7 @@ pub(super) fn analyze_sources(
     let mut paths: Vec<_> = engine
         .files
         .keys()
-        .filter(|path| language::is_source_path(path) && !path.ends_with(".rs"))
+        .filter(|path| language::is_web_path(path))
         .cloned()
         .collect();
     if paths.is_empty() {

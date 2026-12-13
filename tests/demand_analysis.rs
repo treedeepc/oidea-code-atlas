@@ -630,7 +630,7 @@ fn analysis_usage_measures_only_the_current_fragment_and_clears_on_catalog_refre
         .unwrap();
     assert_eq!(caches.len(), 1);
     let cached: Value = serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-    assert_eq!(cached["version"], 5);
+    assert_eq!(cached["version"], 6);
     let fragment = &cached["graph"];
     assert_eq!(fragment["snapshotId"], usage["snapshotId"]);
     assert_eq!(
@@ -761,7 +761,7 @@ fn discovered_inputs_include_read_lockfiles_and_correct_reused_fragment_counts()
 #[test]
 fn legacy_demand_cache_version_is_reparsed_without_reusing_old_dependency_graphs() {
     // 旧依赖图、候选预算和 v4 工作区身份可能留下旧片段；显式重读必须重新解析。
-    for version in [1, 3, 4] {
+    for version in [1, 3, 4, 5] {
         let (host, mut plugin, state) = setup();
         let first = success(
             &mut plugin,
@@ -791,7 +791,7 @@ fn legacy_demand_cache_version_is_reparsed_without_reusing_old_dependency_graphs
         );
         let replaced: Value =
             serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-        assert_eq!(replaced["version"], 5);
+        assert_eq!(replaced["version"], 6);
         let cached = success(
             &mut plugin,
             &host,

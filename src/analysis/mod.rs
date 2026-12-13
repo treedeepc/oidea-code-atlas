@@ -3,6 +3,10 @@
 //! 源码关系只提供语法候选；结构归属与 Cargo metadata 的依赖解析才标为已确认。
 mod cargo;
 mod evidence;
+mod groovy;
+mod java;
+mod jvm;
+mod kotlin;
 mod partition;
 pub use partition::RelationPartition;
 #[cfg(test)]
@@ -13,7 +17,9 @@ mod script;
 mod source;
 mod web;
 
-use crate::language::{is_analysis_input, is_script_path, is_source_path, project_language};
+use crate::language::{
+    is_analysis_input, is_java_path, is_script_path, is_source_path, is_web_path, project_language,
+};
 use crate::model::*;
 use source::{SourceFile, absolute_path, excluded, relative_path};
 pub(crate) use source::{parse_rust_file, parse_rust_item};
@@ -24,7 +30,7 @@ use std::{
 
 const MAX_EXCERPT_BYTES: usize = 2048;
 const MAX_RELATION_EXCERPT_BYTES: usize = 256;
-const ANALYSIS_SEMANTICS: &str = "atlas-multilanguage-oxc-0.162-v2";
+const ANALYSIS_SEMANTICS: &str = "atlas-multilanguage-jvm-v3";
 
 /// Source anchors identify both the configured limits and the analysis semantics.
 pub(crate) fn config_fingerprint(config: &AnalysisConfig) -> String {
@@ -51,11 +57,7 @@ pub fn source_evidence(input: &ProjectInput) -> Result<Graph, String> {
         .files
         .iter()
         .filter(|file| {
-            is_source_path(&file.path)
-                || matches!(
-                    file.path.rsplit('/').next(),
-                    Some("Cargo.toml" | "package.json")
-                )
+            is_source_path(&file.path) || crate::language::is_package_manifest(&file.path)
         })
         .collect();
     let source_count = files
@@ -357,7 +359,7 @@ fn analyze_inner_with_targets(
     let snapshot_id = stable_id("snapshot", &snapshot_parts.join("\0"));
     // 清单与真实模块入口先准入，其余文件在各目录分支间轮转；不伪造模块归属。
     let ordered = schedule::ordered_paths(eligible.keys().cloned(), |path| {
-        if path.ends_with("Cargo.toml") {
+        if crate::language::is_package_manifest(path) {
             0
         } else if schedule::is_entry(path) {
             1
@@ -468,20 +470,47 @@ fn analyze_inner_with_targets(
         edge_bytes: 2,
         excerpt_limited: Cell::new(false),
         config_id: config_fingerprint(&input.config),
+        jvm_pending: Vec::new(),
+        jvm_pending_bytes: 0,
+        jvm_members: Vec::new(),
     };
     let has_rust = engine.files.keys().any(|path| {
         path.ends_with(".rs")
             || matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))
     });
-    let has_web = engine
+    let has_web = engine.files.keys().any(|path| is_web_path(path));
+    let has_java = engine.files.keys().any(|path| is_java_path(path));
+    let has_kotlin = engine
         .files
         .keys()
-        .any(|path| is_source_path(path) && !path.ends_with(".rs"));
+        .any(|path| crate::language::is_kotlin_path(path));
+    let has_groovy = engine
+        .files
+        .keys()
+        .any(|path| crate::language::is_groovy_path(path));
+    let kotlin_first = focus.is_some_and(|selected| {
+        engine
+            .files
+            .keys()
+            .any(|path| crate::language::is_kotlin_path(path) && selected.contains(path))
+    });
+    let groovy_first = focus.is_some_and(|selected| {
+        engine
+            .files
+            .keys()
+            .any(|path| crate::language::is_groovy_path(path) && selected.contains(path))
+    });
+    let java_first = focus.is_some_and(|selected| {
+        engine
+            .files
+            .keys()
+            .any(|path| is_java_path(path) && selected.contains(path))
+    });
     let web_first = focus.is_some_and(|selected| {
         engine
             .files
             .keys()
-            .any(|path| !path.ends_with(".rs") && selected.contains(path))
+            .any(|path| is_web_path(path) && selected.contains(path))
     });
     let mut catalog = if has_rust {
         cargo::build_catalog(&mut engine)?
@@ -525,6 +554,21 @@ fn analyze_inner_with_targets(
         }
     }
     let mut web_protection = script::ScriptAnalysis::default();
+    let mut java_protection = script::ScriptAnalysis::default();
+    let mut kotlin_protection = script::ScriptAnalysis::default();
+    let mut groovy_protection = script::ScriptAnalysis::default();
+    if has_kotlin && kotlin_first {
+        kotlin_protection = kotlin::analyze_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    if has_groovy && groovy_first {
+        groovy_protection = groovy::analyze_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    if has_java && java_first {
+        java_protection = java::analyze_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
     if has_web && web_first {
         web_protection = analyze_web_sources(&mut engine, requested_focus)
             .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
@@ -539,6 +583,19 @@ fn analyze_inner_with_targets(
         web_protection = analyze_web_sources(&mut engine, requested_focus)
             .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
     }
+    if has_java && !java_first {
+        java_protection = java::analyze_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    if has_kotlin && !kotlin_first {
+        kotlin_protection = kotlin::analyze_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    if has_groovy && !groovy_first {
+        groovy_protection = groovy::analyze_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    let jvm_protection = jvm::resolve(&mut engine, requested_focus);
     // 代码阅读优先：结构与源码调用先获得预算，Cargo 声明/锁依赖最后补入。
     for dependency in &catalog.dependencies {
         engine.add_edge(GraphEdge {
@@ -605,6 +662,14 @@ fn analyze_inner_with_targets(
         .map_or_else(BTreeSet::new, |plan| plan.protected_edges.clone());
     protected_nodes.extend(web_protection.protected_nodes);
     protected_edges.extend(web_protection.protected_edges);
+    protected_nodes.extend(java_protection.protected_nodes);
+    protected_edges.extend(java_protection.protected_edges);
+    protected_nodes.extend(kotlin_protection.protected_nodes);
+    protected_edges.extend(kotlin_protection.protected_edges);
+    protected_nodes.extend(groovy_protection.protected_nodes);
+    protected_edges.extend(groovy_protection.protected_edges);
+    protected_nodes.extend(jvm_protection.protected_nodes);
+    protected_edges.extend(jvm_protection.protected_edges);
     for edge in &engine.graph.edges {
         if protected_edges.contains(&edge.id) {
             protected_nodes.insert(edge.from.clone());
@@ -659,6 +724,20 @@ pub(crate) struct SourceDependency {
 }
 
 /// Literal dependencies only; callers still enforce file/byte budgets and project containment.
+pub(crate) fn jvm_dependency_paths(
+    path: &str,
+    text: &str,
+    known: &BTreeSet<String>,
+) -> Vec<String> {
+    if crate::language::is_kotlin_path(path) {
+        kotlin::dependency_paths(path, text, known)
+    } else if crate::language::is_groovy_path(path) {
+        groovy::dependency_paths(path, text, known)
+    } else {
+        java::dependency_paths(path, text, known)
+    }
+}
+
 pub(crate) fn source_dependencies(path: &str, text: &str) -> Vec<SourceDependency> {
     let mut dependencies =
         if is_script_path(path) || crate::language::is_script_container_path(path) {
@@ -740,6 +819,9 @@ pub(super) struct Engine<'a> {
     edge_bytes: usize,
     excerpt_limited: Cell<bool>,
     config_id: String,
+    jvm_pending: Vec<jvm::PendingRelation>,
+    jvm_pending_bytes: usize,
+    jvm_members: Vec<jvm::MemberDeclaration>,
 }
 
 impl Engine<'_> {

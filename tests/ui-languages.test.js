@@ -1,7 +1,47 @@
 import { describe, expect, test } from 'bun:test';
 import { projectLanguages } from '../web/atlas-languages.js';
+import { kindMatches, NODE_LABELS } from '../web/atlas-core.js';
 const file = path => ({ kind: 'file', source: { path } });
 describe('Atlas 顶栏语言识别', () => {
+  test('Java 源码和待解析文件准确计数，构建脚本及符号不重复计入', () => {
+    const result = projectLanguages({ nodes: [
+      file('app/src/main/java/demo/App.java'),
+      { kind: 'file', pendingSource: { path: 'app/src/main/java/demo/Service.java' } },
+      { kind: 'class', source: { path: 'app/src/main/java/demo/App.java' } },
+      { kind: 'configuration', source: { path: 'build.gradle.kts' } },
+      { kind: 'package', source: { path: 'pom.xml' } }
+    ] });
+    expect(result.caption).toBe('Java');
+    expect(result.tooltip).toContain('Java：2 个（100.0%）');
+    expect(result.tooltip).toContain('已载入 1 个 · 待解析 1 个');
+    expect(result.tooltip).not.toContain('Kotlin');
+  });
+  test('JVM 专用声明有中文标签并能按类型和调用节点筛选', () => {
+    for (const kind of ['record', 'annotation', 'object']) {
+      expect(kindMatches({ kind }, 'type')).toBe(true);
+      expect(NODE_LABELS[kind]).toBeDefined();
+    }
+    expect(kindMatches({ kind: 'constructor' }, 'function')).toBe(true);
+    expect(kindMatches({ kind: 'field' }, 'field')).toBe(true);
+    expect(kindMatches({ kind: 'property' }, 'field')).toBe(true);
+    expect(NODE_LABELS.property).toBe('属性');
+    expect(kindMatches({ kind: 'field' }, 'function')).toBe(false);
+    expect(NODE_LABELS.constructor).toBe('构造器');
+    expect(NODE_LABELS.field).toBe('字段');
+  });
+  test('Java、Kotlin 与 Groovy 混合项目只按实际源码文件计数', () => {
+    const result = projectLanguages({ nodes: [
+      file('src/main/java/App.java'), file('src/main/kotlin/Service.kt'), file('scripts/start.kts'),
+      file('src/main/groovy/Worker.groovy'), file('scripts/a.gvy'), file('scripts/b.gy'), file('scripts/c.gsh'), file('scripts/release.gradle'), file('Jenkinsfile'),
+      { kind: 'configuration', source: { path: 'settings.gradle.kts' } },
+      { kind: 'package', source: { path: 'build.gradle.kts' } },
+      { kind: 'object', source: { path: 'src/main/kotlin/Service.kt' } }
+    ] });
+    expect(result.tooltip).toContain('Java：1 个');
+    expect(result.tooltip).toContain('Kotlin：2 个');
+    expect(result.tooltip).toContain('Groovy：6 个');
+    expect(result.tooltip).toContain('已载入 9 个 · 待解析 0 个');
+  });
   test('无数据不猜测', () => {
     expect(projectLanguages(null).caption).toBe('代码地图');
     expect(projectLanguages({ nodes: [{kind: 'module', name: 'rust'}] }).caption).toBe('代码地图');
