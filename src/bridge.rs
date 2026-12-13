@@ -252,6 +252,8 @@ pub struct AtlasBridge {
     file_analysis_roots: BTreeMap<String, AnalysisSelection>,
     // 首次打开可能错过即时通知，ready 必须仍能显示文件命令失败原因。
     file_analysis_errors: BTreeMap<String, BridgeError>,
+    // 独立于目录刷新警告；配置迁移提示绑定项目身份与成果修订，保存成功后旧错误自然失效。
+    config_upgrade_notices: BTreeMap<String, (String, u64, String)>,
     file_focus_sequence: u64,
 }
 
@@ -282,6 +284,7 @@ impl AtlasBridge {
         self.pending_file_focus.clear();
         self.file_analysis_roots.clear();
         self.file_analysis_errors.clear();
+        self.config_upgrade_notices.clear();
         for session in self.sessions.values() {
             host::cancel_schedule(&ai::stream_timer(&session.workspace.config.project_id));
             host::cancel_schedule(&refresh_timer(&session.workspace.config.project_id));
@@ -301,16 +304,8 @@ impl AtlasBridge {
         }
         let files = HostFiles { project };
         let store = AtlasStore::new(&files, &root);
-        let (mut workspace, budget_upgraded) = store
-            .load_with_budget_upgrade()
-            .map_err(BridgeError::from)?;
+        let mut workspace = self.load_workspace(project, &root)?;
         let mut warnings = Vec::new();
-        if budget_upgraded {
-            warnings.push(
-                "已将识别出的旧版默认预算更新为新版推荐，供明确启动的目录和全项目分析使用；当前默认按需读取。"
-                    .into(),
-            );
-        }
         // 旧项目设置只在全局配置首次建立时迁移；已经存在的全局值始终优先。
         if self.grants.iter().any(|grant| grant == "storage") {
             match global_ai::get()? {
@@ -337,7 +332,7 @@ impl AtlasBridge {
         }
         if interrupted {
             let revision = workspace.revision;
-            if let Err(error) = store.save(&mut workspace, revision) {
+            if let Err(error) = store.save_current(&mut workspace, revision) {
                 warnings.push(format!("中断状态尚未保存：{error}"));
             }
         }
@@ -415,6 +410,38 @@ impl AtlasBridge {
         Ok(root)
     }
 
+    fn load_workspace(&mut self, project: &Project, root: &str) -> Result<WorkspaceData> {
+        let files = HostFiles { project };
+        let store = AtlasStore::new(&files, root);
+        let (mut workspace, upgrade) = store.load_with_config_upgrade()?;
+        if upgrade.needs_save {
+            let revision = workspace.revision;
+            let notice = match store.save_current(&mut workspace, revision) {
+                Ok(()) if upgrade.budget_defaults_upgraded => Some(
+                    "已自动升级并保存旧版默认分析预算；自定义功能、排除路径和阅读记录已保留。"
+                        .into(),
+                ),
+                Ok(()) => None,
+                Err(error) => Some(format!(
+                    "新版配置已在本次会话应用，但自动保存未完成：{error}。解决上述问题后刷新 Atlas 可重试。"
+                )),
+            };
+            if let Some(message) = notice {
+                self.config_upgrade_notices.insert(
+                    root.into(),
+                    (
+                        workspace.config.project_id.clone(),
+                        workspace.revision,
+                        message,
+                    ),
+                );
+            } else {
+                self.config_upgrade_notices.remove(root);
+            }
+        }
+        Ok(workspace)
+    }
+
     fn state(&self, session: &Session) -> Value {
         // MCP 上下文查询保持只读；握手事实仅作为会话展示信息，不增加成果修订。
         let mut workspace = session.workspace.clone();
@@ -433,6 +460,10 @@ impl AtlasBridge {
         }
         // 使用量只属于当前已提交的解析结果；目录刷新、全图任务或旧快照不能借用上次读数。
         let scope_state = incremental::scope_state(session);
+        let progress_result = session
+            .analysis_task
+            .as_ref()
+            .and_then(|task| task.result.as_ref());
         let analysis_usage = session.demand.analysis_usage.as_ref().filter(|usage| {
             matches!(session.analysis_mode.as_str(), "on-demand" | "scope")
                 && usage.get("projectId").and_then(Value::as_str)
@@ -453,14 +484,19 @@ impl AtlasBridge {
                 .then(|| demand::effective_config(&session.workspace.config.analysis)),
             "analysisProgress":session.progress.as_ref().map(|p| json!({
                 "phase":if p.cursor == 0 {"preparing"} else {"analyzing"},
-                "completed":scope_state.as_ref().and_then(|scope| scope.get("completed")).cloned().unwrap_or(json!(p.cursor)),
-                "attempted":scope_state.as_ref().and_then(|scope| scope.get("attempted")).cloned().unwrap_or(json!(p.cursor)),
+                "completed":progress_result.map_or(p.cursor, |result| result.completed),
+                "attempted":progress_result.map_or(p.cursor, |result| result.attempted),
                 "total":p.total,
-                "batchSize":if scope_state.is_some() {16} else {incremental::BATCH_FILES},
+                "batchSize":p.batch_size(),
                 "resumable":scope_state.is_none(),
             })),
             "analysisBudgetDefaults":AnalysisConfig::default(),
-            "projectId":session.workspace.config.project_id,"status":session.status,"warnings":session.warnings,
+            "projectId":session.workspace.config.project_id,"status":session.status,
+            "warnings":session.warnings.iter().chain(
+                self.config_upgrade_notices.get(&session.root)
+                    .filter(|(project_id, revision, _)| project_id == &session.workspace.config.project_id && *revision == session.workspace.revision)
+                    .map(|(_, _, message)| message)
+            ).collect::<Vec<_>>(),
             "hostReceivers":self.host_result_state(session),
             "overview":self.overview_state(session),
             "fileAnalysisError":self.file_analysis_errors.get(&session.root),
@@ -795,7 +831,7 @@ impl AtlasBridge {
             ));
         }
         // 先写不可变记录，再由存储层更新 manifest；失败不把内存状态冒充为已保存。
-        AtlasStore::new(&HostFiles { project }, &session.root).save(&mut next, revision)?;
+        AtlasStore::new(&HostFiles { project }, &session.root).save_current(&mut next, revision)?;
         session.workspace = next;
         Ok(())
     }
@@ -970,7 +1006,7 @@ impl AtlasBridge {
         match kind {
             "ready" | "refresh" => {
                 // 显式重新加载成果修订，才能从其它窗口/进程造成的保存冲突中恢复。
-                let mut latest = AtlasStore::new(&HostFiles { project }, &session.root).load()?;
+                let mut latest = self.load_workspace(project, &session.root)?;
                 if self.grants.iter().any(|grant| grant == "storage")
                     && let Some(config) = global_ai::get()?
                 {

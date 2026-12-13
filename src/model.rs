@@ -7,6 +7,8 @@ mod overview;
 pub use overview::*;
 
 pub const SCHEMA_VERSION: u32 = 1;
+/// 当前项目配置迁移版本；与图/笔记格式版本分开，更新默认值不改变源码快照身份。
+pub const CONFIG_VERSION: u32 = 1;
 /// 手动布局与分析图的节点规模一致，坐标保留负值以允许向任意方向移动。
 pub const MAX_NODE_POSITIONS: usize = 20_000;
 pub const MAX_NODE_COORDINATE: f64 = 10_000_000.0;
@@ -436,6 +438,9 @@ pub struct AiConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct AtlasConfig {
     pub schema_version: u32,
+    /// 缺省为 0 的历史配置在首次打开项目时迁移；新建配置直接使用当前版本。
+    #[serde(default)]
+    pub config_version: u32,
     pub project_id: String,
     pub analysis: AnalysisConfig,
     pub ai: AiConfig,
@@ -444,6 +449,7 @@ impl Default for AtlasConfig {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            config_version: CONFIG_VERSION,
             project_id: String::new(),
             analysis: AnalysisConfig::default(),
             ai: AiConfig {

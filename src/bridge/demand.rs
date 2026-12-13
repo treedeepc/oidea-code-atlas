@@ -10,7 +10,8 @@ const MANIFEST_INPUT_FILES: usize = 8;
 const INPUT_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_SLOTS: usize = 4;
-const CACHE_VERSION: u32 = 3;
+// 候选关系缓冲策略变化后重建按需片段，避免复用旧候选池截断的结果。
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Default)]
 pub(super) struct DemandState {

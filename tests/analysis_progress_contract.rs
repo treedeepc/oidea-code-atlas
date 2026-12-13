@@ -737,13 +737,22 @@ fn directory_budget_rejects_new_batch_without_evicting_committed_prefix() {
     let id = timer(&ack);
     let mut displayed = configured["graph"].clone();
     let mut completed = 0;
+    let mut archive = Value::Null;
     let done = loop {
+        let checkpoint = cached_text(&host, PROGRESS);
         let messages = tick(&mut plugin, &host, &id);
         let update = &messages[0];
         if update["type"] == "state" {
             break update["data"].clone();
         }
-        apply_delta(&mut displayed, &update["data"]["graphDelta"]);
+        if let Some(delta) = update["data"].get("graphDelta") {
+            apply_delta(&mut displayed, delta);
+        } else {
+            assert_eq!(update["data"]["analysisProgress"]["completed"], completed);
+            assert_eq!(update["data"]["analysisArchive"], archive);
+            assert_eq!(cached_text(&host, PROGRESS), checkpoint);
+        }
+        archive = update["data"]["analysisArchive"].clone();
         completed = update["data"]["analysisProgress"]["completed"]
             .as_u64()
             .unwrap();
@@ -1361,23 +1370,28 @@ fn archive_read_recomputes_changed_source_instead_of_reusing_old_symbols() {
     );
 }
 
+fn dense_archive_fixture() -> (MockHost, Main) {
+    let (host, plugin) = fixture(4);
+    for file in 0..4 {
+        let text = (0..400)
+            .map(|function| {
+                let body = if function + 1 < 400 {
+                    format!("step_{file}_{}();", function + 1)
+                } else {
+                    String::new()
+                };
+                format!("pub fn step_{file}_{function}() {{ {body} }}\n")
+            })
+            .collect::<String>();
+        host.add_file(&format!("src/item_{file:03}.rs"), &text);
+    }
+    (host, plugin)
+}
+
 #[test]
 fn archive_dense_batches_shrink_and_exceed_the_resident_edge_window_without_stopping() {
     for directory in [false, true] {
-        let (host, mut plugin) = fixture(4);
-        for file in 0..4 {
-            let text = (0..400)
-                .map(|function| {
-                    let body = if function + 1 < 400 {
-                        format!("step_{file}_{}();", function + 1)
-                    } else {
-                        String::new()
-                    };
-                    format!("pub fn step_{file}_{function}() {{ {body} }}\n")
-                })
-                .collect::<String>();
-            host.add_file(&format!("src/item_{file:03}.rs"), &text);
-        }
+        let (host, mut plugin) = dense_archive_fixture();
         let initial = success(&mut plugin, &host, "ready", json!({}));
         let started = if directory {
             start_directory(&mut plugin, &host, &initial, "src")
@@ -1385,14 +1399,48 @@ fn archive_dense_batches_shrink_and_exceed_the_resident_edge_window_without_stop
             success(&mut plugin, &host, "analyze-project", json!({}))
         };
         let first = tick(&mut plugin, &host, &timer(&started));
-        let committed = first[0]["data"]["analysisArchive"]["completed"]
-            .as_u64()
-            .expect("accepted reduced batch");
-        assert!(
-            committed > 0 && committed < 4,
-            "dense output must cause automatic batch reduction"
-        );
-        let done = drain_archive_task(&mut plugin, &host, &started);
+        assert_eq!(first.len(), 1);
+        let rejected = &first[0]["data"];
+        assert_eq!(rejected["analysisProgress"]["completed"], 0);
+        assert!(rejected["analysisArchive"].is_null());
+        let mut batch_size = rejected["analysisProgress"]["batchSize"].as_u64().unwrap();
+        assert!(batch_size < started["analysisProgress"]["batchSize"].as_u64().unwrap());
+        let mut completed = 0;
+        let mut generation = 0;
+        let mut done = None;
+        for _ in 0..32 {
+            let messages = tick(&mut plugin, &host, &timer(&started));
+            assert_eq!(messages.len(), 1);
+            let data = &messages[0]["data"];
+            let next_completed = data["analysisTask"]["result"]["completed"]
+                .as_u64()
+                .unwrap();
+            let next_generation = data["analysisArchive"]["generation"].as_u64().unwrap_or(0);
+            assert!(next_completed >= completed && next_completed - completed <= batch_size);
+            assert_eq!(
+                next_generation - generation,
+                u64::from(next_completed > completed),
+                "a rejected candidate must not create an archive generation"
+            );
+            if !data["analysisProgress"].is_null() {
+                let next_size = data["analysisProgress"]["batchSize"].as_u64().unwrap();
+                assert!(
+                    next_size <= batch_size,
+                    "later batches must remember the reduced limit"
+                );
+                if next_completed > completed {
+                    assert_eq!(next_size, next_completed - completed);
+                }
+                batch_size = next_size;
+            }
+            completed = next_completed;
+            generation = next_generation;
+            if data["analysisTask"]["status"] == "completed" {
+                done = Some(data.clone());
+                break;
+            }
+        }
+        let done = done.expect("reduced batches must complete across separate ticks");
         assert_eq!(
             done["analysisTask"]["status"], "completed",
             "{}",
@@ -1432,5 +1480,89 @@ fn archive_dense_batches_shrink_and_exceed_the_resident_edge_window_without_stop
                 .iter()
                 .any(|edge| edge["kind"] == "calls")
         );
+    }
+}
+
+#[test]
+fn archive_dense_retry_keeps_the_committed_prefix_and_can_be_interrupted() {
+    for directory in [false, true] {
+        for source_change in [false, true] {
+            let (host, mut plugin) = dense_archive_fixture();
+            let initial = success(&mut plugin, &host, "ready", json!({}));
+            let started = if directory {
+                start_directory(&mut plugin, &host, &initial, "src")
+            } else {
+                success(&mut plugin, &host, "analyze-project", json!({}))
+            };
+            let checkpoint = cached_text(&host, PROGRESS);
+            let id = timer(&started);
+            let first = tick(&mut plugin, &host, &id);
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0]["type"], "analysis-progress");
+            let retry = &first[0]["data"];
+            assert_eq!(retry["analysisProgress"]["completed"], 0);
+            assert_eq!(retry["analysisProgress"]["total"], 5);
+            assert_eq!(retry["analysisProgress"]["attempted"], 5);
+            assert!(retry["analysisArchive"].is_null());
+            assert!(retry.get("graph").is_none() && retry.get("graphDelta").is_none());
+            assert_eq!(cached_text(&host, PROGRESS), checkpoint);
+            assert!(
+                AtlasStore::new(&MockFiles(&host), ROOT)
+                    .archive_summary(started["analysisTask"]["id"].as_str().unwrap())
+                    .unwrap()
+                    .is_none(),
+                "rejected work must not publish an archive head"
+            );
+            let pending = success(&mut plugin, &host, "ready", json!({}));
+            for field in ["completed", "attempted", "total", "batchSize"] {
+                assert_eq!(
+                    pending["analysisProgress"][field], retry["analysisProgress"][field],
+                    "ready and retry acknowledgement must agree on {field}"
+                );
+            }
+            assert_eq!(
+                pending["analysisTask"]["result"]["unread"],
+                retry["analysisTask"]["result"]["unread"]
+            );
+            assert_eq!(
+                pending["graph"]["snapshotId"],
+                initial["graph"]["snapshotId"]
+            );
+            if source_change {
+                host.add_file("src/item_000.rs", "pub fn changed_during_retry() {}\n");
+                plugin.handle_events(
+                    &[Event::FileSaved(format!("{ROOT}/src/item_000.rs"))],
+                    &host.invocation(),
+                );
+            } else {
+                success(
+                    &mut plugin,
+                    &host,
+                    "analysis-cancel",
+                    json!({"taskId":started["analysisTask"]["id"]}),
+                );
+            }
+            assert!(!host.timers().contains_key(&id));
+            let before = host.view_messages().len();
+            plugin.handle_events(&[Event::Timer(id)], &host.invocation());
+            assert_eq!(
+                host.view_messages().len(),
+                before,
+                "a stale retry timer must stay retired"
+            );
+            let stopped = success(&mut plugin, &host, "ready", json!({}));
+            assert_eq!(
+                stopped["analysisTask"]["status"],
+                if source_change { "failed" } else { "cancelled" }
+            );
+            assert_eq!(stopped["analysisTask"]["result"]["completed"], 0);
+            assert_eq!(stopped["analysisTask"]["result"]["retainedFiles"], 0);
+            assert!(stopped["analysisArchive"].is_null());
+            assert_eq!(
+                stopped["graph"]["snapshotId"],
+                initial["graph"]["snapshotId"]
+            );
+            assert!(stopped["analysisProgress"].is_null());
+        }
     }
 }

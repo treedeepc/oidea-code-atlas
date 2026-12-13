@@ -487,7 +487,7 @@ fn analysis_usage_measures_only_the_current_fragment_and_clears_on_catalog_refre
         .unwrap();
     assert_eq!(caches.len(), 1);
     let cached: Value = serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-    assert_eq!(cached["version"], 3);
+    assert_eq!(cached["version"], 4);
     let fragment = &cached["graph"];
     assert_eq!(fragment["snapshotId"], usage["snapshotId"]);
     assert_eq!(
@@ -617,42 +617,47 @@ fn discovered_inputs_include_read_lockfiles_and_correct_reused_fragment_counts()
 
 #[test]
 fn legacy_demand_cache_version_is_reparsed_without_reusing_old_dependency_graphs() {
-    let (host, mut plugin, state) = setup();
-    let first = success(
-        &mut plugin,
-        &host,
-        "analyze-scope",
-        json!({"nodeId":pending_id(&state,"src/alpha.rs")}),
-    );
-    let project = host.invocation().project().unwrap();
-    let caches = project
-        .find_files(".atlas/cache/demand-*.json", 20)
-        .unwrap();
-    assert_eq!(caches.len(), 1);
-    let mut legacy: Value = serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-    legacy["version"] = json!(1);
-    project.write_file(&caches[0], &legacy.to_string()).unwrap();
-    let reparsed = success(
-        &mut plugin,
-        &host,
-        "analyze-scope",
-        json!({"nodeId":actual_file_id(&first,"src/alpha.rs")}),
-    );
-    assert_eq!(reparsed["demandScope"]["cacheHit"], false);
-    assert_eq!(
-        reparsed["analysisUsage"]["snapshotId"],
-        reparsed["graph"]["snapshotId"]
-    );
-    let replaced: Value = serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-    assert_eq!(replaced["version"], 3);
-    let cached = success(
-        &mut plugin,
-        &host,
-        "analyze-scope",
-        json!({"nodeId":actual_file_id(&reparsed,"src/alpha.rs")}),
-    );
-    assert_eq!(cached["demandScope"]["cacheHit"], true);
-    assert_eq!(cached["analysisUsage"], reparsed["analysisUsage"]);
+    // v1 的依赖图和 v3 的候选预算都可能留下旧片段；显式重读必须重新解析。
+    for version in [1, 3] {
+        let (host, mut plugin, state) = setup();
+        let first = success(
+            &mut plugin,
+            &host,
+            "analyze-scope",
+            json!({"nodeId":pending_id(&state,"src/alpha.rs")}),
+        );
+        let project = host.invocation().project().unwrap();
+        let caches = project
+            .find_files(".atlas/cache/demand-*.json", 20)
+            .unwrap();
+        assert_eq!(caches.len(), 1);
+        let mut legacy: Value =
+            serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
+        legacy["version"] = json!(version);
+        project.write_file(&caches[0], &legacy.to_string()).unwrap();
+        let reparsed = success(
+            &mut plugin,
+            &host,
+            "analyze-scope",
+            json!({"nodeId":actual_file_id(&first,"src/alpha.rs")}),
+        );
+        assert_eq!(reparsed["demandScope"]["cacheHit"], false);
+        assert_eq!(
+            reparsed["analysisUsage"]["snapshotId"],
+            reparsed["graph"]["snapshotId"]
+        );
+        let replaced: Value =
+            serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
+        assert_eq!(replaced["version"], 4);
+        let cached = success(
+            &mut plugin,
+            &host,
+            "analyze-scope",
+            json!({"nodeId":actual_file_id(&reparsed,"src/alpha.rs")}),
+        );
+        assert_eq!(cached["demandScope"]["cacheHit"], true);
+        assert_eq!(cached["analysisUsage"], reparsed["analysisUsage"]);
+    }
 }
 
 fn atlas_files(host: &MockHost) -> std::collections::BTreeMap<String, String> {

@@ -113,6 +113,20 @@ pub(super) struct AnalysisProgress {
     pub task: Option<AnalysisTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<archive::Checkpoint>,
+    // 仅供当前运行调度；恢复记录继续只描述已经提交的归档前缀。
+    #[serde(skip)]
+    batch_limit: Option<usize>,
+}
+
+impl AnalysisProgress {
+    pub(super) fn batch_size(&self) -> usize {
+        let maximum = if self.scope.is_some() {
+            scope::SCOPE_BATCH_FILES
+        } else {
+            BATCH_FILES
+        };
+        self.batch_limit.unwrap_or(maximum).clamp(1, maximum)
+    }
 }
 
 pub(super) fn config_hash(config: &AnalysisConfig) -> String {
@@ -827,7 +841,7 @@ impl AtlasBridge {
                 "completed":scope_result.map_or(progress.cursor, |result| result.completed),
                 "attempted":scope_result.map_or(progress.cursor, |result| result.attempted),
                 "total":progress.total,
-                "batchSize":if progress.scope.is_some() {16} else {BATCH_FILES},
+                "batchSize":progress.batch_size(),
                 "resumable":progress.scope.is_none()
             })),
             "analysisUsage":session.demand.analysis_usage.as_ref().filter(|_| session.analysis_mode == "scope"),
@@ -841,6 +855,33 @@ impl AtlasBridge {
                 "filesDiscovered":graph.coverage.files_discovered
             }))
         })
+    }
+
+    /// 被拒绝的候选不推进归档；缩小下一批后归还本次调用的 CPU 配额。
+    fn defer_analysis_batch(
+        &self,
+        session: &mut Session,
+        mut progress: AnalysisProgress,
+        batch_limit: usize,
+        attempted: usize,
+    ) -> Result<()> {
+        progress.batch_limit = Some(batch_limit.clamp(1, progress.batch_size()));
+        let task = session.analysis_task.as_mut().ok_or_else(|| {
+            BridgeError::new("ANALYSIS_TASK_NOT_FOUND", "缩批重试缺少当前分析任务")
+        })?;
+        if let Some(result) = task.result.as_mut() {
+            result.total = progress.total;
+            result.attempted = attempted.max(result.completed).min(result.total);
+            result.unread = result.total.saturating_sub(result.completed);
+        }
+        let timer = analysis_timer(&task.id);
+        progress.task = Some(task.clone());
+        session.progress = Some(progress);
+        let mut update = self.analysis_ack(session);
+        update["warnings"] = json!(session.warnings);
+        self.post(None, "analysis-progress", update)?;
+        host::schedule(&timer, 250)?;
+        Ok(())
     }
 
     /// 显式继续以前的归档任务；按小页核验来源，绝不在 ready 中自动恢复。
@@ -976,6 +1017,7 @@ impl AtlasBridge {
             cursor: 0,
             total: 0,
             scope: None,
+            batch_limit: None,
             task: Some(task.clone()),
             archive: Some(archive::Checkpoint {
                 run_id: task.id.clone(),
@@ -1265,8 +1307,8 @@ impl AtlasBridge {
             return Ok(());
         }
         let task = host::begin_task("Atlas：分批归档项目源码", true);
-        let mut requested = BATCH_FILES;
-        let (part, warnings, page, archived) = loop {
+        let requested = progress.batch_size();
+        let (part, warnings, page, archived) = {
             let (input, warnings, discovered, page) = collect_project(
                 project,
                 &session.root,
@@ -1291,6 +1333,9 @@ impl AtlasBridge {
                 ));
             }
             let selected_count = page.targets.len();
+            progress.total = page.total;
+            progress.listing_hash.clone_from(&page.signature);
+            session.progress = Some(progress.clone());
             let analyzed = analysis::analyze(&input);
             proc_macro2::extra::invalidate_current_thread_spans();
             let mut part = match analyzed {
@@ -1299,8 +1344,13 @@ impl AtlasBridge {
                     if selected_count > 1
                         && (error.contains("budget") || error.contains("limit")) =>
                 {
-                    requested = selected_count.div_ceil(2);
-                    continue;
+                    session.warnings = warnings;
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        selected_count.div_ceil(2),
+                        page.next_cursor,
+                    );
                 }
                 Err(error) => {
                     let evidence = budget_evidence(std::slice::from_ref(&error));
@@ -1364,8 +1414,13 @@ impl AtlasBridge {
             let missing = !has_parse_error && retained_count != page.targets.len();
             if working_limited || !input_limits.is_empty() || missing {
                 if selected_count > 1 {
-                    requested = selected_count.div_ceil(2);
-                    continue;
+                    session.warnings = warnings;
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        selected_count.div_ceil(2),
+                        page.next_cursor,
+                    );
                 }
                 if !input_limits.is_empty() {
                     return self.stop_full_limit(
@@ -1413,8 +1468,13 @@ impl AtlasBridge {
             {
                 Ok(archive) => archive,
                 Err(error) if error.code == "ARCHIVE_BUDGET" && selected_count > 1 => {
-                    requested = selected_count.div_ceil(2);
-                    continue;
+                    session.warnings = warnings;
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        selected_count.div_ceil(2),
+                        page.next_cursor,
+                    );
                 }
                 Err(error) if error.code == "ARCHIVE_BUDGET" => {
                     return self.stop_full_limit(
@@ -1427,9 +1487,10 @@ impl AtlasBridge {
                 }
                 Err(error) => return Err(error),
             };
-            break (part, warnings, page, archived);
+            (part, warnings, page, archived)
         };
         // Archive manifest is the commit point. Later preview/checkpoint writes cannot roll it back.
+        progress.batch_limit = Some(page.targets.len());
         progress.cursor = page.next_cursor;
         progress.total = page.total;
         progress.listing_hash = page.signature;
@@ -1638,6 +1699,7 @@ impl AtlasBridge {
             cursor: 0,
             total: 0,
             scope: Some(selection),
+            batch_limit: None,
             task: Some(task.clone()),
             archive: Some(archive::Checkpoint {
                 run_id: task.id.clone(),
@@ -1830,13 +1892,13 @@ impl AtlasBridge {
             )?);
         }
         let task = host::begin_task("Atlas：分批归档所选目录", true);
-        let mut requested = scope::SCOPE_BATCH_FILES;
+        let requested = progress.batch_size();
         let old_completed = session
             .analysis_task
             .as_ref()
             .and_then(|task| task.result.as_ref())
             .map_or(0, |result| result.completed);
-        let (_batch, part, next_run, archived) = loop {
+        let (batch, part, next_run, archived) = {
             let batch = match session
                 .scope_analysis
                 .as_ref()
@@ -1870,8 +1932,12 @@ impl AtlasBridge {
             session.warnings = batch.warnings.clone();
             if !batch.budget_exceeded.is_empty() {
                 if requested > 1 {
-                    requested = requested.div_ceil(2);
-                    continue;
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        requested.div_ceil(2),
+                        batch.attempted,
+                    );
                 }
                 if batch
                     .budget_exceeded
@@ -1897,8 +1963,12 @@ impl AtlasBridge {
                     if batch.targets.len() > 1
                         && (error.contains("budget") || error.contains("limit")) =>
                 {
-                    requested = batch.targets.len().div_ceil(2);
-                    continue;
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        batch.targets.len().div_ceil(2),
+                        batch.attempted,
+                    );
                 }
                 Err(error) => {
                     let evidence = budget_evidence(std::slice::from_ref(&error));
@@ -1952,8 +2022,12 @@ impl AtlasBridge {
                 .any(|line| source_parse_error(line));
             if output_limited || (!has_parse_error && missing) {
                 if batch.targets.len() > 1 {
-                    requested = batch.targets.len().div_ceil(2);
-                    continue;
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        batch.targets.len().div_ceil(2),
+                        batch.attempted,
+                    );
                 }
                 let saved = saved_budget_evidence(
                     &session.workspace.config.analysis,
@@ -1986,8 +2060,12 @@ impl AtlasBridge {
                 .find(|line| source_parse_error(line))
             {
                 if batch.targets.len() > 1 {
-                    requested = batch.targets.len().div_ceil(2);
-                    continue;
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        batch.targets.len().div_ceil(2),
+                        batch.attempted,
+                    );
                 }
                 return Err(BridgeError::new(
                     "ANALYSIS_ERROR",
@@ -2008,17 +2086,22 @@ impl AtlasBridge {
                 match archive::append(session, project, &batch.input, &part, archive_progress) {
                     Ok(archive) => archive,
                     Err(error) if error.code == "ARCHIVE_BUDGET" && batch.targets.len() > 1 => {
-                        requested = batch.targets.len().div_ceil(2);
-                        continue;
+                        return self.defer_analysis_batch(
+                            session,
+                            progress,
+                            batch.targets.len().div_ceil(2),
+                            batch.attempted,
+                        );
                     }
                     Err(error) if error.code == "ARCHIVE_BUDGET" => {
                         return self.stop_scope_budget(session, project, error.budget_exceeded);
                     }
                     Err(error) => return Err(error),
                 };
-            break (batch, part, next_run, archived);
+            (batch, part, next_run, archived)
         };
         let completed = archived.summary.progress.completed;
+        progress.batch_limit = Some(batch.targets.len());
         progress.cursor = next_run.cursor;
         progress.total = next_run.total;
         progress
@@ -2203,11 +2286,15 @@ mod count_budget_tests {
                 scope: None,
                 task: Some(task(total, "full")),
                 archive: None,
+                batch_limit: Some(2),
             };
+            assert_eq!(progress.clone().batch_size(), 2);
             save_progress(&files, Some(&progress)).unwrap();
             let restored = load_progress(&files).unwrap().unwrap();
             assert_eq!(restored.cursor, total - BATCH_FILES);
             assert_eq!(restored.total, total);
+            assert_eq!(restored.batch_size(), BATCH_FILES);
+            assert!(restored.batch_limit.is_none());
         }
         let mut invalid = load_progress(&files).unwrap().unwrap();
         invalid.task = None;

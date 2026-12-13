@@ -1,5 +1,5 @@
 use openidea_plugin_treedeep_atlas::{
-    analysis::{analyze, analyze_directory, analyze_file},
+    analysis::{analyze, analyze_demand_directory, analyze_directory, analyze_file},
     model::{
         AnalysisConfig, Coverage, Graph, GraphNode, InputFile, ProjectInfo, ProjectInput,
         SCHEMA_VERSION,
@@ -486,4 +486,49 @@ fn unused_file_shares_cannot_erase_real_calls_in_a_large_scope() {
             .sum::<usize>()
             <= input.config.max_edge_bytes
     );
+}
+
+#[test]
+fn long_source_identities_do_not_exhaust_candidates_before_the_output_budget() {
+    // 标准库源码未提供时，这些合法调用仍先进入候选池，再在解析阶段排除。
+    // 长项目身份和重复调用曾让候选先被截断，即使最终可显示的关系远未超限。
+    let text = format!(
+        "pub fn sink() {{}}\npub fn work() {{\n{}{} }}\n",
+        "sink();\n".repeat(64),
+        "std::mem::size_of::<u8>();\n".repeat(480)
+    );
+    let mut input = project(vec![source("src/lib.rs", text)]);
+    input.root =
+        "C:/Users/developer/Work/Workspace/plugins/code-atlas/dist/fixtures/project-with-long-identity"
+            .into();
+    input.project_id =
+        "project-a76ea9290fb8a423fe4f031ddf993f52d1d7380a9eb784636e85bc1ea2086af3".into();
+    input.config.max_edges = 24_000;
+    input.config.max_node_bytes = 512 * 1024;
+    input.config.max_edge_bytes = 256 * 1024;
+    input.config.max_graph_bytes = 1024 * 1024;
+    let graph = analyze_demand_directory(&input, "src").unwrap();
+    assert!(graph.coverage.budget_exceeded.is_empty());
+    assert!(
+        !graph
+            .coverage
+            .limitations
+            .iter()
+            .any(|line| line.starts_with("pending-relation-byte-limit:")),
+        "temporary candidates must leave room for unresolved syntax: {:?}",
+        graph.coverage
+    );
+    let sink = graph.nodes.iter().find(|node| node.name == "sink").unwrap();
+    assert_eq!(
+        graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls" && edge.to == sink.id)
+            .count(),
+        64,
+        "every supplied call occurrence must remain independently navigable"
+    );
+    assert!(serde_json::to_vec(&graph.nodes).unwrap().len() <= input.config.max_node_bytes);
+    assert!(serde_json::to_vec(&graph.edges).unwrap().len() <= input.config.max_edge_bytes);
+    assert!(serde_json::to_vec(&graph).unwrap().len() <= input.config.max_graph_bytes);
 }

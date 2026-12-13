@@ -64,6 +64,8 @@ fn hybrid() -> AnalysisConfig {
 }
 fn save_config(store: &AtlasStore<'_>, config: AnalysisConfig) -> WorkspaceData {
     let mut data = store.load().unwrap();
+    // 这些夹具代表尚未具备配置迁移版本标记的历史插件。
+    data.config.config_version = 0;
     data.config.analysis = config;
     data.config.ai.model = "keep-model".into();
     store.save(&mut data, 0).unwrap();
@@ -90,6 +92,7 @@ fn replace_stored_analysis(files: &MemoryFiles, analysis: Value) {
     let mut manifest: Value = serde_json::from_str(&entries[".atlas/manifest.json"]).unwrap();
     let old_path = manifest["config"]["path"].as_str().unwrap().to_string();
     let mut config: Value = serde_json::from_str(&entries[&old_path]).unwrap();
+    config.as_object_mut().unwrap().remove("configVersion");
     config["analysis"] = analysis;
     let raw = serde_json::to_string_pretty(&config).unwrap();
     let hash = content_hash(&raw);
@@ -413,10 +416,312 @@ fn a_known_profile_edited_outside_the_manifest_is_not_silently_upgraded_on_load(
         ".atlas/config.toml".into(),
         toml::to_string_pretty(&saved.config).unwrap(),
     );
-    let (loaded, upgraded) = store.load_with_budget_upgrade().unwrap();
+    let (mut loaded, upgraded) = store.load_with_budget_upgrade().unwrap();
     assert!(!upgraded);
     assert_eq!(
         budget_values(&loaded.config.analysis),
         budget_values(&hybrid())
     );
+    // 新版明确保存后打当前配置版本，下一次打开不能再将此用户选择当作旧默认。
+    store.save_current(&mut loaded, saved.revision).unwrap();
+    let (again, upgrade) = store.load_with_config_upgrade().unwrap();
+    assert!(!upgrade.needs_save);
+    assert_eq!(
+        budget_values(&again.config.analysis),
+        budget_values(&hybrid())
+    );
+}
+
+#[test]
+fn latest_version_keeps_deliberately_saved_small_limits() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/latest-custom");
+    let mut data = store.load().unwrap();
+    data.config.analysis = hybrid();
+    store.save(&mut data, 0).unwrap();
+    let before = files.0.borrow().clone();
+    let (loaded, upgrade) = store.load_with_config_upgrade().unwrap();
+    assert!(!upgrade.needs_save);
+    assert!(!upgrade.budget_defaults_upgraded);
+    assert_eq!(
+        budget_values(&loaded.config.analysis),
+        budget_values(&hybrid())
+    );
+    assert_eq!(*files.0.borrow(), before);
+}
+
+#[test]
+fn old_custom_config_gets_version_without_changing_analysis_identity() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/custom-upgrade");
+    let mut custom = hybrid();
+    custom.max_files = 321;
+    let old = save_config(&store, custom);
+    let old_analysis = serde_json::to_string(&old.config.analysis).unwrap();
+    let (mut loaded, upgrade) = store.load_with_config_upgrade().unwrap();
+    assert!(upgrade.needs_save);
+    assert!(!upgrade.budget_defaults_upgraded);
+    assert_eq!(
+        loaded.config.config_version,
+        openidea_plugin_treedeep_atlas::model::CONFIG_VERSION
+    );
+    assert_eq!(
+        serde_json::to_string(&loaded.config.analysis).unwrap(),
+        old_analysis
+    );
+    assert_non_budgets_preserved(&old.config, &loaded.config);
+    store.save(&mut loaded, old.revision).unwrap();
+    assert!(!store.load_with_config_upgrade().unwrap().1.needs_save);
+}
+
+fn mock_project(files: &MemoryFiles, writable: bool) -> openidea_plugin::mock::MockHost {
+    let capabilities: &[&str] = if writable {
+        &["project.read", "project.write", "editor.read", "events"]
+    } else {
+        &["project.read", "editor.read", "events"]
+    };
+    let host = openidea_plugin::mock::MockHost::install().with_capabilities(capabilities);
+    for (path, contents) in files.0.borrow().iter() {
+        host.add_file(path, contents);
+    }
+    host.add_file(
+        "Cargo.toml",
+        "[package]\nname=\"config-upgrade\"\nversion=\"0.1.0\"\n",
+    );
+    host.add_file("src/lib.rs", "pub fn sample() {}");
+    host
+}
+
+fn open_project(host: &openidea_plugin::mock::MockHost) -> Value {
+    use openidea_plugin::Plugin;
+    let mut plugin = openidea_plugin_treedeep_atlas::Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    ready_project(&mut plugin, host)
+}
+
+fn ready_project(
+    plugin: &mut openidea_plugin_treedeep_atlas::Main,
+    host: &openidea_plugin::mock::MockHost,
+) -> Value {
+    use openidea_plugin::views::{ViewEvent, Views};
+    let before = host.view_messages().len();
+    plugin
+        .handle(
+            "atlas",
+            ViewEvent::Message(
+                json!({"requestId":"config-upgrade-ready","type":"ready","payload":{}}).to_string(),
+            ),
+            &host.invocation(),
+        )
+        .unwrap();
+    let reply: Value = host.view_messages()[before..]
+        .iter()
+        .map(|(_, text)| serde_json::from_str::<Value>(text).unwrap())
+        .find(|message| message["requestId"] == "config-upgrade-ready")
+        .expect("ready response");
+    assert_eq!(reply["ok"], true, "{reply}");
+    reply["data"].clone()
+}
+
+#[test]
+fn opening_after_upgrade_persists_old_defaults_once() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/project");
+    let mut old = save_config(&store, hybrid());
+    use openidea_plugin_treedeep_atlas::{
+        model::{PackageIdentity, SourceAnchor},
+        notes::{NoteInput, save_note},
+    };
+    let anchor = SourceAnchor {
+        project_id: old.config.project_id.clone(),
+        snapshot_id: "original-map".into(),
+        path: "src/lib.rs".into(),
+        symbol: "sample".into(),
+        kind: "function".into(),
+        content_hash: content_hash("pub fn sample() {}"),
+        excerpt: "pub fn sample() {}".into(),
+        analysis_config: "original-analysis".into(),
+        package: PackageIdentity {
+            id: "config-upgrade".into(),
+            name: "config-upgrade".into(),
+            version: "0.1.0".into(),
+            source: "path+file:///project".into(),
+            workspace: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    save_note(
+        &mut old,
+        anchor,
+        NoteInput {
+            title: "升级前的阅读笔记".into(),
+            body: "保留原来的源码绑定和正文".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let revision = old.revision;
+    store.save(&mut old, revision).unwrap();
+    let expected_notes = serde_json::to_value(&old.notes).unwrap();
+    let old_records: Vec<_> = files
+        .0
+        .borrow()
+        .iter()
+        .filter(|(path, _)| path.starts_with(".atlas/local/") || path.starts_with(".atlas/notes/"))
+        .map(|(path, text)| (path.clone(), text.clone()))
+        .collect();
+    let host = mock_project(&files, true);
+    let state = open_project(&host);
+    assert_eq!(state["workspace"]["revision"], old.revision + 1);
+    assert_eq!(state["workspace"]["notes"], expected_notes);
+    assert_eq!(
+        state["workspace"]["config"]["configVersion"],
+        openidea_plugin_treedeep_atlas::model::CONFIG_VERSION
+    );
+    assert_eq!(
+        state["workspace"]["config"]["analysis"]["maxFiles"],
+        AnalysisConfig::default().max_files
+    );
+    assert!(
+        state["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or("").contains("自动升级并保存"))
+    );
+    let project = host.invocation().project().unwrap();
+    let committed = project.read_file(".atlas/manifest.json").unwrap();
+    let toml = project.read_file(".atlas/config.toml").unwrap();
+    let saved: AtlasConfig = toml::from_str(&toml).unwrap();
+    assert_eq!(
+        budget_values(&saved.analysis),
+        budget_values(&AnalysisConfig::default())
+    );
+    for (path, text) in old_records {
+        assert_eq!(project.read_file(&path).unwrap(), text);
+    }
+    let again = open_project(&host);
+    assert_eq!(again["workspace"]["revision"], old.revision + 1);
+    assert_eq!(
+        project.read_file(".atlas/manifest.json").unwrap(),
+        committed
+    );
+    assert_eq!(project.read_file(".atlas/config.toml").unwrap(), toml);
+    assert!(
+        !again["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or("").contains("自动升级并保存"))
+    );
+}
+
+#[test]
+fn denied_auto_migration_stays_readable_and_retries_after_access_is_restored() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/project");
+    save_config(&store, hybrid());
+    let old_manifest = files.0.borrow()[".atlas/manifest.json"].clone();
+    let old_config = files.0.borrow()[".atlas/config.toml"].clone();
+    let host = mock_project(&files, false);
+    use openidea_plugin::Plugin;
+    let mut plugin = openidea_plugin_treedeep_atlas::Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    let state = ready_project(&mut plugin, &host);
+    assert_eq!(state["workspace"]["revision"], 1);
+    assert_eq!(
+        state["workspace"]["config"]["analysis"]["maxFiles"],
+        AnalysisConfig::default().max_files
+    );
+    assert!(
+        state["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or("").contains("自动保存未完成"))
+    );
+    let project = host.invocation().project().unwrap();
+    assert_eq!(
+        project.read_file(".atlas/manifest.json").unwrap(),
+        old_manifest
+    );
+    assert_eq!(project.read_file(".atlas/config.toml").unwrap(), old_config);
+    let host = host.with_capabilities(&["project.read", "project.write", "editor.read", "events"]);
+    // 不重建插件实例：同一侧栏 ready/refresh 即可重试迁移。
+    let state = ready_project(&mut plugin, &host);
+    assert_eq!(state["workspace"]["revision"], 2);
+    assert!(
+        state["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap_or("").contains("自动升级并保存"))
+    );
+}
+
+#[test]
+fn interrupted_config_commit_retries_the_same_migration() {
+    struct FailingFiles {
+        memory: MemoryFiles,
+        fail_manifest: std::cell::Cell<bool>,
+    }
+    impl Files for FailingFiles {
+        fn read(&self, path: &str) -> Result<Option<String>, String> {
+            self.memory.read(path)
+        }
+        fn write(&self, path: &str, text: &str) -> Result<(), String> {
+            if path == ".atlas/manifest.json" && self.fail_manifest.get() {
+                return Err("simulated manifest write failure".into());
+            }
+            self.memory.write(path, text)
+        }
+    }
+    let files = FailingFiles {
+        memory: MemoryFiles::default(),
+        fail_manifest: std::cell::Cell::new(false),
+    };
+    let store = AtlasStore::new(&files, "/retry-upgrade");
+    save_config(&store, hybrid());
+    // 覆盖原始三字段历史格式，验证先写完新 TOML 后仍能识别旧清单的缺省字段。
+    replace_stored_analysis(
+        &files.memory,
+        json!({"maxFiles":800,"maxFileBytes":512*1024,"maxNodes":6000}),
+    );
+    let (mut migrated, upgrade) = store.load_with_config_upgrade().unwrap();
+    assert!(upgrade.needs_save && upgrade.budget_defaults_upgraded);
+    files.fail_manifest.set(true);
+    assert!(store.save(&mut migrated, 1).is_err());
+    assert_eq!(migrated.revision, 1);
+    files.fail_manifest.set(false);
+    let (mut recovered, retry) = store.load_with_config_upgrade().unwrap();
+    assert!(retry.needs_save && retry.budget_defaults_upgraded);
+    assert_eq!(
+        budget_values(&recovered.config.analysis),
+        budget_values(&AnalysisConfig::default())
+    );
+    store.save(&mut recovered, 1).unwrap();
+    assert_eq!(recovered.revision, 2);
+    assert!(!store.load_with_config_upgrade().unwrap().1.needs_save);
+}
+
+#[test]
+fn unsupported_future_config_is_not_automatically_downgraded() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/future-config");
+    let old = save_config(&store, AnalysisConfig::default());
+    let mut future = old.config;
+    future.config_version = openidea_plugin_treedeep_atlas::model::CONFIG_VERSION + 1;
+    files.0.borrow_mut().insert(
+        ".atlas/config.toml".into(),
+        toml::to_string_pretty(&future).unwrap(),
+    );
+    let before = files.0.borrow().clone();
+    assert!(
+        store
+            .load_with_config_upgrade()
+            .unwrap_err()
+            .contains("请更新 Atlas")
+    );
+    assert_eq!(*files.0.borrow(), before);
 }

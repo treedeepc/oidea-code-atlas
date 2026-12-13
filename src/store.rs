@@ -86,6 +86,13 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
+/// 纯加载只准备迁移，项目绑定后通过既有修订事务自动提交；失败时可明确提示并重试。
+#[derive(Clone, Debug, Default)]
+pub struct ConfigUpgrade {
+    pub needs_save: bool,
+    pub budget_defaults_upgraded: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Bundle {
@@ -195,6 +202,12 @@ impl<'a> AtlasStore<'a> {
     /// 返回当前配置是否升级了整组旧默认预算，供宿主提示重新分析。
     /// 加载不写磁盘；正常保存流程负责提交新配置，历史图与不可变记录保持原样。
     pub fn load_with_budget_upgrade(&self) -> Result<(WorkspaceData, bool), String> {
+        self.load_with_config_upgrade()
+            .map(|(data, upgrade)| (data, upgrade.budget_defaults_upgraded))
+    }
+
+    /// 版本标记不进入 AnalysisConfig；仅补齐设置格式时，已归档源码快照仍可复用。
+    pub fn load_with_config_upgrade(&self) -> Result<(WorkspaceData, ConfigUpgrade), String> {
         let (_, manifest) = self.manifest()?;
         let raw_config = self.read_bounded(CONFIG)?;
         // 清单被删时不能把已有学习成果误认为全新项目，标记也覆盖配置同时丢失的情形。
@@ -231,7 +244,7 @@ impl<'a> AtlasStore<'a> {
                     },
                     ..Default::default()
                 },
-                false,
+                ConfigUpgrade::default(),
             ));
         };
         if m.project_id != config.project_id {
@@ -246,7 +259,8 @@ impl<'a> AtlasStore<'a> {
         }
         // 文件与已提交配置不同可能是用户的手工调整，不能把它当旧默认覆盖。
         // 同时避免迁移造成随后保存时的外部配置冲突检查失真。
-        let original_three_fields = match raw_config.as_deref() {
+        let matches_committed = equivalent(&config, &committed_config)?;
+        let original_three_fields = match raw_config.as_deref().filter(|_| matches_committed) {
             Some(text) => {
                 let raw_value: serde_json::Value = toml::from_str(text)
                     .map_err(|error| format!("Atlas 配置解析失败，原文件已保留：{error}"))?;
@@ -254,10 +268,21 @@ impl<'a> AtlasStore<'a> {
             }
             None => has_original_three_budget_fields(&committed_record),
         };
-        let budget_upgraded = equivalent(&config, &committed_config)?
-            && config
+        let mut upgraded_config = committed_config.clone();
+        let mut upgrade = ConfigUpgrade::default();
+        if upgraded_config.config_version < CONFIG_VERSION {
+            upgrade.budget_defaults_upgraded = upgraded_config
                 .analysis
                 .upgrade_legacy_budget_defaults(original_three_fields);
+            upgraded_config.config_version = CONFIG_VERSION;
+            // 上次写配置成功、写清单失败时，只重试同一确定迁移；手工改过的配置不覆盖。
+            if matches_committed || equivalent(&config, &upgraded_config)? {
+                config = upgraded_config;
+                upgrade.needs_save = true;
+            } else {
+                upgrade = ConfigUpgrade::default();
+            }
+        }
         let mut consumed = 0;
         let data = WorkspaceData {
             schema_version: m.schema_version,
@@ -282,10 +307,36 @@ impl<'a> AtlasStore<'a> {
             view: self.read_record_budget(&m.view, "local", &mut consumed)?,
         };
         validate_workspace(&data)?;
-        Ok((data, budget_upgraded))
+        Ok((data, upgrade))
     }
 
     pub fn save(&self, data: &mut WorkspaceData, expected_revision: u64) -> Result<(), String> {
+        self.save_prepared(data, expected_revision, None)
+    }
+
+    /// 新版明确保存的设置均记录当前迁移版本，用户手工选择的旧默认组合不会再次扩容。
+    pub fn save_current(
+        &self,
+        data: &mut WorkspaceData,
+        expected_revision: u64,
+    ) -> Result<(), String> {
+        validate_workspace(data)?;
+        if data.config.config_version == CONFIG_VERSION {
+            return self.save(data, expected_revision);
+        }
+        let mut prepared = data.clone();
+        prepared.config.config_version = CONFIG_VERSION;
+        self.save_prepared(&mut prepared, expected_revision, Some(&data.config))?;
+        *data = prepared;
+        Ok(())
+    }
+
+    fn save_prepared(
+        &self,
+        data: &mut WorkspaceData,
+        expected_revision: u64,
+        original_config: Option<&AtlasConfig>,
+    ) -> Result<(), String> {
         validate_workspace(data)?;
         let (original_raw, previous) = self.manifest()?;
         let previous_revision = previous.as_ref().map_or(0, |m| m.revision);
@@ -317,7 +368,7 @@ impl<'a> AtlasStore<'a> {
                     if let Some(text) = &config_before {
                         let on_disk: AtlasConfig =
                             toml::from_str(text).map_err(|e| format!("配置解析失败：{e}"))?;
-                        if !equivalent(&on_disk, &data.config)? {
+                        if !matches_prepared_config(&on_disk, &data.config, original_config)? {
                             return Err("首次保存重试的配置已改变，请保留数据并恢复清单".into());
                         }
                     }
@@ -337,7 +388,9 @@ impl<'a> AtlasStore<'a> {
                 let on_disk: AtlasConfig =
                     toml::from_str(text).map_err(|e| format!("配置已损坏，保存已停止：{e}"))?;
                 validate_config(&on_disk)?;
-                if !equivalent(&on_disk, &committed)? && !equivalent(&on_disk, &data.config)? {
+                if !equivalent(&on_disk, &committed)?
+                    && !matches_prepared_config(&on_disk, &data.config, original_config)?
+                {
                     return Err("config.toml 已被外部修改，请重新加载后保存，避免覆盖设置".into());
                 }
             }
@@ -650,8 +703,26 @@ fn equivalent<T: Serialize>(a: &T, b: &T) -> Result<bool, String> {
     Ok(json(a)? == json(b)?)
 }
 
+fn matches_prepared_config(
+    on_disk: &AtlasConfig,
+    prepared: &AtlasConfig,
+    original: Option<&AtlasConfig>,
+) -> Result<bool, String> {
+    Ok(equivalent(on_disk, prepared)?
+        || original
+            .map(|config| equivalent(on_disk, config))
+            .transpose()?
+            .unwrap_or(false))
+}
+
 pub fn validate_config(config: &AtlasConfig) -> Result<(), String> {
     schema(config.schema_version)?;
+    if config.config_version > CONFIG_VERSION {
+        return Err(format!(
+            "配置版本 {} 高于当前支持的 {}，请更新 Atlas；原配置已保留",
+            config.config_version, CONFIG_VERSION
+        ));
+    }
     if config.project_id.is_empty() || config.project_id.len() > 256 {
         return Err("Atlas 项目身份无效".into());
     }

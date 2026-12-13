@@ -369,7 +369,9 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             .count()
             .max(1);
         let count_limit = engine.input.config.max_edges;
-        let candidate_bytes = engine.input.config.max_edge_bytes.saturating_mul(2);
+        // 候选还保留解析上下文和重复来源，解析、去重后才生成最终关系；
+        // 仅预留最终边 JSON 的两倍会在输出仍能容纳时提前截断候选。
+        let candidate_bytes = engine.input.config.max_edge_bytes.saturating_mul(4);
         // 范围内文件至少共享四分之一候选预算；大目录按文件占比获得配额。
         // 每条候选仍经过原有有界队列，总配额不随选中文件数量增加。
         let selected_count = focus.as_ref().map_or(0, |plan| plan.selected_paths.len());
