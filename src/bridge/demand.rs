@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 
 const CATALOG_FILES: usize = 10_000;
 const PAGE_FILES: usize = 16;
-const RUST_INPUT_FILES: usize = 32;
-const CARGO_INPUT_FILES: usize = 8;
+const SOURCE_INPUT_FILES: usize = 32;
+const MANIFEST_INPUT_FILES: usize = 8;
 const INPUT_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_SLOTS: usize = 4;
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Default)]
 pub(super) struct DemandState {
@@ -43,7 +43,9 @@ struct CachedFragment {
 
 pub(super) fn effective_config(saved: &AnalysisConfig) -> AnalysisConfig {
     let mut config = saved.clone();
-    config.max_files = config.max_files.min(RUST_INPUT_FILES + CARGO_INPUT_FILES);
+    config.max_files = config
+        .max_files
+        .min(SOURCE_INPUT_FILES + MANIFEST_INPUT_FILES);
     config.max_total_bytes = config.max_total_bytes.min(INPUT_BYTES);
     config.max_nodes = config.max_nodes.min(6000);
     config.max_edges = config.max_edges.min(24_000);
@@ -109,7 +111,10 @@ fn measure_usage(input: &ProjectInput, graph: &Graph) -> Result<Value> {
 fn config_hash(config: &AnalysisConfig) -> String {
     stable_id(
         "demand-config",
-        &serde_json::to_string(config).unwrap_or_default(),
+        &format!(
+            "multilanguage-inputs-v1\0{}",
+            serde_json::to_string(config).unwrap_or_default()
+        ),
     )
 }
 
@@ -140,7 +145,8 @@ fn catalog_graph(session: &Session) -> Graph {
             id: id.clone(),
             root: session.root.clone(),
             name: session.root.rsplit('/').next().unwrap_or("项目").into(),
-            language: "rust".into(),
+            language: language::project_language(session.demand.paths.iter().map(String::as_str))
+                .into(),
         },
         config: session.workspace.config.analysis.clone(),
         ..Default::default()
@@ -308,6 +314,8 @@ pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
             graph.edges.push(edge);
         }
     }
+    graph.project.language =
+        language::project_language(session.demand.paths.iter().map(String::as_str)).into();
     graph.coverage.files_discovered = graph
         .coverage
         .files_discovered
@@ -372,6 +380,13 @@ fn combine_reading_fragments(previous: Graph, mut next: Graph) -> Result<Graph> 
         packages.insert(package.id.clone(), package);
     }
     next.nodes = nodes.into_values().collect();
+    next.project.language = language::project_language(
+        next.nodes
+            .iter()
+            .filter_map(|node| node.source.as_ref())
+            .map(|source| source.path.as_str()),
+    )
+    .into();
     for path in completed_layers {
         mark_layer_complete(&mut next, &path);
     }
@@ -442,6 +457,11 @@ pub(super) fn reusable_cache(project: &Project, session: &Session) -> Option<Gra
         || serde_json::to_value(&graph.config).ok()
             != serde_json::to_value(cumulative_config(&session.workspace.config.analysis)).ok()
         || graph.coverage.files_analyzed == 0
+        || graph
+            .coverage
+            .limitations
+            .iter()
+            .any(|line| line.starts_with("configuration-anchor-limit:"))
     {
         return None;
     }
@@ -508,11 +528,11 @@ fn valid_selection(session: &Session, selection: &AnalysisSelection) -> Result<A
             .ok_or_else(|| BridgeError::new("INVALID_PATH", "按需路径必须在当前项目内"))?
     };
     if excluded(&path, &session.workspace.config.analysis)
-        || (selection.is_file() && !path.ends_with(".rs"))
+        || (selection.is_file() && !is_source_path(&path))
     {
         return Err(BridgeError::new(
             "INVALID_PATH",
-            "此路径不属于可读取的 Rust 源码范围",
+            "此路径不属于可读取的源码范围",
         ));
     }
     Ok(AnalysisSelection {
@@ -525,6 +545,7 @@ pub(super) fn context_paths(
     project: &Project,
     config: &AnalysisConfig,
     targets: &[String],
+    known_paths: &BTreeSet<String>,
 ) -> Result<(Vec<String>, Vec<String>, bool)> {
     let mut directories = BTreeSet::from([String::new()]);
     let mut clipped = false;
@@ -539,45 +560,250 @@ pub(super) fn context_paths(
             directory = parent_path(directory);
         }
     }
-    let mut rust = BTreeSet::new();
-    let mut cargo = BTreeSet::new();
+    let has_rust = targets.iter().any(|path| path.ends_with(".rs"));
+    let has_web = targets.iter().any(|path| !path.ends_with(".rs"));
+    let mut sources = BTreeSet::new();
+    let mut manifests = BTreeSet::new();
     for directory in directories {
-        for name in ["Cargo.toml", "Cargo.lock", "mod.rs", "lib.rs", "main.rs"] {
+        for name in language::CONTEXT_NAMES.iter().copied() {
+            if (name.ends_with(".rs") || matches!(name, "Cargo.toml" | "Cargo.lock")) && !has_rust
+                || !name.ends_with(".rs")
+                    && !matches!(name, "Cargo.toml" | "Cargo.lock")
+                    && !has_web
+                || is_source_path(name) && !name.ends_with(".rs")
+            {
+                continue;
+            }
             let path = if directory.is_empty() {
                 name.into()
             } else {
                 format!("{directory}/{name}")
             };
             if !excluded(&path, config) && project.exists(&path)? {
-                if path.ends_with(".rs") {
-                    rust.insert(path);
+                if is_source_path(&path) {
+                    sources.insert(path);
                 } else {
-                    cargo.insert(path);
+                    manifests.insert(path);
                 }
             }
         }
-        if !directory.is_empty() {
+        if has_rust && !directory.is_empty() {
             let path = format!("{directory}.rs");
             if !excluded(&path, config) && project.exists(&path)? {
-                rust.insert(path);
+                sources.insert(path);
             }
         }
     }
+    if manifests.len() > MANIFEST_INPUT_FILES {
+        clipped = true;
+        manifests = manifests.into_iter().take(MANIFEST_INPUT_FILES).collect();
+    }
+    if has_web {
+        let (imports, imports_clipped) =
+            import_context_paths(project, config, targets, known_paths, &mut manifests)?;
+        sources.extend(imports);
+        clipped |= imports_clipped;
+    }
     let targets: BTreeSet<_> = targets.iter().map(String::as_str).collect();
-    let mut rust: Vec<_> = rust
+    let mut sources: Vec<_> = sources
         .into_iter()
         .filter(|path| !targets.contains(path.as_str()))
         .collect();
-    rust.sort_by_key(|path| {
+    sources.sort_by_key(|path| {
         (
             path.matches('/').count(),
             !analysis::schedule::is_entry(path),
             path.clone(),
         )
     });
-    let cargo: Vec<_> = cargo.into_iter().collect();
-    clipped |= rust.len() + targets.len() > RUST_INPUT_FILES || cargo.len() > CARGO_INPUT_FILES;
-    Ok((rust, cargo, clipped))
+    let manifests: Vec<_> = manifests.into_iter().collect();
+    clipped |= sources.len() + targets.len() > SOURCE_INPUT_FILES
+        || manifests.len() > MANIFEST_INPUT_FILES;
+    Ok((sources, manifests, clipped))
+}
+
+/// Neighbor files may belong to a different package or a more specific module configuration.
+fn neighbor_manifests(
+    project: &Project,
+    config: &AnalysisConfig,
+    path: &str,
+) -> Result<Option<BTreeSet<String>>> {
+    let mut found = BTreeSet::new();
+    let mut directory = parent_path(path);
+    for _ in 0..64 {
+        for name in language::MANIFEST_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !name.starts_with("Cargo."))
+        {
+            let candidate = if directory.is_empty() {
+                name.into()
+            } else {
+                format!("{directory}/{name}")
+            };
+            if !excluded(&candidate, config) && project.exists(&candidate)? {
+                found.insert(candidate);
+            }
+        }
+        if directory.is_empty() {
+            return Ok(Some(found));
+        }
+        directory = parent_path(directory);
+    }
+    Ok(None)
+}
+
+/// 只沿当前目标中的静态依赖读取有限邻居；不扫描 node_modules 或执行编译器。
+/// 配置预读取与最终输入共享同一有界清单，不能用未保留的配置影响缓存身份。
+fn import_context_paths(
+    project: &Project,
+    config: &AnalysisConfig,
+    targets: &[String],
+    known_paths: &BTreeSet<String>,
+    manifests: &mut BTreeSet<String>,
+) -> Result<(BTreeSet<String>, bool)> {
+    let mut configs = Vec::new();
+    let mut loaded_configs = BTreeSet::new();
+    let mut bytes = 0usize;
+    let mut clipped = false;
+    let mut known = known_paths.clone();
+    known.extend(targets.iter().cloned());
+    let mut queue: VecDeque<_> = targets
+        .iter()
+        .filter(|path| !path.ends_with(".rs"))
+        .cloned()
+        .collect();
+    let mut visited = BTreeSet::new();
+    let mut imported = BTreeSet::new();
+    let limit = SOURCE_INPUT_FILES.saturating_sub(targets.len());
+    let mut planned_bytes = targets
+        .iter()
+        .chain(manifests.iter())
+        .filter_map(|path| project.stat(path).ok())
+        .fold(0u64, |total, stat| total.saturating_add(stat.size));
+    let planned_limit = config.max_total_bytes.min(INPUT_BYTES) as u64;
+    while let Some(path) = queue.pop_front() {
+        if visited.len() >= SOURCE_INPUT_FILES {
+            clipped = true;
+            break;
+        }
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        for config_path in manifests.iter().filter(|path| {
+            matches!(
+                path.rsplit('/').next(),
+                Some("tsconfig.json" | "jsconfig.json")
+            )
+        }) {
+            if !loaded_configs.insert(config_path.clone()) {
+                continue;
+            }
+            let Ok(stat) = project.stat(config_path) else {
+                clipped = true;
+                continue;
+            };
+            if stat.kind != FileKind::File
+                || stat.size > config.max_file_bytes.min(256 * 1024) as u64
+            {
+                clipped = true;
+                continue;
+            }
+            let Ok(text) = project.read_file(config_path) else {
+                clipped = true;
+                continue;
+            };
+            if text.len() > config.max_file_bytes.min(256 * 1024)
+                || bytes.saturating_add(text.len()) > INPUT_BYTES
+            {
+                clipped = true;
+                continue;
+            }
+            bytes += text.len();
+            configs.push((config_path.clone(), text));
+        }
+        let Ok(stat) = project.stat(&path) else {
+            continue;
+        };
+        if stat.kind != FileKind::File
+            || stat.size > config.max_file_bytes as u64
+            || bytes.saturating_add(stat.size as usize) > INPUT_BYTES
+        {
+            clipped = true;
+            continue;
+        }
+        let Ok(text) = project.read_file(&path) else {
+            continue;
+        };
+        if text.len() > config.max_file_bytes || bytes.saturating_add(text.len()) > INPUT_BYTES {
+            clipped = true;
+            continue;
+        }
+        bytes += text.len();
+        for request in analysis::source_dependencies(&path, &text) {
+            let Some(dependency) = analysis::resolve_source_path(
+                &request.resolution_path,
+                &request.specifier,
+                &known,
+                &configs,
+            ) else {
+                continue;
+            };
+            if excluded(&dependency, config)
+                || !is_source_path(&dependency)
+                || targets.contains(&dependency)
+                || imported.contains(&dependency)
+            {
+                continue;
+            }
+            if imported.len() >= limit {
+                clipped = true;
+                break;
+            }
+            let Ok(stat) = project.stat(&dependency) else {
+                continue;
+            };
+            if stat.kind != FileKind::File || stat.size > config.max_file_bytes as u64 {
+                clipped = true;
+                continue;
+            }
+            let Some(dependency_manifests) = neighbor_manifests(project, config, &dependency)?
+            else {
+                clipped = true;
+                continue;
+            };
+            let additional: Vec<_> = dependency_manifests
+                .difference(manifests)
+                .cloned()
+                .collect();
+            if manifests.len().saturating_add(additional.len()) > MANIFEST_INPUT_FILES {
+                clipped = true;
+                continue;
+            }
+            let mut additional_bytes = stat.size;
+            let mut available = true;
+            for manifest in &additional {
+                let Ok(stat) = project.stat(manifest) else {
+                    available = false;
+                    break;
+                };
+                if stat.kind != FileKind::File || stat.size > config.max_file_bytes as u64 {
+                    available = false;
+                    break;
+                }
+                additional_bytes = additional_bytes.saturating_add(stat.size);
+            }
+            if !available || planned_bytes.saturating_add(additional_bytes) > planned_limit {
+                clipped = true;
+                continue;
+            }
+            planned_bytes = planned_bytes.saturating_add(additional_bytes);
+            manifests.extend(additional);
+            imported.insert(dependency.clone());
+            queue.push_back(dependency);
+        }
+    }
+    Ok((imported, clipped))
 }
 
 fn collect_inputs(
@@ -588,14 +814,18 @@ fn collect_inputs(
     task: &host::Task,
 ) -> Result<(ProjectInput, Vec<String>)> {
     let config = effective_config(&session.workspace.config.analysis);
-    let (contexts, manifests, clipped) =
-        context_paths(project, &session.workspace.config.analysis, targets)?;
+    let (contexts, manifests, clipped) = context_paths(
+        project,
+        &session.workspace.config.analysis,
+        targets,
+        &session.demand.known_paths(),
+    )?;
     let mut paths: Vec<_> = targets.iter().take(PAGE_FILES).cloned().collect();
-    paths.extend(manifests.into_iter().take(CARGO_INPUT_FILES));
+    paths.extend(manifests.into_iter().take(MANIFEST_INPUT_FILES));
     paths.extend(
         contexts
             .into_iter()
-            .take(RUST_INPUT_FILES.saturating_sub(targets.len())),
+            .take(SOURCE_INPUT_FILES.saturating_sub(targets.len())),
     );
     let mut seen = BTreeSet::new();
     paths.retain(|path| seen.insert(path.clone()));
@@ -656,10 +886,10 @@ fn collect_inputs(
             unsaved,
         });
     }
-    if !files.iter().any(|file| file.path.ends_with(".rs")) {
+    if !files.iter().any(|file| is_source_path(&file.path)) {
         return Err(BridgeError::new(
             "SOURCE_UNAVAILABLE",
-            "所选范围没有可读取的 Rust 源码",
+            "所选范围没有可读取的源码",
         ));
     }
     let discovered = session
@@ -675,7 +905,7 @@ fn collect_inputs(
         files_discovered: discovered,
         truncated: true,
         limitations: vec![
-            "on-demand-input: 只读取用户选择的有限源码及必要 Cargo/祖先入口，不代表完整项目解析。"
+            "on-demand-input: 只读取用户选择的有限源码及必要包清单、配置与祖先入口，不代表完整项目解析。"
                 .into(),
         ],
         ..Default::default()
@@ -856,7 +1086,7 @@ fn overview_targets(paths: &[String]) -> Vec<String> {
         let package = source.map_or_else(String::new, |at| parts[..at].join("/"));
         let partition = source
             .and_then(|at| parts.get(at + 1))
-            .filter(|part| !part.ends_with(".rs"))
+            .filter(|part| !is_source_path(part))
             .copied()
             .unwrap_or("")
             .to_string();
@@ -900,23 +1130,27 @@ impl AtlasBridge {
         }
         let mut paths = BTreeSet::new();
         let mut warnings = Vec::new();
-        let found = project.find_files("**/*.rs", (CATALOG_FILES + 1) as u32)?;
-        if found.len() > CATALOG_FILES {
+        let mut listing_clipped = false;
+        for glob in language::SOURCE_GLOBS {
+            let found = project.find_files(glob, (CATALOG_FILES + 1) as u32)?;
+            listing_clipped |= found.len() > CATALOG_FILES;
+            for path in found {
+                if let Some(path) = relative_path(&session.root, &path)
+                    && is_source_path(&path)
+                    && !excluded(&path, &session.workspace.config.analysis)
+                {
+                    paths.insert(path);
+                }
+            }
+        }
+        if listing_clipped || paths.len() > CATALOG_FILES {
             warnings.push(
                 "文件清单达到 10000 项；可直接从项目树选择尚未列出的目录或文件按需读取。".into(),
             );
         }
-        for path in found {
-            if let Some(path) = relative_path(&session.root, &path)
-                && path.ends_with(".rs")
-                && !excluded(&path, &session.workspace.config.analysis)
-            {
-                paths.insert(path);
-            }
-        }
         for editor in host::open_editors().unwrap_or_default() {
             if let Some(path) = relative_path(&session.root, &editor.path)
-                && path.ends_with(".rs")
+                && is_source_path(&path)
                 && !excluded(&path, &session.workspace.config.analysis)
             {
                 paths.insert(path);
@@ -928,16 +1162,23 @@ impl AtlasBridge {
         .into_iter()
         .take(CATALOG_FILES)
         .collect();
-        let manifests: Vec<_> = project
-            .find_files("**/Cargo.toml", 129)?
-            .into_iter()
-            .filter_map(|path| relative_path(&session.root, &path))
-            .filter(|path| !excluded(path, &session.workspace.config.analysis))
-            .take(128)
-            .collect();
+        let mut manifest_paths = BTreeSet::new();
+        for name in language::MANIFEST_NAMES {
+            for path in project.find_files(&format!("**/{name}"), 129)? {
+                if let Some(path) = relative_path(&session.root, &path)
+                    && !excluded(&path, &session.workspace.config.analysis)
+                {
+                    manifest_paths.insert(path);
+                }
+            }
+        }
+        let manifests: Vec<_> = manifest_paths.into_iter().take(128).collect();
         session.demand = DemandState {
             initialized: true,
-            listing_hash: stable_id("demand-listing", &paths.join("\0")),
+            listing_hash: stable_id(
+                "demand-listing",
+                &format!("{}\0{}", paths.join("\0"), manifests.join("\0")),
+            ),
             paths,
             manifests,
             config_hash: fingerprint,
@@ -991,10 +1232,7 @@ impl AtlasBridge {
     ) -> Result<Value> {
         let selection = valid_selection(session, selection)?;
         if !selection.is_file() {
-            return Err(BridgeError::new(
-                "INVALID_SCOPE",
-                "请选择实际 Rust 源码文件",
-            ));
+            return Err(BridgeError::new("INVALID_SCOPE", "请选择实际源码文件"));
         }
         if !session.demand.initialized {
             self.refresh_demand(session, project, false)?;

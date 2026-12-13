@@ -487,7 +487,7 @@ fn analysis_usage_measures_only_the_current_fragment_and_clears_on_catalog_refre
         .unwrap();
     assert_eq!(caches.len(), 1);
     let cached: Value = serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-    assert_eq!(cached["version"], 2);
+    assert_eq!(cached["version"], 3);
     let fragment = &cached["graph"];
     assert_eq!(fragment["snapshotId"], usage["snapshotId"]);
     assert_eq!(
@@ -562,7 +562,7 @@ fn discovered_inputs_include_read_lockfiles_and_correct_reused_fragment_counts()
         .map(|node| node["source"].clone())
         .collect();
 
-    // Reproduce a valid v2 fragment saved with the former Rust+manifest denominator.
+    // Reproduce a current fragment saved with the former Rust+manifest denominator.
     let project = host.invocation().project().unwrap();
     let caches = project
         .find_files(".atlas/cache/demand-*.json", 20)
@@ -644,7 +644,7 @@ fn legacy_demand_cache_version_is_reparsed_without_reusing_old_dependency_graphs
         reparsed["graph"]["snapshotId"]
     );
     let replaced: Value = serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-    assert_eq!(replaced["version"], 2);
+    assert_eq!(replaced["version"], 3);
     let cached = success(
         &mut plugin,
         &host,

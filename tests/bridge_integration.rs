@@ -2397,7 +2397,7 @@ fn current_scope_command_reserves_directory_beyond_global_budget_and_rejects_emp
     assert!(empty["warnings"].as_array().unwrap().iter().any(|warning| {
         warning
             .as_str()
-            .is_some_and(|text| text.contains("没有可读取的 Rust 文件"))
+            .is_some_and(|text| text.contains("没有可读取的源码"))
     }));
     assert!(empty["pendingFileFocus"].is_null());
 }
@@ -3789,7 +3789,9 @@ fn budget_discovery_exclusions_and_empty_scope_do_not_invent_evidence() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|line| line.as_str().unwrap().starts_with("discovery-page-limit:"))
+            .any(|line| line.as_str().unwrap().starts_with("discovery-page-limit:")),
+        "coverage: {}",
+        partial["graph"]["coverage"]
     );
     assert!(
         partial["graph"]["coverage"]["budgetExceeded"]

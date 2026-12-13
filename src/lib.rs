@@ -1,7 +1,8 @@
-//! Code Atlas：版本绑定的 Rust 源码阅读工作区。
+//! Code Atlas：版本绑定的多语言源码阅读工作区。
 pub mod ai;
 pub mod analysis;
 pub mod bridge;
+pub mod language;
 pub mod model;
 pub mod notes;
 pub mod store;

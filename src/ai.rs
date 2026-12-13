@@ -226,11 +226,11 @@ pub fn request_context(graph: &Graph, request: &AiRequest) -> Result<Value, Stri
         return Err("SOURCE_UNAVAILABLE: 请求没有可验证的源码锚点".into());
     }
     let ids: BTreeSet<_> = nodes.iter().map(|n| n.id.as_str()).collect();
-    // 每对相邻来源先留一条实际 calls 证据，避免大量 contains 或重复调用占满预算。
-    // 候选仍按候选传递；无 calls 边时不把手动阅读顺序伪装为调用关系。
+    // 每对相邻来源先留一条实际调用或组件使用证据，避免结构边占满预算。
+    // calls 与 renders 保留原类型；静态组件使用不能表述为已确认的运行时调用。
     let mut route_edges: BTreeMap<usize, &GraphEdge> = BTreeMap::new();
     for edge in &graph.edges {
-        if edge.kind != "calls" {
+        if !matches!(edge.kind.as_str(), "calls" | "renders") {
             continue;
         }
         let (Some(&from), Some(&to)) = (

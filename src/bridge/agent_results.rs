@@ -109,19 +109,19 @@ impl AtlasBridge {
         // 只有之前已经由用户发起且仍等待 IDE Agent 回执的请求，
         // 才允许在重载后恢复“那一份源码”的验证图；ready 本身仍只列目录。
         // 多文件/多范围来源不能偷偷变成全项目扫描，保持待接收并提示用户核对。
-        if session.dirty || session.graph.is_none() {
-            if let Err(error) = self.refresh(session, project) {
-                for ((root, _), receiver) in &mut self.host_receivers {
-                    if root == &session.root && !receiver.paused {
-                        receiver.paused = true;
-                        receiver.message =
-                            Some("源码同步失败；请重新分析后检查结果，或保留回复稍后接收。".into());
-                    }
+        if (session.dirty || session.graph.is_none())
+            && let Err(error) = self.refresh(session, project)
+        {
+            for ((root, _), receiver) in &mut self.host_receivers {
+                if root == &session.root && !receiver.paused {
+                    receiver.paused = true;
+                    receiver.message =
+                        Some("源码同步失败；请重新分析后检查结果，或保留回复稍后接收。".into());
                 }
-                host::cancel_schedule(&ai::host_result_timer(&session.workspace.config.project_id));
-                let _ = self.post(None, "state", self.state(session));
-                return Err(error);
             }
+            host::cancel_schedule(&ai::host_result_timer(&session.workspace.config.project_id));
+            let _ = self.post(None, "state", self.state(session));
+            return Err(error);
         }
         let pending: Vec<_> = session
             .workspace

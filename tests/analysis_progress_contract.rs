@@ -723,7 +723,7 @@ fn directory_budget_rejects_new_batch_without_evicting_committed_prefix() {
         assert!(completed < 48);
     };
     assert!(
-        completed >= 16 && completed < 48,
+        (16..48).contains(&completed),
         "fixture must accept a real prefix before the aggregate limit"
     );
     assert_eq!(done["analysisTask"]["status"], "cancelled");

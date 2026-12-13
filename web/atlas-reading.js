@@ -1,5 +1,5 @@
 /**
- * 代码阅读向导的纯函数。路线只消费分析图中已记录的 calls 关系：
+ * 代码阅读向导的纯函数。路线只消费分析图中已记录的 calls / renders 关系：
  * contains 仅用于找到文件/模块里的候选符号，不能作为调用路径的一步。
  * 推荐用于组织源码阅读，不代表真实运行轨迹、分支顺序或完整业务流程。
  */
@@ -8,7 +8,10 @@ const text = value => typeof value === "string" ? value : "";
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const limitNumber = (value, fallback, min, max) =>
   Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
-const callable = node => ["function", "method", "macro"].includes(node?.kind);
+const callable = node => ["function", "method", "macro", "component"].includes(node?.kind);
+// JSX / Vue 模板中的组件使用是有向阅读关系，保留 renders 身份，不改写成函数调用。
+export const isReadingRelation = edge => ["calls", "renders"].includes(edge?.kind);
+export const readingEdgeLabel = edge => edge?.kind === "renders" ? "组件渲染" : "调用";
 const nodeLabel = node => text(node?.qualifiedName) || text(node?.name) || text(node?.id);
 const packageId = node => text(node?.packageId) || text(node?.source?.package?.id);
 const filePath = node => text(node?.source?.path).replaceAll("\\", "/");
@@ -28,7 +31,7 @@ function callIndex(graph, sortAdjacency = true) {
   for (const edge of list(graph?.edges)) {
     if (!edge || !nodes.has(edge.from) || !nodes.has(edge.to)) continue;
     if (edge.kind === "contains") { add(children, edge.from, edge.to); continue; }
-    if (edge.kind !== "calls" || !text(edge.id)) continue;
+    if (!isReadingRelation(edge) || !text(edge.id)) continue;
     edges.set(edge.id, edge);
     add(forward, edge.from, { id: edge.to, edge });
     add(reverse, edge.to, { id: edge.from, edge });
@@ -144,8 +147,11 @@ function routeId(kind, nodeIds) {
 function makeRoute(index, graph, kind, path, detail, walked, scopeId, seedId) {
   const edges = path.edgeIds.map(id => index.edges.get(id)).filter(Boolean);
   const candidate = edges.some(edge => edge.confidence !== "confirmed");
+  const hasRenders = edges.some(edge => edge.kind === "renders");
   const warnings = [];
-  if (candidate) warnings.push("包含静态调用候选，具体分派与分支条件需要结合源码核对。");
+  if (candidate) warnings.push(hasRenders ? "包含静态调用或组件渲染候选，目标和条件需要结合源码核对。" :
+    "包含静态调用候选，具体分派与分支条件需要结合源码核对。");
+  if (hasRenders) warnings.push("组件渲染关系来自 JSX 或模板中的使用，不能据此推断运行时的渲染顺序。");
   if (edges.some(edge => list(edge.conditions).includes("target-scope=external-package")))
     warnings.push("外部关系仅定位到包边界，具体目标符号尚未解析。");
   if (edges.some(edge => list(edge.conditions).length > 0))
@@ -153,13 +159,14 @@ function makeRoute(index, graph, kind, path, detail, walked, scopeId, seedId) {
   if (incompleteCoverage(graph)) warnings.push("当前分析图未完整覆盖项目，未显示的路径仍可能存在。");
   if (walked?.truncated) warnings.push("已达到阅读搜索范围，仅展示范围内找到的路线。");
   if (detail.heuristic) warnings.push("路线分类依据符号或文件命名线索，请结合源码确认。");
-  return { id: routeId(kind, path.nodeIds), kind, title: detail.title, description: detail.description,
+  const describe = value => hasRenders ? value.replaceAll("函数", "符号").replaceAll("调用", "调用或渲染") : value;
+  return { id: routeId(kind, path.nodeIds), kind, title: describe(detail.title), description: describe(detail.description),
     nodeIds: path.nodeIds, edgeIds: path.edgeIds, seedId, scopeId,
     confidence: candidate ? "candidate" : "confirmed", heuristic: Boolean(detail.heuristic),
     warnings, truncated: Boolean(walked?.truncated || incompleteCoverage(graph)) };
 }
 
-/** 自定义路线严格按 start -> end 的 calls 方向查找，不混入包含、引用或依赖关系。 */
+/** 自定义路线严格按 start -> end 的 calls / renders 方向查找，不混入包含、引用或依赖关系。 */
 export function findReadingRoute(graph, startId, endId, options = {}) {
   const index = useIndex(graph, options);
   if (!index.nodes.has(startId) || !index.nodes.has(endId)) return null;
@@ -235,7 +242,7 @@ function recommendationsFrom(index, graph, seedId, scopeId, options) {
   return routes;
 }
 
-/** 文件/模块只用来选择真实函数种子；交付的每条路线依然全部由 calls 边连接。 */
+/** 文件/模块只用来选择真实函数或组件种子；路线仅由 calls / renders 边连接。 */
 export function recommendReadingRoutes(graph, startId, options = {}) {
   const index = useIndex(graph, options), start = index.nodes.get(startId);
   if (!start) return [];
@@ -285,13 +292,18 @@ export function describeReadingStep(graph, pathOrRoute, position, options = {}) 
   const outgoingEdge = stepEdge(index, route, node.id, nextNode?.id, position);
   const warnings = [];
   if (position > 0 && !incomingEdge || position < path.length - 1 && !outgoingEdge)
-    warnings.push("相邻步骤在当前快照中没有可核对的有向调用关系，请重新选择路线。");
+    warnings.push("相邻步骤在当前快照中没有可核对的有向调用或渲染关系，请重新选择路线。");
   if ([incomingEdge, outgoingEdge].some(edge => edge && edge.confidence !== "confirmed"))
-    warnings.push("相邻调用关系包含静态候选，请核对实际分派与分支条件。");
+    warnings.push("相邻源码关系包含静态候选，请核对实际目标与分支条件。");
   if (node.external && node.kind === "package") warnings.push("当前步骤是外部包边界，尚未定位具体源码符号。");
-  const questions = ["这个符号负责什么？输入、返回值和错误如何处理？"];
-  if (previousNode) questions.push("上一步在什么条件下调用这里，传入哪些关键数据？");
-  if (nextNode) questions.push("当前步骤怎样把参数或结果传给下一步？");
+  const questions = [node.kind === "component" ? "这个组件负责什么？props、状态和事件怎样影响显示内容？" :
+    "这个符号负责什么？输入、返回值和错误如何处理？"];
+  if (previousNode) questions.push(incomingEdge?.kind === "renders" ?
+    "上一步在什么条件下使用这个组件，传入哪些 props？" : "上一步在什么条件下调用这里，传入哪些关键数据？");
+  if (nextNode) questions.push(outgoingEdge?.kind === "renders" ?
+    "当前组件怎样组合下一组件，向下传递哪些 props 或回调？" : "当前步骤怎样把参数或结果传给下一步？");
+  if ([incomingEdge, outgoingEdge].some(edge => edge?.kind === "renders"))
+    warnings.push("组件渲染关系表示 JSX 或模板中的使用，不是已经发生的运行时渲染。");
   if (node.conditions?.length) questions.push("条件编译或其它限制是否影响这段源码？");
   const line = node.source?.range?.start?.line;
   return { node, index: position, total: path.length, title: nodeLabel(node),

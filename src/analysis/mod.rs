@@ -1,11 +1,14 @@
-//! 有界、确定性的 Rust 纯分析入口，不读取磁盘，也不执行 Cargo。
+//! 有界、确定性的多语言纯分析入口，不读取磁盘，也不执行项目代码。
 //!
 //! 源码关系只提供语法候选；结构归属与 Cargo metadata 的依赖解析才标为已确认。
 mod cargo;
 mod rust;
 pub(crate) mod schedule;
+mod script;
 mod source;
+mod web;
 
+use crate::language::{is_analysis_input, is_script_path, is_source_path, project_language};
 use crate::model::*;
 use source::{SourceFile, absolute_path, excluded, relative_path};
 use std::{
@@ -30,14 +33,15 @@ pub fn analyze(input: &ProjectInput) -> Result<Graph, String> {
 /// 按当前文件优先安排图预算，源码身份仍由原来的 Cargo/module 上下文确定。
 pub fn analyze_file(input: &ProjectInput, relative: &str) -> Result<Graph, String> {
     let path = relative_path(relative)
-        .filter(|path| path.ends_with(".rs"))
+        .filter(|path| is_source_path(path))
         .ok_or_else(|| {
-            "invalid-input: file analysis requires a project-relative Rust source path".to_owned()
+            "invalid-input: file analysis requires a supported project-relative source path"
+                .to_owned()
         })?;
     analyze_inner(input, None, Some(Focus::File(&path)), CargoGraphMode::Full)
 }
 
-/// 优先分析目录内已准入的 Rust 源码；空路径代表项目根，超限时保留有界部分。
+/// 优先分析目录内已准入的受支持源码；空路径代表项目根，超限时保留有界部分。
 pub fn analyze_directory(input: &ProjectInput, relative: &str) -> Result<Graph, String> {
     let path = if relative.is_empty() {
         String::new()
@@ -57,9 +61,10 @@ pub fn analyze_directory(input: &ProjectInput, relative: &str) -> Result<Graph, 
 /// 按需文件图保留真实锁文件身份，但不展开外部包的传递依赖闭包。
 pub fn analyze_demand_file(input: &ProjectInput, relative: &str) -> Result<Graph, String> {
     let path = relative_path(relative)
-        .filter(|path| path.ends_with(".rs"))
+        .filter(|path| is_source_path(path))
         .ok_or_else(|| {
-            "invalid-input: file analysis requires a project-relative Rust source path".to_owned()
+            "invalid-input: file analysis requires a supported project-relative source path"
+                .to_owned()
         })?;
     analyze_inner(
         input,
@@ -102,7 +107,7 @@ impl Focus<'_> {
         match self {
             Self::File(selected) => path == selected,
             Self::Directory(directory) => {
-                path.ends_with(".rs")
+                is_source_path(path)
                     && (directory.is_empty() || path.starts_with(&format!("{directory}/")))
             }
         }
@@ -162,12 +167,15 @@ fn analyze_inner(
                 format!("file-focus-limit: requested file {path} was not supplied or is excluded")
             }
             Focus::Directory(path) => {
-                format!("scope-focus-empty: directory {path:?} has no supplied eligible Rust files")
+                format!(
+                    "scope-focus-empty: directory {path:?} has no supplied eligible source files"
+                )
             }
         });
     }
     coverage.files_discovered = coverage.files_discovered.max(eligible.len());
     let mut snapshot_parts = vec![
+        "atlas-multilanguage-oxc-0.162-v1".into(),
         input.root.clone(),
         input.project_id.clone(),
         config_json.clone(),
@@ -248,10 +256,27 @@ fn analyze_inner(
             files.insert(path, source);
         }
     }
+    // A requested scope must still exist after input admission. Dispatching by the admitted
+    // language alone could otherwise turn an oversized focus into a successful unrelated graph.
+    if let Some(selected) = focus
+        && !files.keys().any(|path| selected.contains(path))
+    {
+        let error = match selected {
+            Focus::File(path) => format!(
+                "file-focus-limit: requested file {path} exceeds the configured source input budget"
+            ),
+            Focus::Directory(path) => format!(
+                "scope-focus-limit: no source in directory {path:?} fits the configured input budget"
+            ),
+        };
+        return Err(budget_failure(error, &coverage));
+    }
     coverage.limitations.push(
         "syntax-only: calls, type references and trait implementations are candidates; no compiler type checking or dispatch resolution".into());
-    coverage.limitations.push(
-        "cfg-selection: cfg/cfg_attr and target/feature requirements are recorded but not evaluated; all supplied syntax branches may appear".into());
+    if files.keys().any(|path| path.ends_with(".rs")) {
+        coverage.limitations.push(
+            "cfg-selection: cfg/cfg_attr and target/feature requirements are recorded but not evaluated; all supplied syntax branches may appear".into());
+    }
     coverage.limitations.push(
         "input-scope: only caller-supplied files are visible; macro expansion, build-script output and generated files are not synthesized".into());
     let project_id = if input.project_id.is_empty() {
@@ -264,7 +289,7 @@ fn analyze_inner(
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .unwrap_or("Rust project")
+        .unwrap_or("Source project")
         .to_owned();
     let mut engine = Engine {
         input,
@@ -277,7 +302,7 @@ fn analyze_inner(
                 id: project_id,
                 root: input.root.clone(),
                 name,
-                language: "rust".into(),
+                language: project_language(files.keys().map(String::as_str)).into(),
             },
             config: input.config.clone(),
             coverage,
@@ -293,11 +318,36 @@ fn analyze_inner(
         excerpt_limited: Cell::new(false),
         config_id: stable_id("analysis-config", &config_json),
     };
-    let mut catalog = cargo::build_catalog(&mut engine)?;
-    if cargo_graph == CargoGraphMode::Demand {
+    let has_rust = engine.files.keys().any(|path| {
+        path.ends_with(".rs")
+            || matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))
+    });
+    let has_web = engine
+        .files
+        .keys()
+        .any(|path| is_source_path(path) && !path.ends_with(".rs"));
+    let web_first = focus.is_some_and(|selected| {
+        engine
+            .files
+            .keys()
+            .any(|path| !path.ends_with(".rs") && selected.contains(path))
+    });
+    let mut catalog = if has_rust {
+        cargo::build_catalog(&mut engine)?
+    } else {
+        cargo::Catalog::default()
+    };
+    if has_rust && cargo_graph == CargoGraphMode::Demand {
         cargo::restrict_to_input_dependencies(&mut engine, &mut catalog);
     }
+    let requested_focus = focus;
     let focus = focus
+        .filter(|selected| {
+            engine
+                .files
+                .keys()
+                .any(|path| path.ends_with(".rs") && selected.contains(path))
+        })
         .map(|focus| match focus {
             Focus::File(path) => rust::plan_scope(&mut engine, &catalog, path, true),
             Focus::Directory(path) => rust::plan_scope(&mut engine, &catalog, path, false),
@@ -310,7 +360,7 @@ fn analyze_inner(
             name: engine.graph.project.name.clone(),
             qualified_name: engine.graph.project.name.clone(),
             kind: "project".into(),
-            summary: "已提供文件的 Rust 结构；语法关系尚未经类型解析".into(),
+            summary: "已提供源码的静态结构；语法关系尚未经类型或运行时解析".into(),
             ..Default::default()
         };
         engine.add_node(node);
@@ -320,8 +370,21 @@ fn analyze_inner(
             engine.add_package(record);
         }
     }
-    let focus = rust::analyze_sources(&mut engine, &catalog, focus)
-        .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    let mut web_protection = script::ScriptAnalysis::default();
+    if has_web && web_first {
+        web_protection = analyze_web_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    let focus = if has_rust {
+        rust::analyze_sources(&mut engine, &catalog, focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?
+    } else {
+        None
+    };
+    if has_web && !web_first {
+        web_protection = analyze_web_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
     // 代码阅读优先：结构与源码调用先获得预算，Cargo 声明/锁依赖最后补入。
     for dependency in &catalog.dependencies {
         engine.add_edge(GraphEdge {
@@ -353,12 +416,15 @@ fn analyze_inner(
                 }),
         });
     }
-    engine.graph.packages = catalog
-        .packages
-        .iter()
-        .filter(|p| engine.node_ids.contains(&package_node_id(&p.identity.id)))
-        .map(|p| p.identity.clone())
-        .collect();
+    engine.graph.packages.extend(
+        catalog
+            .packages
+            .iter()
+            .filter(|p| engine.node_ids.contains(&package_node_id(&p.identity.id)))
+            .map(|p| p.identity.clone()),
+    );
+    engine.graph.packages.sort_by(|a, b| a.id.cmp(&b.id));
+    engine.graph.packages.dedup_by(|a, b| a.id == b.id);
     engine.graph.coverage.files_analyzed = engine.analyzed.len();
     if engine.excerpt_limited.get() {
         engine.limitation("preview-text-limit: UTF-8-safe source previews are at most 2048 bytes on nodes and 256 bytes on relationships; complete ranges and whole-file hashes are retained; signatures/docs also have bounded previews");
@@ -366,9 +432,11 @@ fn analyze_inner(
     let mut protected_nodes = focus
         .as_ref()
         .map_or_else(BTreeSet::new, |plan| plan.protected_nodes.clone());
-    let protected_edges = focus
+    let mut protected_edges = focus
         .as_ref()
         .map_or_else(BTreeSet::new, |plan| plan.protected_edges.clone());
+    protected_nodes.extend(web_protection.protected_nodes);
+    protected_edges.extend(web_protection.protected_edges);
     for edge in &engine.graph.edges {
         if protected_edges.contains(&edge.id) {
             protected_nodes.insert(edge.from.clone());
@@ -384,6 +452,12 @@ fn analyze_inner(
     .map_err(|error| {
         if let Some(plan) = &focus {
             format!("{}: {error}", plan.limit_code())
+        } else if let Some(selected) = requested_focus {
+            let code = match selected {
+                Focus::File(_) => "file-focus-limit",
+                Focus::Directory(_) => "scope-focus-limit",
+            };
+            format!("{code}: {error}")
         } else {
             error
         }
@@ -396,6 +470,61 @@ fn analyze_inner(
     engine.graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
     engine.graph.packages.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(engine.graph)
+}
+
+fn analyze_web_sources(
+    engine: &mut Engine<'_>,
+    focus: Option<Focus<'_>>,
+) -> Result<script::ScriptAnalysis, String> {
+    let mut protection = script::analyze_sources(engine, focus)?;
+    let web = web::analyze_sources(engine, focus)?;
+    protection.protected_nodes.extend(web.protected_nodes);
+    protection.protected_edges.extend(web.protected_edges);
+    Ok(protection)
+}
+
+/// Preserve syntax origin when a container includes both scripts and styles with the same import.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SourceDependency {
+    pub specifier: String,
+    pub resolution_path: String,
+}
+
+/// Literal dependencies only; callers still enforce file/byte budgets and project containment.
+pub(crate) fn source_dependencies(path: &str, text: &str) -> Vec<SourceDependency> {
+    let mut dependencies =
+        if is_script_path(path) || crate::language::is_script_container_path(path) {
+            script::module_specifiers(path, text)
+                .into_iter()
+                .map(|specifier| SourceDependency {
+                    specifier,
+                    resolution_path: path.into(),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+    if crate::language::is_markup_path(path) || crate::language::is_style_path(path) {
+        dependencies.extend(web::dependencies(path, text));
+    }
+    dependencies.sort();
+    dependencies.dedup();
+    dependencies.truncate(128);
+    dependencies
+}
+
+pub(crate) fn resolve_source_path(
+    importer: &str,
+    specifier: &str,
+    known: &BTreeSet<String>,
+    configs: &[(String, String)],
+) -> Option<String> {
+    if is_script_path(importer) || crate::language::is_script_container_path(importer) {
+        return script::resolve_module_path(importer, specifier, known, configs)
+            .or_else(|| web::resolve_asset_path(importer, specifier, known));
+    }
+    web::resolve_asset_path(importer, specifier, known)
+        .or_else(|| script::resolve_module_path(importer, specifier, known, configs))
 }
 
 fn budget_failure(error: String, coverage: &Coverage) -> String {
@@ -419,7 +548,7 @@ fn budget_failure(error: String, coverage: &Coverage) -> String {
 }
 
 fn is_source_input(path: &str) -> bool {
-    path.ends_with(".rs") || matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))
+    is_analysis_input(path)
 }
 
 pub(super) fn package_node_id(package_id: &str) -> String {
@@ -669,6 +798,19 @@ fn bound_graph(
     protected_edges: &BTreeSet<String>,
     focus: Option<&rust::FocusPlan>,
 ) -> Result<(), String> {
+    // Configuration anchors are cache provenance, including after fragment merges.
+    // Keeping their hashes is required to reject relationships from an older alias configuration.
+    let protected_nodes: BTreeSet<String> = protected_nodes
+        .iter()
+        .cloned()
+        .chain(
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind == "configuration")
+                .map(|node| node.id.clone()),
+        )
+        .collect();
     for messages in [&mut graph.coverage.errors, &mut graph.coverage.limitations] {
         let omitted = messages.len().saturating_sub(256);
         messages.truncate(256);

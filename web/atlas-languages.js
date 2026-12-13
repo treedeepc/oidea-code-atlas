@@ -1,10 +1,11 @@
 // 仅统计分析图中实际存在的源码文件，不用包名或节点数推测语言。
 const extensions = new Map(Object.entries({
-  rs: 'Rust', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', ts: 'TypeScript', tsx: 'TypeScript',
-  js: 'JavaScript', jsx: 'JavaScript', py: 'Python', go: 'Go', c: 'C', h: 'C',
+  rs: 'Rust', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', ts: 'TypeScript', tsx: 'TypeScript', mts: 'TypeScript', cts: 'TypeScript',
+  js: 'JavaScript', jsx: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', py: 'Python', go: 'Go', c: 'C', h: 'C',
   cc: 'C++', cpp: 'C++', cxx: 'C++', hpp: 'C++', cs: 'C#', swift: 'Swift',
   rb: 'Ruby', php: 'PHP', dart: 'Dart', vue: 'Vue', svelte: 'Svelte',
-  html: 'HTML', css: 'CSS', scss: 'SCSS', sql: 'SQL', sh: 'Shell', lua: 'Lua'
+  html: 'HTML', htm: 'HTML', css: 'CSS', scss: 'Sass', sass: 'Sass', less: 'Less',
+  styl: 'Stylus', stylus: 'Stylus', sql: 'SQL', sh: 'Shell', lua: 'Lua'
 }));
 export function projectLanguages(graph) {
   const seen = new Set(), counts = new Map();

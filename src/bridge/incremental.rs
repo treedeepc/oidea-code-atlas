@@ -133,7 +133,10 @@ pub(super) struct AnalysisProgress {
 pub(super) fn config_hash(config: &AnalysisConfig) -> String {
     stable_id(
         "atlas-analysis-config",
-        &serde_json::to_string(config).unwrap_or_default(),
+        &format!(
+            "multilanguage-inputs-v1\0{}",
+            serde_json::to_string(config).unwrap_or_default()
+        ),
     )
 }
 
@@ -204,10 +207,6 @@ pub(super) fn resume_notice(task: Option<&AnalysisTask>) -> Option<Value> {
     }
     Some(json!({"completed":result.completed,"total":result.total,
         "unread":result.total - result.completed,"reason":task.reason}))
-}
-
-pub(super) fn discard_progress(project: &Project) -> Result<()> {
-    save_progress(&HostFiles { project }, None)
 }
 
 fn save_progress(files: &HostFiles<'_>, progress: Option<&AnalysisProgress>) -> Result<()> {
@@ -310,7 +309,8 @@ pub(super) fn stitch_cross_batch_calls(graph: &mut Graph, fresh_ids: &BTreeSet<S
         let Some(anchor) = caller.source.as_ref() else {
             continue;
         };
-        if anchor.excerpt.len() > 2048 || anchor.excerpt.is_empty() {
+        if !anchor.path.ends_with(".rs") || anchor.excerpt.len() > 2048 || anchor.excerpt.is_empty()
+        {
             continue;
         }
         let mut calls = Calls(Vec::new());
@@ -425,7 +425,7 @@ fn compact_full_graph(graph: &mut Graph) -> Result<()> {
         graph.nodes.retain(|node| {
             matches!(
                 node.kind.as_str(),
-                "project" | "package" | "target" | "module" | "file"
+                "project" | "package" | "target" | "module" | "file" | "configuration"
             )
         });
         let ids: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
@@ -523,6 +523,14 @@ fn add_fragment(
             );
         }
     }
+    piece.project.language = language::project_language(
+        piece
+            .nodes
+            .iter()
+            .filter_map(|node| node.source.as_ref())
+            .map(|source| source.path.as_str()),
+    )
+    .into();
     // 模块入口会在每批重读，覆盖数只统计唯一物理源码文件。
     let unique_files: BTreeSet<_> = piece
         .nodes
@@ -784,7 +792,15 @@ fn merge_scope_fragment(
             .limitations
             .extend(prefix.coverage.limitations.iter().cloned());
     }
-    // 全局覆盖与实际输入预算共用已提交 ledger；Rust 目标进度另存于任务 result。
+    piece.project.language = language::project_language(
+        piece
+            .nodes
+            .iter()
+            .filter_map(|node| node.source.as_ref())
+            .map(|source| source.path.as_str()),
+    )
+    .into();
+    // 全局覆盖与实际输入预算共用已提交 ledger；源码目标进度另存于任务 result。
     // Cargo.toml / Cargo.lock 即使不产生 file 节点，也是真实读取并参与解析的输入。
     piece.coverage.files_analyzed = input_files;
     piece.coverage.truncated = true;
@@ -936,14 +952,31 @@ impl AtlasBridge {
         // 崩溃或进程回收期间文件可能变化。只在用户明确续扫时核验已提交前缀的
         // 文件内容哈希；丢弃旧图会破坏笔记锚点，静默继续会拼接两个不同版本的源码。
         // 逐个读取+哈希，不把历史源码一并装入 256 MiB 的 Wasm 内存。
-        let mut checked = BTreeMap::<String, String>::new();
-        for node in &staging.nodes {
-            if node.external || node.kind != "file" {
-                continue;
-            }
-            let Some(source) = node.source.as_ref() else {
-                continue;
-            };
+        if staging
+            .coverage
+            .limitations
+            .iter()
+            .any(|line| line.starts_with("configuration-anchor-limit:"))
+        {
+            return Err(BridgeError::new(
+                "ANALYSIS_CHECKPOINT",
+                "阶段图未保留完整配置来源凭据，请重新分析",
+            ));
+        }
+        let open: BTreeSet<_> = host::open_editors()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|editor| relative_path(&session.root, &editor.path))
+            .collect();
+        let mut checked = BTreeMap::<String, (String, bool)>::new();
+        // 配置/包清单同样改变符号身份与依赖解析，恢复时与源码一起逐文件核验。
+        for source in staging
+            .nodes
+            .iter()
+            .filter(|node| !node.external)
+            .filter_map(|node| node.source.as_ref())
+            .chain(staging.edges.iter().filter_map(|edge| edge.source.as_ref()))
+        {
             if source.project_id != progress.project_id
                 || !source_file(&source.path)
                 || excluded(&source.path, &session.workspace.config.analysis)
@@ -953,8 +986,8 @@ impl AtlasBridge {
                     "阶段图包含不匹配的来源身份或已排除文件，请重新分析",
                 ));
             }
-            if let Some(hash) = checked.get(&source.path) {
-                if hash != &source.content_hash {
+            if let Some((hash, unsaved)) = checked.get(&source.path) {
+                if hash != &source.content_hash || *unsaved != source.unsaved {
                     return Err(BridgeError::new(
                         "ANALYSIS_CHECKPOINT",
                         "同一文件的阶段来源哈希不一致，请重新分析",
@@ -968,15 +1001,23 @@ impl AtlasBridge {
                     "之前分析过的文件已无法读取，请重新分析",
                 )
             })?;
+            let unsaved = open.contains(&source.path)
+                && project.read_bytes(&source.path).map_or(true, |bytes| {
+                    String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}') != text
+                });
             if text.len() > session.workspace.config.analysis.max_file_bytes
                 || content_hash(&text) != source.content_hash
+                || unsaved != source.unsaved
             {
                 return Err(BridgeError::new(
                     "ANALYSIS_CHECKPOINT",
                     "已读取源码在暂停期间发生变化，不能把旧结果并入新批次；请选择重新分析",
                 ));
             }
-            checked.insert(source.path.clone(), source.content_hash.clone());
+            checked.insert(
+                source.path.clone(),
+                (source.content_hash.clone(), source.unsaved),
+            );
         }
         let task = AnalysisTask {
             id: stable_id(
@@ -1249,7 +1290,7 @@ impl AtlasBridge {
                 "分析配置已变化，不能继续旧任务",
             ));
         }
-        let task = host::begin_task("Atlas：分析 Rust 源码", true);
+        let task = host::begin_task("Atlas：分析项目源码", true);
         let (input, warnings, discovered, page) = collect_project(
             project,
             &session.root,
@@ -1267,7 +1308,7 @@ impl AtlasBridge {
         if page.total == 0 || progress.cursor >= page.total {
             return Err(BridgeError::new(
                 "ANALYSIS_EMPTY",
-                "本次扫描没有可分析的 Rust 源文件",
+                "本次扫描没有可分析的源码文件",
             ));
         }
         progress.listing_hash = page.signature;
@@ -1439,7 +1480,7 @@ impl AtlasBridge {
                 .demand
                 .known_paths()
                 .iter()
-                .any(|path| path.ends_with(".rs") && selection.contains_path(path))
+                .any(|path| is_source_path(path) && selection.contains_path(path))
         {
             // 根目录通常仅有 src 等子目录；“解析当前”应完成本层而不是报“无源码”。
             if let Some(graph) = session.graph.as_mut() {
@@ -1451,7 +1492,7 @@ impl AtlasBridge {
             }
             let mut state = self.state(session);
             state["message"] =
-                json!("当前层没有直接 Rust 源文件；子目录已列出，可继续右键「解析当前」。");
+                json!("当前层没有直接源码文件；子目录已列出，可继续右键「解析当前」。");
             return Ok(state);
         }
         let task = AnalysisTask {
@@ -1488,10 +1529,9 @@ impl AtlasBridge {
                 .graph
                 .as_ref()
                 .is_some_and(|graph| graph.nodes.iter().any(|node| node.source.is_some()))
+            && let Some(cached) = demand::reusable_cache(project, session)
         {
-            if let Some(cached) = demand::reusable_cache(project, session) {
-                session.graph = Some(demand::attach_catalog(cached, session));
-            }
+            session.graph = Some(demand::attach_catalog(cached, session));
         }
         save_progress(&files, Some(&progress))?;
         save_task(&files, &progress.project_id, &task)?;
@@ -1526,18 +1566,15 @@ impl AtlasBridge {
         session.progress = None;
         session.staging_graph = None;
         session.scope_analysis = None;
-        if status == "completed" {
-            if let Some(scope) = session
+        if status == "completed"
+            && let Some(scope) = session
                 .analysis_task
                 .as_ref()
                 .and_then(|task| task.scope.as_ref())
-            {
-                if scope.kind == "layer" {
-                    if let Some(graph) = session.graph.as_mut() {
-                        demand::mark_layer_complete(graph, &scope.path);
-                    }
-                }
-            }
+            && scope.kind == "layer"
+            && let Some(graph) = session.graph.as_mut()
+        {
+            demand::mark_layer_complete(graph, &scope.path);
         }
         session.analysis_mode = "scope".into();
         session.dirty = false;
@@ -1557,14 +1594,12 @@ impl AtlasBridge {
             .as_ref()
             .and_then(|task| task.result.as_ref())
             .is_some_and(|result| result.completed > 0)
+            && let Some(graph) = session.graph.as_ref()
+            && let Err(error) = AtlasStore::new(&files, &session.root).cache_graph(graph)
         {
-            if let Some(graph) = session.graph.as_ref() {
-                if let Err(error) = AtlasStore::new(&files, &session.root).cache_graph(graph) {
-                    session
-                        .warnings
-                        .push(format!("目录结果缓存未保存：{error}"));
-                }
-            }
+            session
+                .warnings
+                .push(format!("目录结果缓存未保存：{error}"));
         }
         if let Err(error) = save_progress(&files, None) {
             session
@@ -1681,7 +1716,7 @@ impl AtlasBridge {
                 project,
                 "completed",
                 Some("empty-directory"),
-                Some("所选目录没有符合当前配置的 Rust 源文件。"),
+                Some("所选目录没有符合当前配置的源码文件。"),
             );
         }
         if batch.targets.is_empty() {
@@ -1711,7 +1746,14 @@ impl AtlasBridge {
             .errors
             .iter()
             .filter(|message| {
-                message.starts_with("rust-parse:") || message.starts_with("cargo-parse:")
+                message.starts_with("rust-parse:")
+                    || message.starts_with("cargo-parse:")
+                    || message.starts_with("script-parse:")
+                    || message.starts_with("package-parse:")
+                    || message.starts_with("script-config-parse:")
+                    || message.starts_with("markup-parse:")
+                    || message.starts_with("style-parse:")
+                    || message.starts_with("web-parse:")
             })
             .take(3)
             .cloned()

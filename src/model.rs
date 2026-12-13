@@ -91,7 +91,8 @@ pub struct GraphNode {
     pub id: String,
     pub name: String,
     pub qualified_name: String,
-    /// project | package | target | module | file | struct | enum | union | trait | impl | function | method | constant | type | macro
+    /// project | package | target | module | file | configuration | struct | enum | union | trait | impl |
+    /// function | method | constant | type | macro | class | interface | component | element | selector | style-variable
     pub kind: String,
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -122,7 +123,8 @@ pub struct GraphEdge {
     pub id: String,
     pub from: String,
     pub to: String,
-    /// contains | declares-dependency | resolves-dependency | locks-dependency | calls | references | implements | uses-type
+    /// contains | declares-dependency | resolves-dependency | locks-dependency | calls | references |
+    /// implements | uses-type | imports | exports | extends | renders
     pub kind: String,
     /// confirmed 表示证据已确认；candidate 仅为候选，语法扫描不能假报已解析的动态调用。
     pub confidence: String,

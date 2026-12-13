@@ -98,11 +98,7 @@ pub fn make_request(
     for ((package, partition, _), mut files) in directories {
         files.make_contiguous().sort_by_key(|node| {
             let path = &node.source.as_ref().unwrap().path;
-            let file = path.rsplit('/').next().unwrap_or(path);
-            (
-                !matches!(file, "lib.rs" | "main.rs" | "mod.rs"),
-                path.clone(),
-            )
+            (!crate::language::is_entry_path(path), path.clone())
         });
         partitions
             .entry((package, partition))

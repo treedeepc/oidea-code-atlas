@@ -20,4 +20,26 @@ describe('Atlas 顶栏语言识别', () => {
     expect(result.tooltip).toContain('Go：1 个');
     expect(result.tooltip).toContain('Rust：1 个');
   });
+  test('模块扩展名与 React 文件归入真实语言，不把 React 重复计数', () => {
+    const result = projectLanguages({ nodes: [
+      file('src/main.mts'), file('src/main.cts'), file('src/types.d.ts'), file('src/App.TSX'),
+      file('src/index.mjs'), file('src/index.cjs'), file('src/Button.jsx'), file('src/utils.js'),
+      file('package.json'), file('src/App.TSX')
+    ] });
+    expect(result.caption).toBe('JavaScript · TypeScript');
+    expect(result.tooltip).toContain('JavaScript：4 个（50.0%）');
+    expect(result.tooltip).toContain('TypeScript：4 个（50.0%）');
+    expect(result.tooltip).not.toContain('React：');
+  });
+  test('Vue 与模板、样式语言按真实文件统计，同文件的嵌入脚本不重复计数', () => {
+    const result = projectLanguages({ nodes: [
+      file('src/App.vue'), file('index.html'), file('legacy.HTM'), file('style.css'),
+      file('theme.scss'), file('theme.sass'), file('theme.less'), file('theme.styl'), file('theme.stylus'),
+      { kind: 'component', source: { path: 'src/App.vue' } },
+      { kind: 'function', source: { path: 'src/App.vue' } },
+      { kind: 'selector', source: { path: 'style.css' } }
+    ] });
+    for (const language of ['Vue', 'CSS', 'Less']) expect(result.tooltip).toContain(language + '：1 个（11.1%）');
+    for (const language of ['HTML', 'Sass', 'Stylus']) expect(result.tooltip).toContain(language + '：2 个（22.2%）');
+  });
 });

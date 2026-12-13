@@ -1,6 +1,7 @@
 //! Atlas 与公开宿主 SDK 的边界：所有读写以调用窗口的项目为根。
 use crate::{
     ai, analysis,
+    language::{self, is_analysis_input, is_manifest_path, is_source_path},
     model::*,
     notes,
     store::{AtlasStore, Files},
@@ -24,7 +25,6 @@ const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_EXTERNAL_LINK_BYTES: usize = 8192;
 mod agent_results;
 mod analysis_notes;
-mod analysis_scope;
 mod api_authorization;
 mod demand;
 mod global_ai;
@@ -189,7 +189,7 @@ impl AnalysisSelection {
             return path == self.path;
         }
         if self.kind == "layer" {
-            // “解析当前”只分析当前目录的直接 .rs 文件（包括 mod.rs）。
+            // “解析当前”只分析当前目录的直接源码文件（Rust 包括 mod.rs）。
             // 兄弟形式的 src/foo.rs 作为当前目录的声明入口，不递归到 foo/bar.rs。
             return path
                 .rsplit_once('/')
@@ -248,18 +248,14 @@ impl AtlasBridge {
         host::subscribe_paths_with_options(
             "files-changed",
             &openidea_plugin::SubscriptionOptions {
-                globs: vec![
-                    "**/*.rs".into(),
-                    "**/Cargo.toml".into(),
-                    "**/Cargo.lock".into(),
-                ],
+                globs: language::ANALYSIS_GLOBS
+                    .iter()
+                    .map(|glob| (*glob).into())
+                    .collect(),
                 debounce_ms: Some(500),
             },
         )?;
-        host::subscribe_paths(
-            "document-changed",
-            &["**/*.rs", "**/Cargo.toml", "**/Cargo.lock"],
-        )?;
+        host::subscribe_paths("document-changed", language::ANALYSIS_GLOBS)?;
         for kind in [EventKind::FileSaved, EventKind::ProjectClosed] {
             host::subscribe(kind)?;
         }
@@ -334,14 +330,14 @@ impl AtlasBridge {
         }
         let mut analysis_task =
             incremental::load_task(&files, &workspace.config.project_id).unwrap_or(None);
-        if let Some(task) = &mut analysis_task {
-            if task.status == "running" {
-                task.status = "cancelled".into();
-                task.reason = Some("interrupted".into());
-                warnings.push(
-                    "上次分析已暂停；可明确选择“继续分析”从已保存进度开始，不会自动扫描。".into(),
-                );
-            }
+        if let Some(task) = &mut analysis_task
+            && task.status == "running"
+        {
+            task.status = "cancelled".into();
+            task.reason = Some("interrupted".into());
+            warnings.push(
+                "上次分析已暂停；可明确选择“继续分析”从已保存进度开始，不会自动扫描。".into(),
+            );
         }
         // 只读小检查点，不读取阶段图。休眠/崩溃后的宿主 ready 仍然是按需目录清单。
         if let Ok(Some(progress)) = incremental::resumable_checkpoint(
@@ -737,7 +733,7 @@ impl AtlasBridge {
         // 永远从本次 invocation 取得项目；不使用“最近项目”或源码外部库目录替换成果根。
         let project = ctx
             .project()
-            .ok_or_else(|| BridgeError::new("NO_PROJECT", "请先在 OpenIDEA 打开 Rust 项目"))?;
+            .ok_or_else(|| BridgeError::new("NO_PROJECT", "请先在 OpenIDEA 打开项目"))?;
         let root = self.bind(&project)?;
         let mut session = self.sessions.remove(&root).expect("bound session");
         let result = (|| {
@@ -2383,12 +2379,12 @@ impl AtlasBridge {
             // 正文菜单不提供 selected_paths，使用本次 invocation 的编辑器，不能借用其它菜单目标。
             let editor = ctx
                 .editor()
-                .ok_or_else(|| BridgeError::new("NO_EDITOR", "请在 Rust 源码编辑区中分析当前"))?;
-            AnalysisSelection::file(validate_rust_file_path(&editor.path(), session, project)?)
+                .ok_or_else(|| BridgeError::new("NO_EDITOR", "请在支持的源码编辑区中分析当前"))?;
+            AnalysisSelection::file(validate_source_file_path(&editor.path(), session, project)?)
         } else if allow_scope {
             selected_analysis_scope(ctx, session, project)?
         } else {
-            AnalysisSelection::file(selected_rust_file(ctx, session, project)?)
+            AnalysisSelection::file(selected_source_file(ctx, session, project)?)
         };
         if session
             .analysis_task
@@ -2463,7 +2459,7 @@ impl AtlasBridge {
         let node = selection_file_node(session, selection).ok_or_else(|| {
             BridgeError::new(
                 "NODE_NOT_FOUND",
-                "所选范围没有可展示的 Rust 源码，请检查文件排除规则和分析上限",
+                "所选范围没有可展示的源码，请检查文件排除规则和分析上限",
             )
         })?;
         self.select_node(session, project, &node.id)
@@ -2591,15 +2587,14 @@ impl AtlasBridge {
                         .and_then(|task| task.mode.as_deref())
                         == Some("scope")
                         && session.progress.is_some()
+                        && let Some(run) = session.scope_analysis.as_mut()
                     {
-                        if let Some(run) = session.scope_analysis.as_mut() {
-                            let mut affected = false;
-                            for path in &changed {
-                                affected |= run.invalidate_path(path);
-                            }
-                            if !affected {
-                                return Ok(());
-                            }
+                        let mut affected = false;
+                        for path in &changed {
+                            affected |= run.invalidate_path(path);
+                        }
+                        if !affected {
+                            return Ok(());
                         }
                     }
                     if session.progress.is_some() {
@@ -2653,13 +2648,13 @@ fn validate_ui_context(session: &Session, message: &Message) -> Result<()> {
             "操作属于另一个项目，未修改当前项目",
         ));
     }
-    if let Some(root) = message.payload.get("projectRoot").and_then(Value::as_str) {
-        if normalize_root(root) != session.root {
-            return Err(BridgeError::new(
-                "PROJECT_MISMATCH",
-                "操作属于另一个项目目录，未修改当前项目",
-            ));
-        }
+    if let Some(root) = message.payload.get("projectRoot").and_then(Value::as_str)
+        && normalize_root(root) != session.root
+    {
+        return Err(BridgeError::new(
+            "PROJECT_MISMATCH",
+            "操作属于另一个项目目录，未修改当前项目",
+        ));
     }
     let sensitive = matches!(
         message.kind.as_str(),
@@ -2765,7 +2760,7 @@ fn selected_analysis_scope(
     if selected.len() != 1 {
         return Err(BridgeError::new(
             "FILE_SELECTION_REQUIRED",
-            "请选择一个 Rust 文件、目录或 Cargo 包后分析当前",
+            "请选择一个支持的源码文件、目录或包清单后分析当前",
         ));
     }
     let path = &selected[0];
@@ -2789,22 +2784,29 @@ fn selected_analysis_scope(
         ));
     }
     let stat = project.stat(&normalized)?;
-    if stat.kind == FileKind::File && relative.ends_with(".rs") {
-        return Ok(AnalysisSelection::file(validate_rust_file_path(
+    if stat.kind == FileKind::File && is_source_path(&relative) {
+        return Ok(AnalysisSelection::file(validate_source_file_path(
             path, session, project,
         )?));
     }
     let (directory, kind) = if stat.kind == FileKind::Directory {
-        let manifest = if relative.is_empty() {
-            "Cargo.toml".to_string()
-        } else {
-            format!("{relative}/Cargo.toml")
-        };
-        let package = project
-            .stat(&manifest)
-            .is_ok_and(|s| s.kind == FileKind::File);
+        let package = ["Cargo.toml", "package.json"].iter().any(|name| {
+            let manifest = if relative.is_empty() {
+                (*name).to_string()
+            } else {
+                format!("{relative}/{name}")
+            };
+            project
+                .stat(&manifest)
+                .is_ok_and(|s| s.kind == FileKind::File)
+        });
         (relative, if package { "package" } else { "directory" })
-    } else if stat.kind == FileKind::File && relative.rsplit('/').next() == Some("Cargo.toml") {
+    } else if stat.kind == FileKind::File
+        && matches!(
+            relative.rsplit('/').next(),
+            Some("Cargo.toml" | "package.json")
+        )
+    {
         (
             relative
                 .rsplit_once('/')
@@ -2815,7 +2817,7 @@ fn selected_analysis_scope(
     } else {
         return Err(BridgeError::new(
             "INVALID_FILE_SELECTION",
-            "请选择 Rust 文件、真实目录或 Cargo.toml；不支持符号链接",
+            "请选择支持的源码、真实目录、Cargo.toml 或 package.json；不支持符号链接",
         ));
     };
     let label = if directory.is_empty() {
@@ -2839,19 +2841,19 @@ fn selected_analysis_scope(
     })
 }
 
-fn selected_rust_file(ctx: &Invocation, session: &Session, project: &Project) -> Result<String> {
+fn selected_source_file(ctx: &Invocation, session: &Session, project: &Project) -> Result<String> {
     // selected_paths 是菜单触发时的真实目标集合；当前编辑器和命令字符串都不能替代它。
     let selected = ctx.selected_paths();
     if selected.len() != 1 {
         return Err(BridgeError::new(
             "FILE_SELECTION_REQUIRED",
-            "请在项目树或文件标签页中选择一个 Rust 文件后分析",
+            "请在项目树或文件标签页中选择一个支持的源码文件后分析",
         ));
     }
-    validate_rust_file_path(&selected[0], session, project)
+    validate_source_file_path(&selected[0], session, project)
 }
 
-fn validate_rust_file_path(path: &str, session: &Session, project: &Project) -> Result<String> {
+fn validate_source_file_path(path: &str, session: &Session, project: &Project) -> Result<String> {
     if !(path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')) {
         return Err(BridgeError::new(
             "INVALID_FILE_SELECTION",
@@ -2860,10 +2862,10 @@ fn validate_rust_file_path(path: &str, session: &Session, project: &Project) -> 
     }
     let relative = relative_path(&session.root, path)
         .ok_or_else(|| BridgeError::new("PROJECT_MISMATCH", "所选文件不在当前项目中"))?;
-    if !relative.ends_with(".rs") {
+    if !is_source_path(&relative) {
         return Err(BridgeError::new(
             "INVALID_FILE_SELECTION",
-            "当前版本只支持分析 Rust 源码文件",
+            "支持 Rust、JavaScript、TypeScript、React、Vue、HTML 与样式源码文件",
         ));
     }
     if excluded(&relative, &session.workspace.config.analysis) {
@@ -2876,7 +2878,7 @@ fn validate_rust_file_path(path: &str, session: &Session, project: &Project) -> 
     if stat.kind != FileKind::File {
         return Err(BridgeError::new(
             "INVALID_FILE_SELECTION",
-            "请选择真实的 Rust 文件，不能选择目录或符号链接",
+            "请选择真实的源码文件，不能选择目录或符号链接",
         ));
     }
     Ok(relative)
@@ -2886,14 +2888,14 @@ fn selection_file_node<'a>(
     session: &'a Session,
     selection: &AnalysisSelection,
 ) -> Option<&'a GraphNode> {
-    if !selection.is_file() {
-        if let Some(directory) = session.graph.as_ref()?.nodes.iter().find(|node| {
+    if !selection.is_file()
+        && let Some(directory) = session.graph.as_ref()?.nodes.iter().find(|node| {
             node.pending_source.as_ref().is_some_and(|pending| {
                 pending.kind == "directory" && pending.path == selection.path
             })
-        }) {
-            return Some(directory);
-        }
+        })
+    {
+        return Some(directory);
     }
     session
         .graph
@@ -2918,11 +2920,11 @@ fn selection_file_node<'a>(
 }
 
 fn source_file(path: &str) -> bool {
-    path.ends_with(".rs")
-        || path
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| matches!(name, "Cargo.toml" | "Cargo.lock"))
+    is_analysis_input(path)
+}
+
+fn cargo_source_file(path: &str) -> bool {
+    path.ends_with(".rs") || matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))
 }
 
 fn excluded(path: &str, config: &AnalysisConfig) -> bool {
@@ -2935,15 +2937,6 @@ fn excluded(path: &str, config: &AnalysisConfig) -> bool {
                     || path.starts_with(&format!("{prefix}/"))
                     || (!prefix.contains('/') && path.split('/').any(|part| part == prefix)))
         })
-}
-
-fn warning_concerns_scope(line: &str, selection: &AnalysisSelection) -> bool {
-    line.contains(&format!("selectedScope={};", selection.path))
-        || line
-            .rsplit_once('：')
-            .map(|(_, path)| path)
-            .or_else(|| line.rsplit_once("跳过 ").map(|(_, path)| path))
-            .is_some_and(|path| selection.contains_path(path))
 }
 
 fn truncation_warning(line: &str) -> bool {
@@ -3075,14 +3068,18 @@ fn collect_project(
     let limit = config.analysis.max_files;
     let mut paths = BTreeSet::new();
     let mut warnings = Vec::new();
-    for glob in [
-        "**/Cargo.toml",
-        "**/Cargo.lock",
-        "**/mod.rs",
-        "**/lib.rs",
-        "**/main.rs",
-        "**/*.rs",
-    ] {
+    // Entry queries have their own page so a large early directory cannot hide a later module root.
+    let discovery_globs: BTreeSet<String> = language::ANALYSIS_GLOBS
+        .iter()
+        .map(|glob| (*glob).into())
+        .chain(
+            language::CONTEXT_NAMES
+                .iter()
+                .filter(|name| is_source_path(name))
+                .map(|name| format!("**/{name}")),
+        )
+        .collect();
+    for glob in &discovery_globs {
         let found = project.find_files(glob, (limit + 1) as u32)?;
         if found.len() > limit {
             warnings.push(format!(
@@ -3097,7 +3094,7 @@ fn collect_project(
             }
         }
     }
-    for name in ["Cargo.toml", "Cargo.lock"] {
+    for name in language::MANIFEST_NAMES.iter().copied() {
         if project.exists(name)? {
             paths.insert(name.into());
         }
@@ -3126,15 +3123,7 @@ fn collect_project(
             } else {
                 format!("{}/", focus.path)
             };
-            for suffix in [
-                "**/mod.rs",
-                "**/lib.rs",
-                "**/main.rs",
-                "*.rs",
-                "**/*.rs",
-                "**/Cargo.toml",
-                "**/Cargo.lock",
-            ] {
+            for suffix in &discovery_globs {
                 let found = project.find_files(&format!("{prefix}{suffix}"), (limit + 1) as u32)?;
                 if found.len() > limit {
                     warnings.push(format!("discovery-page-limit: 当前范围 {} 的原始查询达到分页上限；排除规则过滤后的文件总量未知", focus.label));
@@ -3165,15 +3154,17 @@ fn collect_project(
                 .collect();
             let quota = (limit / branches.len().max(1)).max(1) + 1;
             for branch in branches.iter().take(256) {
-                for found in
-                    project.find_files(&format!("{prefix}{branch}/**/*.rs"), quota as u32)?
-                {
-                    if let Some(relative) = relative_path(root, &found)
-                        && focus.contains_path(&relative)
-                        && !excluded(&relative, &config.analysis)
+                for glob in language::SOURCE_GLOBS {
+                    for found in
+                        project.find_files(&format!("{prefix}{branch}/{glob}"), quota as u32)?
                     {
-                        focus_paths.insert(relative.clone());
-                        paths.insert(relative);
+                        if let Some(relative) = relative_path(root, &found)
+                            && focus.contains_path(&relative)
+                            && !excluded(&relative, &config.analysis)
+                        {
+                            focus_paths.insert(relative.clone());
+                            paths.insert(relative);
+                        }
                     }
                 }
             }
@@ -3194,7 +3185,7 @@ fn collect_project(
             focus.path.clone()
         };
         loop {
-            for name in ["Cargo.toml", "Cargo.lock", "mod.rs", "lib.rs", "main.rs"] {
+            for name in language::CONTEXT_NAMES {
                 let candidate = if directory.is_empty() {
                     name.to_string()
                 } else {
@@ -3223,17 +3214,17 @@ fn collect_project(
     let mut ordered = analysis::schedule::ordered_paths(paths, |path| {
         if focused_file.is_some_and(|f| f.is_file() && f.path == path) {
             0
-        } else if context_paths.contains(path) && path.ends_with("Cargo.toml") {
+        } else if context_paths.contains(path) && is_manifest_path(path) {
             1
-        } else if context_paths.contains(path) && path.ends_with(".rs") {
+        } else if context_paths.contains(path) && is_source_path(path) {
             2
-        } else if focus_paths.contains(path) && path.ends_with("Cargo.toml") {
+        } else if focus_paths.contains(path) && is_manifest_path(path) {
             3
         } else if focus_paths.contains(path) && analysis::schedule::is_entry(path) {
             4
-        } else if focus_paths.contains(path) && path.ends_with(".rs") {
+        } else if focus_paths.contains(path) && is_source_path(path) {
             5
-        } else if path.ends_with("Cargo.toml") {
+        } else if is_manifest_path(path) {
             6
         } else if analysis::schedule::is_entry(path) {
             7
@@ -3253,10 +3244,10 @@ fn collect_project(
         if let Some(selection) = focused_file
             && !ordered[..limit]
                 .iter()
-                .any(|path| path.ends_with(".rs") && selection.contains_path(path))
+                .any(|path| is_source_path(path) && selection.contains_path(path))
             && ordered[limit..]
                 .iter()
-                .any(|path| path.ends_with(".rs") && selection.contains_path(path))
+                .any(|path| is_source_path(path) && selection.contains_path(path))
         {
             warnings.push(budget_warning(
                 "maxFiles",
@@ -3267,11 +3258,11 @@ fn collect_project(
         }
         ordered.truncate(limit);
     }
-    // 一次只读取少量实际源码；每批包含固定的 Cargo 清单以保留包身份，
+    // 一次只读取少量实际源码；每批包含固定包清单与语言配置以保留来源身份，
     // 避免恢复分析时重新读入此前批次的源码。签名用完整准入路径集识别目录变更。
     let source_listing: Vec<_> = ordered
         .iter()
-        .filter(|path| path.ends_with(".rs"))
+        .filter(|path| is_source_path(path))
         .cloned()
         .collect();
     let page = FilePage {
@@ -3281,13 +3272,7 @@ fn collect_project(
     if let Some((cursor, count)) = slice {
         let mut batch: Vec<String> = ordered
             .iter()
-            .filter(|path| {
-                !path.ends_with(".rs")
-                    && path
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| matches!(name, "Cargo.toml" | "Cargo.lock"))
-            })
+            .filter(|path| is_manifest_path(path))
             .take(24)
             .cloned()
             .collect();
@@ -3301,7 +3286,24 @@ fn collect_project(
                 .take(32)
                 .cloned(),
         );
-        batch.extend(source_listing.into_iter().skip(cursor).take(count));
+        let targets: Vec<_> = source_listing
+            .into_iter()
+            .skip(cursor)
+            .take(count)
+            .collect();
+        if targets.iter().any(|path| !path.ends_with(".rs")) {
+            let known = ordered.iter().cloned().collect();
+            let (neighbors, manifests, clipped) =
+                demand::context_paths(project, &config.analysis, &targets, &known)?;
+            batch.extend(manifests);
+            batch.extend(neighbors);
+            if clipped {
+                warnings.push(
+                    "language-context-limit: 当前批次仅保留有限静态依赖与配置上下文。".into(),
+                );
+            }
+        }
+        batch.extend(targets);
         let mut seen = BTreeSet::new();
         batch.retain(|path| seen.insert(path.clone()));
         ordered = batch;
@@ -3366,10 +3368,14 @@ fn collect_project(
             unsaved,
         });
     }
-    if !files.iter().any(|file| file.path.ends_with("Cargo.toml")) {
+    if files.iter().any(|file| file.path.ends_with(".rs"))
+        && !files.iter().any(|file| file.path.ends_with("Cargo.toml"))
+    {
         warnings.push("未发现 Cargo.toml；当前仅能显示已发现 Rust 文件的部分结构。".into());
     }
-    let cargo_metadata = if config.analysis.use_cargo_metadata {
+    let cargo_metadata = if config.analysis.use_cargo_metadata
+        && files.iter().any(|file| file.path.ends_with("Cargo.toml"))
+    {
         match cargo_metadata(project, &config.analysis, task) {
             Ok(metadata) => Some(metadata),
             Err(error) => {
@@ -3527,7 +3533,7 @@ fn read_source(
     let package_root = external_root(&anchor.package)?;
     let relative = relative_path(&package_root, &anchor.path)
         .ok_or_else(|| BridgeError::new("INVALID_PATH", "源码不在所选依赖的已解析目录中"))?;
-    if !source_file(&relative) || excluded(&relative, config) {
+    if !cargo_source_file(&relative) || excluded(&relative, config) {
         return Err(BridgeError::new(
             "INVALID_PATH",
             "外部预览仅支持 Cargo 清单和 Rust 源码",
@@ -3603,7 +3609,7 @@ fn collect_external(
             match entry.kind {
                 FileKind::Directory if depth < 12 => pending.push_back((path, depth + 1)),
                 FileKind::Directory => warnings.push(format!("LIMIT: 跳过过深目录：{relative}")),
-                FileKind::File if source_file(&relative) => {
+                FileKind::File if cargo_source_file(&relative) => {
                     if files.len() >= config.analysis.max_files {
                         warnings.push(budget_warning(
                             "maxFiles",

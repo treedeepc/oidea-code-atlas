@@ -2,10 +2,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 pub(crate) fn is_entry(path: &str) -> bool {
-    matches!(
-        path.rsplit('/').next(),
-        Some("mod.rs" | "lib.rs" | "main.rs")
-    )
+    crate::language::is_entry_path(path)
 }
 
 pub(crate) fn ordered_paths(

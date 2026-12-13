@@ -1,4 +1,4 @@
-//! 开发期只读验收入口：用真实 Rust 项目验证分析器，不连接宿主或调用模型。
+//! 开发期只读验收入口：用真实多语言项目验证分析器，不连接宿主或调用模型。
 use openidea_plugin_treedeep_atlas::{analysis, model::*};
 use std::{env, fs, path::Path};
 
@@ -26,9 +26,7 @@ fn collect(
                 collect(root, &path, files, config)?;
             }
         } else if kind.is_file()
-            && (name == "Cargo.toml"
-                || name == "Cargo.lock"
-                || path.extension().is_some_and(|x| x == "rs"))
+            && openidea_plugin_treedeep_atlas::language::is_analysis_input(&name)
         {
             if files.len() >= config.max_files {
                 return Err("只读验收入口达到文件上限，请缩小项目范围".into());

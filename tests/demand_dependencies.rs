@@ -446,7 +446,7 @@ fn edge_budget_includes_array_brackets_and_commas_at_the_exact_boundary() {
     assert!(!has_budget(&at_limit, "maxEdgeBytes"));
     input.config.max_edge_bytes = exact - 1;
     let clipped = analyze(&input).unwrap();
-    assert!(byte_len(&clipped.edges) <= exact - 1);
+    assert!(byte_len(&clipped.edges) < exact);
     assert!(clipped.edges.len() < baseline.edges.len());
     assert!(has_budget(&clipped, "maxEdgeBytes"));
     for edge in clipped.edges.iter().filter(|edge| edge.kind == "calls") {
@@ -469,7 +469,7 @@ fn node_budget_includes_array_brackets_and_commas_at_the_exact_boundary() {
     assert!(!has_budget(&at_limit, "maxNodeBytes"));
     input.config.max_node_bytes = exact - 1;
     let clipped = analyze(&input).unwrap();
-    assert!(byte_len(&clipped.nodes) <= exact - 1);
+    assert!(byte_len(&clipped.nodes) < exact);
     assert!(clipped.nodes.len() < baseline.nodes.len());
     assert!(has_budget(&clipped, "maxNodeBytes"));
     assert!(

@@ -904,7 +904,8 @@ fn overview_evidence_lookup_preserves_exact_identity_order_and_first_match() {
 #[test]
 fn overview_evidence_lookup_rejects_unknown_or_changed_anchor_fields() {
     let (graph, request) = evidence_fixture();
-    let changes: &[(&str, fn(&mut SourceAnchor))] = &[
+    type AnchorChange = (&'static str, fn(&mut SourceAnchor));
+    let changes: &[AnchorChange] = &[
         ("project", |anchor| anchor.project_id.push('x')),
         ("snapshot", |anchor| anchor.snapshot_id.push('x')),
         ("package-id", |anchor| anchor.package.id.push('x')),

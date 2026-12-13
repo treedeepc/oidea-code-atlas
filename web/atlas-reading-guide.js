@@ -1,4 +1,4 @@
-import { createReadingIndex, searchReadingNodes, recommendReadingRoutes, findReadingRoute, describeReadingStep } from "./atlas-reading.js";
+import { createReadingIndex, searchReadingNodes, recommendReadingRoutes, findReadingRoute, describeReadingStep, isReadingRelation, readingEdgeLabel } from "./atlas-reading.js";
 import { canOpenSource } from "./atlas-core.js";
 
 const ROUTE_KINDS = { upstream: "追溯入口", downstream: "核心调用", data: "数据访问线索", external: "外部调用", custom: "自定义" };
@@ -35,7 +35,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     const node = el("button", cls, text); node.type = "button";
     node.addEventListener("click", action); return node;
   };
-  let projectId, snapshotId, graph, nodes = new Map(), calls = new Map(), readingIndex = null, stepCache = null;
+  let projectId, snapshotId, graph, nodes = new Map(), calls = new Map(), relationEdges = new Map(), readingIndex = null, stepCache = null;
   const searchTimers = new Map();
   const index = () => readingIndex || (readingIndex = createReadingIndex(graph));
   let mode = "recommended", startId = null, activeRoute = null, recommendations = [], recommendationKey = null;
@@ -77,9 +77,10 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     if (changedGraph) {
       graph = context.graph; readingIndex = null; stepCache = null;
       nodes = new Map((graph?.nodes || []).map(node => [node.id, node]));
-      calls = new Map();
+      calls = new Map(); relationEdges = new Map();
       for (const edge of graph?.edges || []) {
-        if (edge.kind !== "calls" || !nodes.has(edge.from) || !nodes.has(edge.to)) continue;
+        if (!isReadingRelation(edge) || !nodes.has(edge.from) || !nodes.has(edge.to)) continue;
+        relationEdges.set(edge.id, edge);
         const key = edge.from + "\0" + edge.to, previous = calls.get(key);
         if (!previous || previous.confidence !== "confirmed" && edge.confidence === "confirmed" ||
           (previous.confidence === "confirmed") === (edge.confidence === "confirmed") && edge.id < previous.id) calls.set(key, edge);
@@ -88,7 +89,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     }
     if (changedSnapshot) {
       activeRoute = null;
-      setStatus("源码快照已更新，推荐路线已重新计算；请核对保留路线中的调用证据。");
+      setStatus("源码快照已更新，推荐路线已重新计算；请核对保留路线中的源码关系证据。");
     }
     if (!startId) startId = nodes.has(context.selectedNodeId) ? context.selectedNodeId :
       context.path.find(id => nodes.has(id)) || null;
@@ -115,7 +116,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
   }
   function useSelected() {
     const context = getContext(); sync(context);
-    if (!nodes.has(context.selectedNodeId)) return setStatus("先在地图中选择文件或函数，也可以在自定义路线中搜索起点。");
+    if (!nodes.has(context.selectedNodeId)) return setStatus("先在地图中选择文件、函数或组件，也可以在自定义路线中搜索起点。");
     startId = context.selectedNodeId; recommendationKey = null; sourceInitialized = true;
     selectEndpoint("source", nodes.get(startId));
     setStatus(""); render();
@@ -129,7 +130,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
   }
   function renderRecommendations(context) {
     const start = nodes.get(startId);
-    $("guide-start-label").textContent = start ? identity(start) : startId ? "推荐起点暂未载入，原选择已保留" : "先选择一个文件或函数";
+    $("guide-start-label").textContent = start ? identity(start) : startId ? "推荐起点暂未载入，原选择已保留" : "先选择一个文件、函数或组件";
     $("guide-use-selected").disabled = !nodes.has(context.selectedNodeId);
     $("guide-refresh").disabled = !start;
     const key = JSON.stringify([startId, context.candidates]);
@@ -145,18 +146,21 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
       const first = nodes.get(route.nodeIds[0]), last = nodes.get(route.nodeIds.at(-1));
       card.append(heading, el("span", "guide-route-description", route.description),
         el("span", "guide-route-meta", route.nodeIds.length + " 步 · " +
-          (route.confidence !== "confirmed" ? "含候选调用 · " : "") + (first?.name || "起点") + " → " + (last?.name || "终点")),
+          (route.confidence !== "confirmed" ?  "含候选关系 · " : "") + (first?.name || "起点") + " → " + (last?.name || "终点")),
         el("span", "guide-route-meta", last?.source?.path ? last.source.path + ":" + (Number(last.source.range?.start?.line || 0) + 1) : last?.qualifiedName || "外部依赖边界"));
       return card;
     }));
     $("guide-routes-empty").hidden = recommendations.length > 0;
-    $("guide-routes-empty").textContent = !start ? "在地图中选一个文件或函数后打开向导，或切换到自定义路线搜索起点。" :
-      "当前分析范围内没有可推荐的调用路线。可以选择其他函数、搜索起点与终点，或继续分析项目；未解析的调用不会补成路线。" +
+    $("guide-routes-empty").textContent = !start ? "在地图中选一个文件、函数或组件后打开向导，或切换到自定义路线搜索起点。" :
+      "当前分析范围内没有可推荐的调用或渲染路线。可以选择其他函数或组件、搜索起点与终点，或继续分析项目；未解析的关系不会补成路线。" +
       (!context.candidates ? " 当前已隐藏候选关系。" : "");
   }
   function pathState(context) {
     const path = context.path, missing = path.some(id => !nodes.has(id));
-    const edges = path.slice(1).map((id, index) => calls.get(path[index] + "\0" + id) || null);
+    const edges = path.slice(1).map((id, index) => {
+      const chosen = relationEdges.get(activeRoute?.edgeIds?.[index]);
+      return chosen?.from === path[index] && chosen.to === id ? chosen : calls.get(path[index] + "\0" + id) || null;
+    });
     const disconnected = edges.some(edge => !edge);
     const sourceIds = path.filter(id => nodes.get(id)?.source);
     return { path, edges, missing, disconnected, sourceIds,
@@ -169,8 +173,8 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     $("clear-path").disabled = !context.path.length;
     $("guide-route-title").textContent = activeRoute?.title || "保留的阅读路线";
     $("guide-route-description").textContent = info.missing ? "部分节点尚未载入，保留原路线；等待分析完成后再继续。" :
-      info.disconnected ? "这是保留的阅读顺序；其中部分步骤没有直接调用证据。请选择新的推荐路线或重新查找。" :
-      activeRoute?.description || "沿源码中的调用关系逐步阅读。步骤顺序不代表运行时的全部执行过程。";
+      info.disconnected ? "这是保留的阅读顺序；其中部分步骤没有直接源码关系证据。请选择新的推荐路线或重新查找。" :
+      activeRoute?.description || "沿源码中的调用或渲染关系逐步阅读。步骤顺序不代表运行时的全部执行过程。";
     $("reading-path").replaceChildren(...context.path.map((id, index) => {
       const node = nodes.get(id), item = el("li");
       const step = button("path-step" + (index === stepIndex ? " active" : ""), null, () => onSelectStep(id));
@@ -180,29 +184,30 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
       step.append(el("span", "subtle", String(index + 1).padStart(2, "0")), el("span", "", node?.name || "待载入节点"));
       item.append(step);
       if (index < context.path.length - 1) {
-        const edge = info.edges[index], label = el("span", "subtle", edge ? edge.confidence !== "confirmed" ? "候选 →" : "→" : "·");
-        label.title = edge ? edge.evidence || "静态调用关系" : "没有直接调用证据"; item.append(label);
+        const edge = info.edges[index], relation = edge?.kind === "renders" ? "渲染 " : "";
+        const label = el("span", "subtle", edge ? (edge.confidence !== "confirmed" ? "候选 " : "") + relation + "→" : "·");
+        label.title = edge ? readingEdgeLabel(edge) + "：" + (edge.evidence || "静态源码关系") : "没有直接源码关系证据"; item.append(label);
       }
       return item;
     }));
     $("flow-position").textContent = context.path.length ? (stepIndex >= 0 ? stepIndex + 1 : "—") + " / " + context.path.length + " · 静态阅读" : "选择一条路线开始";
     $("flow-prev").disabled = stepIndex <= 0 || !nodes.has(context.path[stepIndex - 1]);
     $("flow-next").disabled = !context.path.length || stepIndex >= context.path.length - 1 || !nodes.has(context.path[stepIndex + 1]);
-    const stepKey = JSON.stringify([context.path, stepIndex]);
+    const stepKey = JSON.stringify([context.path, activeRoute?.edgeIds, stepIndex]);
     if (stepCache?.key !== stepKey) stepCache = { key: stepKey,
-      value: stepIndex >= 0 ? describeReadingStep(graph, context.path, stepIndex, { index: index() }) : null };
+      value: stepIndex >= 0 ? describeReadingStep(graph, activeRoute || context.path, stepIndex, { index: index() }) : null };
     const step = stepCache.value;
     $("guide-step-title").textContent = step?.node ? "第 " + (stepIndex + 1) + " 步 · " + (step.node.qualifiedName || step.node.name) : "选择一个步骤继续阅读";
     $("guide-step-purpose").textContent = step ? (step.questions || []).join(" ") : "点击上方步骤，或使用“下一步”从头开始。";
     $("guide-step-evidence").textContent = step ? [...(step.warnings || []),
-      step.incomingEdge ? "进入本步：" + short(step.incomingEdge.evidence || "静态调用关系", 220) : "",
-      step.outgoingEdge ? "下一步：" + short(step.outgoingEdge.evidence || "静态调用关系", 220) : ""
+      step.incomingEdge ? "进入本步：" + short(step.incomingEdge.evidence || "静态源码关系", 220) : "",
+      step.outgoingEdge ? "下一步：" + short(step.outgoingEdge.evidence || "静态源码关系", 220) : ""
     ].filter(Boolean).join(" ") : "";
     $("flow-open-source").disabled = !context.connected || !canOpenSource(step?.node);
     $("flow-open-source").title = step?.node?.external ? "外部源码可在右侧源码面板阅读" : "在编辑器中打开当前步骤的源码";
     updateActions(context, info);
     $("flow-explain").title = info.sourceIds.length > 16 ? "整条路线讲解最多支持 16 处源码，请先选择较短路线" :
-      !info.explainable ? "需先获得完整路线与调用证据" : "按路线顺序讲解各步职责和调用关系";
+      !info.explainable ? "需先获得完整路线与源码关系证据" : "按路线顺序讲解各步职责、调用或渲染关系";
     $("path-to-reading").disabled = !info.sourceIds.length || info.missing;
   }
   function updateActions(context = getContext(), info = pathState(context)) {
@@ -272,7 +277,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     const context = getContext(); sync(context);
     if (!nodes.has(endpoints.source.id) || !nodes.has(endpoints.target.id)) return setStatus("请先从搜索结果中分别选择起点和终点。", true);
     const route = findReadingRoute(graph, endpoints.source.id, endpoints.target.id, { ...OPTIONS, candidates: context.candidates, index: index() });
-    if (!route) return setStatus("当前分析范围和候选关系设置下未找到有向调用路线。可尝试交换起终点、继续分析，或选择更近的目标；查找最多覆盖 15 次调用和 5,000 个节点。");
+    if (!route) return setStatus("当前分析范围和候选关系设置下未找到有向调用或渲染路线。可尝试交换起终点、继续分析，或选择更近的目标；查找最多覆盖 15 步关系和 5,000 个节点。");
     startId = endpoints.source.id; recommendationKey = null; applyRoute(route);
   }
   function explain(currentOnly) {
@@ -286,11 +291,11 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
         " [" + boundedText(node?.source?.path || "无源码的包边界", 60) + (node?.source ? ":" + (Number(node.source.range?.start?.line || 0) + 1) : "") + "]";
     });
     const evidence = currentOnly ? [] : info.edges.map((edge, i) => (i + 1) + "→" + (i + 2) + " " +
-      (edge?.confidence !== "confirmed" ? "候选调用" : "静态调用") + "：" + boundedText(edge?.evidence || "", 100));
+      (edge?.confidence !== "confirmed" ? "候选" : "静态") + readingEdgeLabel(edge) + "：" + boundedText(edge?.evidence || "", 100));
     const requestQuestion = [
       currentOnly ? "代码阅读向导：讲解当前第 " + (index + 1) + " / " + context.path.length + " 步。" : "代码阅读向导：请严格按下列顺序讲解整条路线。",
-      "这是静态源码阅读路线。候选调用须说明待核验，不能表述为已经发生的运行时调用或完整执行顺序。只据所附来源解释，未解析的包边界不得补出具体 API。",
-      currentOnly ? "说明本步职责、关键逻辑、输入输出和下一步应核对的问题。" : "逐步说明职责、关键逻辑、输入输出、相邻调用如何衔接，并指出证据缺口。",
+      "这是静态源码阅读路线。候选关系须说明待核验，renders 表示 JSX 或 Vue 模板中的组件使用。不能表述为已经发生的调用、运行时渲染或完整执行顺序。只据所附来源解释，未解析的包边界不得补出具体 API。",
+      currentOnly ? "说明本步职责、关键逻辑、输入输出和下一步应核对的问题。" : "逐步说明职责、关键逻辑、输入输出、相邻调用或组件渲染如何衔接，并指出证据缺口。",
       ...steps, ...evidence,
       context.question?.trim() ? "用户补充问题：" + boundedText(context.question.trim(), 500) : ""
     ].filter(Boolean).join("\n");
@@ -305,14 +310,14 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     const steps = context.path.map((id, i) => (i + 1) + ". " + identity(nodes.get(id)));
     const uncertainties = [...new Set([...(activeRoute?.warnings || []),
       ...info.edges.filter(edge => !edge || edge.confidence !== "confirmed").map(edge =>
-        edge ? "候选调用待核验：" + short(edge.evidence || edge.from + " → " + edge.to, 240) : "部分相邻步骤没有直接调用证据。")])];
+        edge ? "候选" + readingEdgeLabel(edge) + "待核验：" + short(edge.evidence || edge.from + " → " + edge.to, 240) : "部分相邻步骤没有直接源码关系证据。")])];
     onWriteSummary({
       title: short(title + " · " + (nodes.get(context.path[0])?.name || "源码"), 80),
-      question: context.question?.trim() || "这条路线中，各步骤承担什么职责，数据和调用如何衔接？",
-      summary: "## 阅读路线\n\n" + steps.join("\n") + "\n\n## 阅读结论\n\n待补充：记录已从源码核对的职责、输入输出与调用关系。",
+      question: context.question?.trim() || "这条路线中，各步骤承担什么职责，数据、调用和组件渲染如何衔接？",
+      summary: "## 阅读路线\n\n" + steps.join("\n") + "\n\n## 阅读结论\n\n待补充：记录已从源码核对的职责、输入输出与源码关系。",
       constraints: ["路线来自当前静态分析，步骤不代表运行时的全部执行顺序。", ...uncertainties],
       verificationClues: info.edges.filter(Boolean).map(edge => short(edge.evidence || "核对 " + edge.from + " → " + edge.to, 240)),
-      questions: ["是否存在尚未解析的动态分派、条件分支或外部调用？"]
+      questions: ["是否存在尚未解析的动态分派、组件选择、条件分支或外部调用？"]
     });
   }
   function install() {

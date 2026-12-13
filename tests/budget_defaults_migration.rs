@@ -222,10 +222,12 @@ fn explicitly_saved_new_budget_fields_are_not_mistaken_for_legacy_missing_fields
     for partial in [false, true] {
         let files = MemoryFiles::default();
         let store = AtlasStore::new(&files, "/explicit-mixed-project");
-        let mut explicit = AnalysisConfig::default();
-        explicit.max_files = 800;
-        explicit.max_file_bytes = 512 * 1024;
-        explicit.max_nodes = 6000;
+        let explicit = AnalysisConfig {
+            max_files: 800,
+            max_file_bytes: 512 * 1024,
+            max_nodes: 6000,
+            ..Default::default()
+        };
         let saved = save_config(&store, explicit.clone());
         if partial {
             replace_stored_analysis(
@@ -292,8 +294,10 @@ fn any_custom_budget_preserves_the_entire_saved_group() {
 fn explicitly_saved_32_mib_node_budget_remains_custom() {
     let files = MemoryFiles::default();
     let store = AtlasStore::new(&files, "/explicit-node-budget-project");
-    let mut custom = AnalysisConfig::default();
-    custom.max_node_bytes = 32 * MIB;
+    let custom = AnalysisConfig {
+        max_node_bytes: 32 * MIB,
+        ..Default::default()
+    };
     let saved = save_config(&store, custom);
     let before = files.0.borrow().clone();
     let (loaded, upgraded) = store.load_with_budget_upgrade().unwrap();

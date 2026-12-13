@@ -3,8 +3,8 @@
 use super::*;
 
 pub(super) const SCOPE_BATCH_FILES: usize = 16;
-const MAX_RUST_INPUTS: usize = 32;
-const MAX_CARGO_INPUTS: usize = 8;
+const MAX_SOURCE_INPUTS: usize = 32;
+const MAX_MANIFEST_INPUTS: usize = 8;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
@@ -78,21 +78,25 @@ fn list_targets(
     } else {
         format!("{}/", scope.path)
     };
-    let raw = project.find_files(
-        &if scope.kind == "layer" {
-            format!("{prefix}*.rs")
+    let mut raw = Vec::new();
+    let mut clipped = false;
+    for glob in language::SOURCE_GLOBS {
+        let suffix = if scope.kind == "layer" {
+            glob.strip_prefix("**/").unwrap_or(glob)
         } else {
-            format!("{prefix}**/*.rs")
-        },
-        config.max_files.saturating_add(1) as u32,
-    )?;
-    let mut clipped = raw.len() > config.max_files;
+            glob
+        };
+        let found = project.find_files(
+            &format!("{prefix}{suffix}"),
+            config.max_files.saturating_add(1) as u32,
+        )?;
+        clipped |= found.len() > config.max_files;
+        raw.extend(found);
+    }
     let mut paths: BTreeSet<_> = raw
         .into_iter()
         .filter_map(|path| relative_path(root, &path))
-        .filter(|path| {
-            path.ends_with(".rs") && scope.contains_path(path) && !excluded(path, config)
-        })
+        .filter(|path| is_source_path(path) && scope.contains_path(path) && !excluded(path, config))
         .collect();
     if scope.kind == "layer" && !scope.path.is_empty() {
         let sibling = format!("{}.rs", scope.path);
@@ -103,7 +107,7 @@ fn list_targets(
     // 尚未写盘的项目编辑器文件也属于真实输入，但其它目录的编辑器不能扩大范围。
     for editor in host::open_editors().unwrap_or_default() {
         if let Some(path) = relative_path(root, &editor.path)
-            && path.ends_with(".rs")
+            && is_source_path(&path)
             && scope.contains_path(&path)
             && !excluded(&path, config)
         {
@@ -174,7 +178,7 @@ impl ScopeRun {
         if targets.is_empty() {
             return Err(BridgeError::new(
                 "SOURCE_UNAVAILABLE",
-                "所选目录没有可读取的 Rust 文件",
+                "所选目录没有可读取的源码文件",
             ));
         }
         known_paths.extend(targets.iter().cloned());
@@ -207,7 +211,7 @@ impl ScopeRun {
         stable_id(
             "scope-snapshot",
             &json!({
-                "version":"directory-direct-inputs-v1",
+                "version":"multilanguage-direct-inputs-v2",
                 "projectId":self.project_id,"root":self.root,"scope":self.scope,
                 "config":self.config,"listing":self.listing_hash,"cursor":cursor,"inputs":ledger,
             })
@@ -227,16 +231,13 @@ impl ScopeRun {
         let mut affected = self.scope.contains_path(&path) || self.ledger.contains_key(&path);
         let mut directory = self.scope.path.as_str();
         while !affected {
-            affected = ["Cargo.toml", "Cargo.lock", "mod.rs", "lib.rs", "main.rs"]
-                .into_iter()
-                .any(|name| {
-                    path == if directory.is_empty() {
-                        name.into()
-                    } else {
-                        format!("{directory}/{name}")
-                    }
-                })
-                || (!directory.is_empty() && path == format!("{directory}.rs"));
+            affected = language::CONTEXT_NAMES.iter().copied().any(|name| {
+                path == if directory.is_empty() {
+                    name.into()
+                } else {
+                    format!("{directory}/{name}")
+                }
+            }) || (!directory.is_empty() && path == format!("{directory}.rs"));
             if affected || directory.is_empty() {
                 break;
             }
@@ -292,10 +293,10 @@ impl ScopeRun {
         loop {
             let targets = self.targets[self.cursor..self.cursor + count].to_vec();
             let (contexts, cargo, clipped) =
-                demand::context_paths(project, &self.config, &targets)?;
+                demand::context_paths(project, &self.config, &targets, &self.known_paths)?;
             let context_fits = !clipped
-                && targets.len() + contexts.len() <= MAX_RUST_INPUTS
-                && cargo.len() <= MAX_CARGO_INPUTS;
+                && targets.len() + contexts.len() <= MAX_SOURCE_INPUTS
+                && cargo.len() <= MAX_MANIFEST_INPUTS;
             let mut paths = targets.clone();
             paths.extend(cargo);
             paths.extend(contexts);
@@ -393,16 +394,15 @@ impl ScopeRun {
                 && project.read_bytes(path).map_or(true, |bytes| {
                     String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}') != text
                 });
-            if let Some(previous) = self.ledger.get(path) {
-                if previous.hash != hash
+            if let Some(previous) = self.ledger.get(path)
+                && (previous.hash != hash
                     || previous.unsaved != unsaved
-                    || previous.bytes != text.len()
-                {
-                    return Err(BridgeError::new(
-                        "SCOPE_SOURCE_CHANGED",
-                        "重复读取的源码或 Cargo 上下文已变化；旧目录任务未继续合并",
-                    ));
-                }
+                    || previous.bytes != text.len())
+            {
+                return Err(BridgeError::new(
+                    "SCOPE_SOURCE_CHANGED",
+                    "重复读取的源码或包/配置上下文已变化；旧目录任务未继续合并",
+                ));
             }
             if text.len() > self.config.max_file_bytes {
                 evidence.push(budget(
@@ -466,7 +466,7 @@ impl ScopeRun {
             files_discovered: discovered,
             truncated: true,
             limitations: vec![format!(
-                "directory-input-scope: 只读取所选目录 {:?} 的本批目标及必要 Cargo/祖先上下文；未提供源码仍为未知",
+                "directory-input-scope: 只读取所选目录 {:?} 的本批目标及必要包清单、配置与祖先上下文；未提供源码仍为未知",
                 self.scope.path
             )],
             ..Default::default()
@@ -715,18 +715,18 @@ mod tests {
                 .input
                 .files
                 .iter()
-                .filter(|file| file.path.ends_with(".rs"))
+                .filter(|file| is_source_path(&file.path))
                 .count()
-                <= MAX_RUST_INPUTS
+                <= MAX_SOURCE_INPUTS
         );
         assert!(
             batch
                 .input
                 .files
                 .iter()
-                .filter(|file| !file.path.ends_with(".rs"))
+                .filter(|file| !is_source_path(&file.path))
                 .count()
-                <= MAX_CARGO_INPUTS
+                <= MAX_MANIFEST_INPUTS
         );
     }
 
@@ -929,43 +929,45 @@ mod tests {
 
     #[test]
     fn detaching_catalog_preserves_real_project_and_source_nodes() {
-        let mut graph = Graph::default();
-        graph.nodes = vec![
-            GraphNode {
-                id: "project".into(),
-                kind: "project".into(),
-                ..Default::default()
-            },
-            GraphNode {
-                id: "actual".into(),
-                kind: "file".into(),
-                ..Default::default()
-            },
-            GraphNode {
-                id: "pending".into(),
-                pending_source: Some(PendingSource {
-                    path: "later.rs".into(),
+        let graph = Graph {
+            nodes: vec![
+                GraphNode {
+                    id: "project".into(),
+                    kind: "project".into(),
+                    ..Default::default()
+                },
+                GraphNode {
+                    id: "actual".into(),
                     kind: "file".into(),
-                }),
-                ..Default::default()
-            },
-        ];
-        graph.edges = vec![
-            GraphEdge {
-                id: "actual-contains".into(),
-                from: "project".into(),
-                to: "actual".into(),
-                kind: "contains".into(),
-                ..Default::default()
-            },
-            GraphEdge {
-                id: "catalog-contains-placeholder".into(),
-                from: "project".into(),
-                to: "pending".into(),
-                kind: "contains".into(),
-                ..Default::default()
-            },
-        ];
+                    ..Default::default()
+                },
+                GraphNode {
+                    id: "pending".into(),
+                    pending_source: Some(PendingSource {
+                        path: "later.rs".into(),
+                        kind: "file".into(),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            edges: vec![
+                GraphEdge {
+                    id: "actual-contains".into(),
+                    from: "project".into(),
+                    to: "actual".into(),
+                    kind: "contains".into(),
+                    ..Default::default()
+                },
+                GraphEdge {
+                    id: "catalog-contains-placeholder".into(),
+                    from: "project".into(),
+                    to: "pending".into(),
+                    kind: "contains".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
         let stripped = demand::detach_catalog(graph);
         assert_eq!(
             stripped
