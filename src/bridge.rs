@@ -3093,6 +3093,7 @@ fn truncation_warning(line: &str) -> bool {
         "external-directory-limit:",
         "discovery-branch-limit:",
         "discovery-page-limit:",
+        "context-incomplete:",
     ]
     .iter()
     .any(|prefix| line.starts_with(prefix))
@@ -3422,6 +3423,8 @@ fn collect_project(
         next_cursor: source_listing.len(),
         targets: source_listing.clone(),
     };
+    let mut required_manifests = BTreeSet::new();
+    let mut context_requirements = BTreeMap::new();
     if let Some((cursor, count)) = slice {
         let candidates: Vec<_> = source_listing
             .into_iter()
@@ -3429,10 +3432,13 @@ fn collect_project(
             .take(count)
             .collect();
         let known = ordered.iter().cloned().collect();
-        let (targets, paths) = scope::planned_inputs(project, &working, &candidates, &known)?;
-        page.next_cursor = (cursor + targets.len()).min(page.total);
-        page.targets = targets;
-        ordered = paths;
+        let plan = scope::planned_inputs(project, &working, &candidates, &known)?;
+        page.next_cursor = (cursor + plan.targets.len()).min(page.total);
+        page.targets = plan.targets;
+        ordered = plan.paths;
+        warnings.extend(plan.limitations);
+        required_manifests = plan.required_manifests;
+        context_requirements = plan.context_requirements;
     }
     let mut files = Vec::new();
     let mut total = 0;
@@ -3440,13 +3446,51 @@ fn collect_project(
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
+        let optional =
+            slice.is_some() && !page.targets.contains(path) && !required_manifests.contains(path);
+        if optional && !demand::context_is_available(path, &context_requirements, &files) {
+            warnings.push(demand::context_warning(
+                &page.targets,
+                "configuration-unavailable",
+                path,
+                0,
+                1,
+            ));
+            continue;
+        }
         task.report(index as u32, Some(ordered.len() as u32), Some(path));
         if let Ok(stat) = project.stat(path) {
+            if required_manifests.contains(path) && stat.kind != FileKind::File {
+                return Err(BridgeError::new(
+                    "SOURCE_CONTEXT_UNAVAILABLE",
+                    format!("目标的必要包/配置 {path:?} 不是普通文件；未回退到其它配置"),
+                ));
+            }
             if stat.kind == FileKind::Symlink {
-                warnings.push(format!("跳过符号链接：{path}"));
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &page.targets,
+                        "source-not-file",
+                        path,
+                        0,
+                        1,
+                    ));
+                } else {
+                    warnings.push(format!("跳过符号链接：{path}"));
+                }
                 continue;
             }
             if stat.size > config.analysis.max_file_bytes as u64 {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &page.targets,
+                        "source-bytes",
+                        path,
+                        config.analysis.max_file_bytes as u64,
+                        stat.size,
+                    ));
+                    continue;
+                }
                 warnings.push(budget_warning(
                     "maxFileBytes",
                     config.analysis.max_file_bytes,
@@ -3458,12 +3502,35 @@ fn collect_project(
         }
         let text = match project.read_file(path) {
             Ok(text) => text,
+            Err(error) if required_manifests.contains(path) => {
+                return Err(demand::required_context_error(path, error));
+            }
             Err(error) => {
-                warnings.push(format!("无法读取 {path}：{error}"));
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &page.targets,
+                        "source-unavailable",
+                        path,
+                        0,
+                        1,
+                    ));
+                } else {
+                    warnings.push(format!("无法读取 {path}：{error}"));
+                }
                 continue;
             }
         };
         if text.len() > config.analysis.max_file_bytes {
+            if optional {
+                warnings.push(demand::context_warning(
+                    &page.targets,
+                    "source-bytes",
+                    path,
+                    config.analysis.max_file_bytes as u64,
+                    text.len() as u64,
+                ));
+                continue;
+            }
             warnings.push(budget_warning(
                 "maxFileBytes",
                 config.analysis.max_file_bytes,
@@ -3473,6 +3540,16 @@ fn collect_project(
             continue;
         }
         if total + text.len() > working.max_total_bytes {
+            if optional {
+                warnings.push(demand::context_warning(
+                    &page.targets,
+                    "input-bytes",
+                    path,
+                    working.max_total_bytes as u64,
+                    (total + text.len()) as u64,
+                ));
+                continue;
+            }
             warnings.push(budget_warning(
                 if working.max_total_bytes == config.analysis.max_total_bytes {
                     "maxTotalBytes"

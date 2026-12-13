@@ -1462,7 +1462,11 @@ impl AtlasBridge {
                     })
                     .map_or(0, |archive| archive.summary.progress.retained)
                     + retained_count,
-                discovery_limited: warnings.iter().any(|line| truncation_warning(line)),
+                // Optional neighbour coverage does not change the discovered target listing.
+                // This flag must remain stable as later batches need fewer neighbours.
+                discovery_limited: warnings.iter().any(|line| {
+                    !line.starts_with("context-incomplete:") && truncation_warning(line)
+                }),
             };
             let archived = match archive::append(
                 session,

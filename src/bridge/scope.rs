@@ -68,47 +68,92 @@ fn budget(code: &str, limit: usize, observed: usize) -> BudgetExceeded {
     }
 }
 
-// Directory and full scans share a bounded AST input plan, independent of archive capacity.
+pub(super) struct InputPlan {
+    pub targets: Vec<String>,
+    pub paths: Vec<String>,
+    pub limitations: Vec<String>,
+    pub required_manifests: BTreeSet<String>,
+    pub context_requirements: BTreeMap<String, Vec<String>>,
+}
+
+// Directory, full scans and ordinary on-demand reads share the same bounded input contract.
+// Select a target prefix using metadata first, then expand neighbours exactly once.
 pub(super) fn planned_inputs(
     project: &Project,
     config: &AnalysisConfig,
     candidates: &[String],
     known_paths: &BTreeSet<String>,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let mut count = candidates.len();
-    loop {
-        let targets = candidates[..count].to_vec();
-        let (contexts, cargo, clipped) =
-            demand::context_paths(project, config, &targets, known_paths)?;
-        let context_fits = !clipped
-            && targets.len() + contexts.len() <= MAX_SOURCE_INPUTS
-            && cargo.len() <= MAX_MANIFEST_INPUTS;
-        let mut paths = targets.clone();
-        paths.extend(cargo);
-        paths.extend(contexts);
-        let mut unique = BTreeSet::new();
-        paths.retain(|path| unique.insert(path.clone()));
-        let predicted = paths.iter().try_fold(0u64, |bytes, path| {
-            project
-                .stat(path)
-                .map(|stat| bytes.saturating_add(stat.size))
-        })?;
-        if context_fits && predicted <= MAX_BATCH_BYTES as u64 {
-            return Ok((targets, paths));
+) -> Result<InputPlan> {
+    let mut targets = Vec::new();
+    let mut manifests = BTreeSet::new();
+    let mut sizes = BTreeMap::new();
+    let byte_limit = config.max_total_bytes.min(MAX_BATCH_BYTES) as u64;
+    for candidate in candidates.iter().take(SCOPE_BATCH_FILES) {
+        let required = demand::required_manifests(project, config, candidate)?;
+        let mut next_manifests = manifests.clone();
+        next_manifests.extend(required);
+        let mut paths: BTreeSet<_> = targets.iter().cloned().collect();
+        paths.insert(candidate.clone());
+        paths.extend(next_manifests.iter().cloned());
+        let mut predicted = 0u64;
+        for path in paths {
+            let size = if let Some(size) = sizes.get(&path) {
+                *size
+            } else {
+                let size = project.stat(&path)?.size;
+                sizes.insert(path, size);
+                size
+            };
+            predicted = predicted.saturating_add(size);
         }
-        if count > 1 {
-            count = count.div_ceil(2);
-            continue;
+        if !targets.is_empty()
+            && (targets.len() + 1 > MAX_SOURCE_INPUTS
+                || next_manifests.len() > MAX_MANIFEST_INPUTS
+                || predicted > byte_limit)
+        {
+            break;
         }
-        if !context_fits {
+        if next_manifests.len() > MAX_MANIFEST_INPUTS {
             return Err(BridgeError::new(
                 "WORKING_SET_LIMIT",
-                "单个目标的必要上下文超过本批工作集边界；已提交结果保留，可选择更小范围",
+                format!(
+                    "目标 {candidate:?} 的必要包/配置清单超过单批边界（limit={MAX_MANIFEST_INPUTS}，observed={}）；未省略身份配置或猜测包归属，已提交结果保留",
+                    next_manifests.len()
+                ),
             ));
         }
-        // 单目标可能超过单文件/累计预算；交由实际读取步骤给出准确预算证据。
-        return Ok((targets, paths));
+        targets.push(candidate.clone());
+        manifests = next_manifests;
+        // A single target/required input may itself exceed a saved or physical byte budget.
+        // Keep it for the actual reader to report accurate evidence, without parsing neighbours.
+        if predicted > byte_limit {
+            break;
+        }
     }
+    if targets.is_empty() {
+        return Ok(InputPlan {
+            targets,
+            paths: Vec::new(),
+            limitations: Vec::new(),
+            required_manifests: BTreeSet::new(),
+            context_requirements: BTreeMap::new(),
+        });
+    }
+    let required: Vec<_> = manifests.into_iter().collect();
+    let contexts = demand::context_paths(project, config, &targets, known_paths, &required)?;
+    let mut paths = targets.clone();
+    paths.extend(required.iter().cloned());
+    paths.extend(contexts.manifests);
+    paths.extend(contexts.sources);
+    let mut seen = BTreeSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    Ok(InputPlan {
+        targets,
+        paths,
+        limitations: contexts.limitations,
+        required_manifests: required.into_iter().collect(),
+        context_requirements: contexts.requirements,
+    })
 }
 
 fn list_targets(
@@ -332,11 +377,7 @@ impl ScopeRun {
         Ok(())
     }
 
-    fn planned_paths(
-        &self,
-        project: &Project,
-        max_targets: usize,
-    ) -> Result<(Vec<String>, Vec<String>)> {
+    fn planned_paths(&self, project: &Project, max_targets: usize) -> Result<InputPlan> {
         let count = max_targets
             .clamp(1, SCOPE_BATCH_FILES)
             .min(self.total.saturating_sub(self.cursor));
@@ -366,7 +407,13 @@ impl ScopeRun {
         if self.cursor >= self.total {
             return Err(BridgeError::new("SCOPE_COMPLETE", "所选目录清单已处理完成"));
         }
-        let (planned_targets, paths) = self.planned_paths(project, max_targets)?;
+        let InputPlan {
+            targets: planned_targets,
+            paths,
+            limitations,
+            required_manifests,
+            context_requirements,
+        } = self.planned_paths(project, max_targets)?;
         let target_set: BTreeSet<_> = planned_targets.iter().map(String::as_str).collect();
         let open_paths: BTreeSet<_> = host::open_editors()
             .unwrap_or_default()
@@ -380,7 +427,7 @@ impl ScopeRun {
         let mut batch_bytes = 0usize;
         let mut total_bytes = ledger.values().map(|entry| entry.bytes).sum::<usize>();
         let mut evidence = Vec::new();
-        let mut warnings = Vec::new();
+        let mut warnings = limitations;
         if self.listing_truncated {
             warnings.push(
                 "目录发现达到上限；total 是当前已发现目标的下界，不能视为全目录总数。".into(),
@@ -393,15 +440,65 @@ impl ScopeRun {
             if target_set.contains(path.as_str()) {
                 attempted += 1;
             }
+            let optional =
+                !target_set.contains(path.as_str()) && !required_manifests.contains(path);
+            if optional && !demand::context_is_available(path, &context_requirements, &files) {
+                warnings.push(demand::context_warning(
+                    &planned_targets,
+                    "configuration-unavailable",
+                    path,
+                    0,
+                    1,
+                ));
+                continue;
+            }
             task.report(index as u32, Some(paths.len() as u32), Some(path));
-            let stat = project.stat(path)?;
+            let stat = match project.stat(path) {
+                Ok(stat) => stat,
+                Err(_) if optional => {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "source-unavailable",
+                        path,
+                        0,
+                        1,
+                    ));
+                    continue;
+                }
+                Err(error) if required_manifests.contains(path) => {
+                    return Err(demand::required_context_error(path, error));
+                }
+                Err(error) => return Err(error.into()),
+            };
             if stat.kind != FileKind::File {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "source-not-file",
+                        path,
+                        0,
+                        1,
+                    ));
+                    continue;
+                }
                 return Err(BridgeError::new(
                     "SOURCE_UNAVAILABLE",
-                    "目录任务不会读取非普通文件或符号链接",
+                    format!(
+                        "目录目标或其必要包/配置 {path:?} 不是普通文件；未回退到其它身份或配置"
+                    ),
                 ));
             }
             if stat.size > self.config.max_file_bytes as u64 {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "source-bytes",
+                        path,
+                        self.config.max_file_bytes as u64,
+                        stat.size,
+                    ));
+                    continue;
+                }
                 evidence.push(budget(
                     "maxFileBytes",
                     self.config.max_file_bytes,
@@ -410,10 +507,30 @@ impl ScopeRun {
                 break;
             }
             if !ledger.contains_key(path) && ledger.len() >= self.config.max_files {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "admitted-input-files",
+                        path,
+                        self.config.max_files as u64,
+                        ledger.len() as u64 + 1,
+                    ));
+                    continue;
+                }
                 evidence.push(budget("maxFiles", self.config.max_files, ledger.len() + 1));
                 break;
             }
             if batch_bytes.saturating_add(stat.size as usize) > MAX_BATCH_BYTES {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "input-bytes",
+                        path,
+                        MAX_BATCH_BYTES as u64,
+                        (batch_bytes as u64).saturating_add(stat.size),
+                    ));
+                    continue;
+                }
                 evidence.push(budget(
                     "batchMaxTotalBytes",
                     MAX_BATCH_BYTES,
@@ -421,7 +538,23 @@ impl ScopeRun {
                 ));
                 break;
             }
-            let text = project.read_file(path)?;
+            let text = match project.read_file(path) {
+                Ok(text) => text,
+                Err(_) if optional => {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "source-unavailable",
+                        path,
+                        0,
+                        1,
+                    ));
+                    continue;
+                }
+                Err(error) if required_manifests.contains(path) => {
+                    return Err(demand::required_context_error(path, error));
+                }
+                Err(error) => return Err(error.into()),
+            };
             let hash = content_hash(&text);
             let unsaved = open_paths.contains(path)
                 && project.read_bytes(path).map_or(true, |bytes| {
@@ -438,6 +571,16 @@ impl ScopeRun {
                 ));
             }
             if text.len() > self.config.max_file_bytes {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "source-bytes",
+                        path,
+                        self.config.max_file_bytes as u64,
+                        text.len() as u64,
+                    ));
+                    continue;
+                }
                 evidence.push(budget(
                     "maxFileBytes",
                     self.config.max_file_bytes,
@@ -446,6 +589,16 @@ impl ScopeRun {
                 break;
             }
             if batch_bytes.saturating_add(text.len()) > MAX_BATCH_BYTES {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "input-bytes",
+                        path,
+                        MAX_BATCH_BYTES as u64,
+                        batch_bytes.saturating_add(text.len()) as u64,
+                    ));
+                    continue;
+                }
                 evidence.push(budget(
                     "batchMaxTotalBytes",
                     MAX_BATCH_BYTES,
@@ -459,6 +612,16 @@ impl ScopeRun {
                 text.len()
             };
             if total_bytes.saturating_add(added) > self.config.max_total_bytes {
+                if optional {
+                    warnings.push(demand::context_warning(
+                        &planned_targets,
+                        "admitted-input-bytes",
+                        path,
+                        self.config.max_total_bytes as u64,
+                        total_bytes.saturating_add(added) as u64,
+                    ));
+                    continue;
+                }
                 evidence.push(budget(
                     "maxTotalBytes",
                     self.config.max_total_bytes,
@@ -496,7 +659,7 @@ impl ScopeRun {
             .len();
         #[cfg(test)]
         let snapshot = self.snapshot_with(next_cursor, &ledger);
-        let coverage = Coverage {
+        let mut coverage = Coverage {
             files_discovered: discovered,
             truncated: true,
             limitations: vec![format!(
@@ -505,6 +668,7 @@ impl ScopeRun {
             )],
             ..Default::default()
         };
+        coverage.limitations.extend(warnings.iter().cloned());
         Ok(ScopeBatch {
             input: ProjectInput {
                 root: self.root.clone(),
@@ -609,6 +773,117 @@ mod tests {
             known,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn unavailable_nearest_configuration_cannot_fall_back_to_an_ancestor() {
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        host.set_project_root(Some(ROOT));
+        host.add_dir("web");
+        host.add_file(
+            "web/main.ts",
+            "import { value } from '@own/value'; export const selected = value;\n",
+        );
+        host.add_file(
+            "tsconfig.json",
+            "{\"compilerOptions\":{\"paths\":{\"@own/*\":[\"wrong/*\"]}}}",
+        );
+        // SDK mock byte-only files are invisible to exists/stat. A same-name directory
+        // faithfully represents a visible configuration path that cannot be read as a file.
+        host.add_dir("web/tsconfig.json");
+        let project = host.invocation().project().unwrap();
+        assert!(project.exists("web/tsconfig.json").unwrap());
+        assert_eq!(
+            project.stat("web/tsconfig.json").unwrap().kind,
+            FileKind::Directory
+        );
+        assert!(project.read_file("web/tsconfig.json").is_err());
+        let config = AtlasConfig {
+            project_id: "unreadable-config".into(),
+            ..Default::default()
+        };
+        let run = ScopeRun::new(
+            &project,
+            ROOT,
+            &config,
+            &AnalysisSelection {
+                kind: "directory".into(),
+                path: "web".into(),
+                label: "web".into(),
+            },
+            BTreeSet::from(["web/main.ts".into()]),
+        )
+        .unwrap();
+        let task = host::begin_task("scope configuration fixture", true);
+        let error = run
+            .next_batch(&project, &task)
+            .err()
+            .expect("nearest configuration must be readable");
+        assert!(error.message.contains("web/tsconfig.json"));
+        assert!(error.message.contains("必要包/配置"));
+        assert_eq!(run.cursor, 0);
+        assert_eq!(run.input_usage()["maxFiles"], 0);
+    }
+
+    #[test]
+    fn input_plan_retains_nested_ancestor_manifests_without_substituting_root() {
+        let (host, config, mut known) = setup(0, 0);
+        host.add_file(
+            "workspace/Cargo.toml",
+            "[workspace]\nmembers=[\"crates/member\"]\n[workspace.package]\nversion=\"1.2.3\"\n",
+        );
+        host.add_file(
+            "workspace/crates/member/Cargo.toml",
+            "[package]\nname=\"member\"\nversion.workspace=true\n",
+        );
+        let target = "workspace/crates/member/src/lib.rs".to_string();
+        host.add_file(&target, "pub fn member() {}\n");
+        known.insert(target.clone());
+        let plan = planned_inputs(
+            &host.invocation().project().unwrap(),
+            &config.analysis,
+            std::slice::from_ref(&target),
+            &known,
+        )
+        .unwrap();
+        assert_eq!(plan.targets, vec![target]);
+        for required in [
+            "Cargo.toml",
+            "workspace/Cargo.toml",
+            "workspace/crates/member/Cargo.toml",
+        ] {
+            assert!(plan.paths.iter().any(|path| path == required), "{required}");
+        }
+    }
+
+    #[test]
+    fn a_single_target_does_not_guess_identity_when_required_manifests_exceed_the_window() {
+        let (host, config, _) = setup(0, 0);
+        let mut directory = String::new();
+        for index in 0..8 {
+            if !directory.is_empty() {
+                directory.push('/');
+            }
+            directory.push_str(&format!("level_{index}"));
+            host.add_file(
+                &format!("{directory}/Cargo.toml"),
+                &format!("[package]\nname=\"level-{index}\"\nversion=\"0.1.0\"\n"),
+            );
+        }
+        let target = format!("{directory}/src/lib.rs");
+        host.add_file(&target, "pub fn selected() {}\n");
+        let error = planned_inputs(
+            &host.invocation().project().unwrap(),
+            &config.analysis,
+            std::slice::from_ref(&target),
+            &BTreeSet::from([target.clone()]),
+        )
+        .err()
+        .expect("identity context must not be silently omitted");
+        assert_eq!(error.code, "WORKING_SET_LIMIT");
+        assert!(error.message.contains(&target));
+        assert!(error.message.contains("limit=8"));
+        assert!(error.message.contains("observed=9"));
     }
 
     #[test]

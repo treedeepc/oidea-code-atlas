@@ -588,131 +588,340 @@ fn valid_selection(session: &Session, selection: &AnalysisSelection) -> Result<A
     })
 }
 
+pub(super) struct ContextInputs {
+    pub sources: Vec<String>,
+    pub manifests: Vec<String>,
+    pub limitations: Vec<String>,
+    pub requirements: BTreeMap<String, Vec<String>>,
+}
+
+pub(super) fn context_warning(
+    targets: &[String],
+    reason: &str,
+    path: &str,
+    limit: u64,
+    observed: u64,
+) -> String {
+    let selected = targets
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "context-incomplete: targets=[{selected}]; reason={reason}; limit={limit}; observed>={observed}; context={path:?}; 本批仅保留有界邻居，未读取的跨文件关系仍为未知，后续目标继续分析"
+    )
+}
+
+pub(super) fn context_is_available(
+    path: &str,
+    requirements: &BTreeMap<String, Vec<String>>,
+    files: &[InputFile],
+) -> bool {
+    requirements.get(path).is_none_or(|required| {
+        required
+            .iter()
+            .all(|path| files.iter().any(|file| &file.path == path))
+    })
+}
+
+pub(super) fn required_context_error(path: &str, error: Error) -> BridgeError {
+    let error: BridgeError = error.into();
+    BridgeError::new(
+        &error.code,
+        format!(
+            "目标的必要包/配置 {path:?} 无法读取，未回退到其它包或配置：{}",
+            error.message
+        ),
+    )
+}
+
+/// Keep the nearest package identity and module configuration before optional neighbours.
+/// Rust may inherit from any ancestor workspace, not only a manifest at the project root.
+pub(super) fn required_manifests(
+    project: &Project,
+    config: &AnalysisConfig,
+    path: &str,
+) -> Result<Vec<String>> {
+    let rust = path.ends_with(".rs");
+    let mut directory = parent_path(path);
+    let mut manifests = Vec::new();
+    let mut package_found = false;
+    let mut config_found = false;
+    for _ in 0..64 {
+        let names: &[&str] = if rust {
+            &["Cargo.toml"]
+        } else {
+            &["package.json", "tsconfig.json", "jsconfig.json"]
+        };
+        let mut found_config_here = false;
+        for name in names {
+            if !rust
+                && ((*name == "package.json" && package_found)
+                    || (*name != "package.json" && config_found))
+            {
+                continue;
+            }
+            let candidate = if directory.is_empty() {
+                (*name).into()
+            } else {
+                format!("{directory}/{name}")
+            };
+            if !excluded(&candidate, config) && project.exists(&candidate)? {
+                manifests.push(candidate);
+                if *name == "package.json" {
+                    package_found = true;
+                } else if !rust {
+                    found_config_here = true;
+                }
+            }
+        }
+        config_found |= found_config_here;
+        if directory.is_empty() || (!rust && package_found && config_found) {
+            return Ok(manifests);
+        }
+        directory = parent_path(directory);
+    }
+    Err(BridgeError::new(
+        "WORKING_SET_LIMIT",
+        format!(
+            "目标 {path:?} 的必要包/配置祖先超过规划边界（limit=64，observed>=65）；未猜测包身份，已提交结果保留"
+        ),
+    ))
+}
+
+struct ContextCollector<'a> {
+    project: &'a Project,
+    config: &'a AnalysisConfig,
+    targets: &'a [String],
+    sources: BTreeSet<String>,
+    manifests: BTreeSet<String>,
+    bytes: u64,
+    limitations: BTreeMap<&'static str, String>,
+    requirements: BTreeMap<String, Vec<String>>,
+}
+
+impl ContextCollector<'_> {
+    fn notice(&mut self, reason: &'static str, path: &str, limit: u64, observed: u64) {
+        self.limitations
+            .entry(reason)
+            .or_insert_with(|| context_warning(self.targets, reason, path, limit, observed));
+    }
+
+    fn byte_limit(&self) -> u64 {
+        self.config.max_total_bytes.min(INPUT_BYTES) as u64
+    }
+
+    /// A neighbour and its own identity/configuration are admitted together.
+    /// Never use a neighbouring package/configuration that will not be in the actual input.
+    fn source(&mut self, path: &str) -> bool {
+        if self.sources.contains(path) || excluded(path, self.config) || !is_source_path(path) {
+            return false;
+        }
+        if self.sources.len() >= SOURCE_INPUT_FILES {
+            self.notice(
+                "source-files",
+                path,
+                SOURCE_INPUT_FILES as u64,
+                self.sources.len() as u64 + 1,
+            );
+            return false;
+        }
+        let stat = match self.project.stat(path) {
+            Ok(stat) => stat,
+            Err(_) => {
+                self.notice("source-unavailable", path, 0, 1);
+                return false;
+            }
+        };
+        if stat.kind != FileKind::File {
+            self.notice("source-not-file", path, 0, 1);
+            return false;
+        }
+        if stat.size > self.config.max_file_bytes as u64 {
+            self.notice(
+                "source-bytes",
+                path,
+                self.config.max_file_bytes as u64,
+                stat.size,
+            );
+            return false;
+        }
+        let required = match required_manifests(self.project, self.config, path) {
+            Ok(paths) => paths,
+            Err(error) => {
+                if error.code == "WORKING_SET_LIMIT" {
+                    self.notice("identity-depth", path, 64, 65);
+                } else {
+                    self.notice("identity-unavailable", path, 0, 1);
+                }
+                return false;
+            }
+        };
+        let additional: Vec<_> = required
+            .iter()
+            .filter(|path| !self.manifests.contains(*path))
+            .cloned()
+            .collect();
+        if self.manifests.len().saturating_add(additional.len()) > MANIFEST_INPUT_FILES {
+            self.notice(
+                "manifest-files",
+                path,
+                MANIFEST_INPUT_FILES as u64,
+                self.manifests.len().saturating_add(additional.len()) as u64,
+            );
+            return false;
+        }
+        let mut added_bytes = stat.size;
+        for manifest in &additional {
+            let Ok(stat) = self.project.stat(manifest) else {
+                self.notice("manifest-unavailable", manifest, 0, 1);
+                return false;
+            };
+            if stat.kind != FileKind::File {
+                self.notice("manifest-not-file", manifest, 0, 1);
+                return false;
+            }
+            if stat.size > self.config.max_file_bytes as u64 {
+                self.notice(
+                    "manifest-bytes",
+                    manifest,
+                    self.config.max_file_bytes as u64,
+                    stat.size,
+                );
+                return false;
+            }
+            added_bytes = added_bytes.saturating_add(stat.size);
+        }
+        if self.bytes.saturating_add(added_bytes) > self.byte_limit() {
+            self.notice(
+                "input-bytes",
+                path,
+                self.byte_limit(),
+                self.bytes.saturating_add(added_bytes),
+            );
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(added_bytes);
+        self.manifests.extend(additional);
+        self.sources.insert(path.into());
+        self.requirements.insert(path.into(), required);
+        true
+    }
+
+    fn optional_manifest(&mut self, path: &str) {
+        if self.manifests.contains(path) {
+            return;
+        }
+        if self.manifests.len() >= MANIFEST_INPUT_FILES {
+            self.notice(
+                "manifest-files",
+                path,
+                MANIFEST_INPUT_FILES as u64,
+                self.manifests.len() as u64 + 1,
+            );
+            return;
+        }
+        let Ok(stat) = self.project.stat(path) else {
+            self.notice("manifest-unavailable", path, 0, 1);
+            return;
+        };
+        if stat.kind != FileKind::File || stat.size > self.config.max_file_bytes as u64 {
+            self.notice(
+                "manifest-bytes",
+                path,
+                self.config.max_file_bytes as u64,
+                stat.size,
+            );
+            return;
+        }
+        if self.bytes.saturating_add(stat.size) > self.byte_limit() {
+            self.notice(
+                "input-bytes",
+                path,
+                self.byte_limit(),
+                self.bytes.saturating_add(stat.size),
+            );
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(stat.size);
+        self.manifests.insert(path.into());
+    }
+}
+
+/// Expand one admitted candidate only. A bounded neighbour window is useful evidence,
+/// not a requirement to fit the entire transitive import closure into the same call.
 pub(super) fn context_paths(
     project: &Project,
     config: &AnalysisConfig,
     targets: &[String],
     known_paths: &BTreeSet<String>,
-) -> Result<(Vec<String>, Vec<String>, bool)> {
-    let mut directories = BTreeSet::from([String::new()]);
-    let mut clipped = false;
-    for path in targets {
-        let mut directory = parent_path(path);
-        while !directory.is_empty() {
-            if directories.len() >= 64 {
-                clipped = true;
+    required: &[String],
+) -> Result<ContextInputs> {
+    let mut collector = ContextCollector {
+        project,
+        config,
+        targets,
+        sources: targets.iter().cloned().collect(),
+        manifests: required.iter().cloned().collect(),
+        bytes: 0,
+        limitations: BTreeMap::new(),
+        requirements: BTreeMap::new(),
+    };
+    let mut target_limited = false;
+    for path in collector.sources.iter().chain(collector.manifests.iter()) {
+        let stat = project.stat(path)?;
+        collector.bytes = collector.bytes.saturating_add(stat.size);
+        target_limited |= stat.kind != FileKind::File || stat.size > config.max_file_bytes as u64;
+    }
+    // Leave actual target/required-input rejection to the reader, which records exact budgets.
+    if target_limited || collector.bytes > collector.byte_limit() {
+        return Ok(ContextInputs {
+            sources: Vec::new(),
+            manifests: required.to_vec(),
+            limitations: Vec::new(),
+            requirements: BTreeMap::new(),
+        });
+    }
+
+    let mut locks = Vec::new();
+    let mut directories = BTreeSet::new();
+    for target in targets.iter().filter(|path| path.ends_with(".rs")) {
+        let mut directory = parent_path(target);
+        for _ in 0..64 {
+            if directories.insert(directory.to_string()) {
+                for name in ["mod.rs", "lib.rs", "main.rs"] {
+                    let path = if directory.is_empty() {
+                        name.into()
+                    } else {
+                        format!("{directory}/{name}")
+                    };
+                    if !excluded(&path, config) && project.exists(&path)? {
+                        collector.source(&path);
+                    }
+                }
+                if !directory.is_empty() {
+                    let path = format!("{directory}.rs");
+                    if !excluded(&path, config) && project.exists(&path)? {
+                        collector.source(&path);
+                    }
+                }
+                let lock = if directory.is_empty() {
+                    "Cargo.lock".into()
+                } else {
+                    format!("{directory}/Cargo.lock")
+                };
+                if !excluded(&lock, config) && project.exists(&lock)? {
+                    locks.push(lock);
+                }
+            }
+            if directory.is_empty() {
                 break;
             }
-            directories.insert(directory.to_string());
             directory = parent_path(directory);
         }
     }
-    let has_rust = targets.iter().any(|path| path.ends_with(".rs"));
-    let has_web = targets.iter().any(|path| !path.ends_with(".rs"));
-    let mut sources = BTreeSet::new();
-    let mut manifests = BTreeSet::new();
-    for directory in directories {
-        for name in language::CONTEXT_NAMES.iter().copied() {
-            if (name.ends_with(".rs") || matches!(name, "Cargo.toml" | "Cargo.lock")) && !has_rust
-                || !name.ends_with(".rs")
-                    && !matches!(name, "Cargo.toml" | "Cargo.lock")
-                    && !has_web
-                || is_source_path(name) && !name.ends_with(".rs")
-            {
-                continue;
-            }
-            let path = if directory.is_empty() {
-                name.into()
-            } else {
-                format!("{directory}/{name}")
-            };
-            if !excluded(&path, config) && project.exists(&path)? {
-                if is_source_path(&path) {
-                    sources.insert(path);
-                } else {
-                    manifests.insert(path);
-                }
-            }
-        }
-        if has_rust && !directory.is_empty() {
-            let path = format!("{directory}.rs");
-            if !excluded(&path, config) && project.exists(&path)? {
-                sources.insert(path);
-            }
-        }
-    }
-    if manifests.len() > MANIFEST_INPUT_FILES {
-        clipped = true;
-        manifests = manifests.into_iter().take(MANIFEST_INPUT_FILES).collect();
-    }
-    if has_web {
-        let (imports, imports_clipped) =
-            import_context_paths(project, config, targets, known_paths, &mut manifests)?;
-        sources.extend(imports);
-        clipped |= imports_clipped;
-    }
-    let targets: BTreeSet<_> = targets.iter().map(String::as_str).collect();
-    let mut sources: Vec<_> = sources
-        .into_iter()
-        .filter(|path| !targets.contains(path.as_str()))
-        .collect();
-    sources.sort_by_key(|path| {
-        (
-            path.matches('/').count(),
-            !analysis::schedule::is_entry(path),
-            path.clone(),
-        )
-    });
-    let manifests: Vec<_> = manifests.into_iter().collect();
-    clipped |= sources.len() + targets.len() > SOURCE_INPUT_FILES
-        || manifests.len() > MANIFEST_INPUT_FILES;
-    Ok((sources, manifests, clipped))
-}
 
-/// Neighbor files may belong to a different package or a more specific module configuration.
-fn neighbor_manifests(
-    project: &Project,
-    config: &AnalysisConfig,
-    path: &str,
-) -> Result<Option<BTreeSet<String>>> {
-    let mut found = BTreeSet::new();
-    let mut directory = parent_path(path);
-    for _ in 0..64 {
-        for name in language::MANIFEST_NAMES
-            .iter()
-            .copied()
-            .filter(|name| !name.starts_with("Cargo."))
-        {
-            let candidate = if directory.is_empty() {
-                name.into()
-            } else {
-                format!("{directory}/{name}")
-            };
-            if !excluded(&candidate, config) && project.exists(&candidate)? {
-                found.insert(candidate);
-            }
-        }
-        if directory.is_empty() {
-            return Ok(Some(found));
-        }
-        directory = parent_path(directory);
-    }
-    Ok(None)
-}
-
-/// 只沿当前目标中的静态依赖读取有限邻居；不扫描 node_modules 或执行编译器。
-/// 配置预读取与最终输入共享同一有界清单，不能用未保留的配置影响缓存身份。
-fn import_context_paths(
-    project: &Project,
-    config: &AnalysisConfig,
-    targets: &[String],
-    known_paths: &BTreeSet<String>,
-    manifests: &mut BTreeSet<String>,
-) -> Result<(BTreeSet<String>, bool)> {
-    let mut configs = Vec::new();
-    let mut loaded_configs = BTreeSet::new();
-    let mut bytes = 0usize;
-    let mut clipped = false;
     let mut known = known_paths.clone();
     known.extend(targets.iter().cloned());
     let mut queue: VecDeque<_> = targets
@@ -721,73 +930,137 @@ fn import_context_paths(
         .cloned()
         .collect();
     let mut visited = BTreeSet::new();
-    let mut imported = BTreeSet::new();
-    let limit = SOURCE_INPUT_FILES.saturating_sub(targets.len());
-    let mut planned_bytes = targets
-        .iter()
-        .chain(manifests.iter())
-        .filter_map(|path| project.stat(path).ok())
-        .fold(0u64, |total, stat| total.saturating_add(stat.size));
-    let planned_limit = config.max_total_bytes.min(INPUT_BYTES) as u64;
+    let mut loaded_configs = BTreeSet::new();
+    let mut unavailable_configs = BTreeSet::new();
+    let mut configs = Vec::new();
+    let mut scanned_bytes = 0usize;
     while let Some(path) = queue.pop_front() {
-        if visited.len() >= SOURCE_INPUT_FILES {
-            clipped = true;
-            break;
-        }
         if !visited.insert(path.clone()) {
             continue;
         }
-        for config_path in manifests.iter().filter(|path| {
-            matches!(
-                path.rsplit('/').next(),
-                Some("tsconfig.json" | "jsconfig.json")
-            )
-        }) {
-            if !loaded_configs.insert(config_path.clone()) {
-                continue;
-            }
-            let Ok(stat) = project.stat(config_path) else {
-                clipped = true;
-                continue;
+        // Only retained configs participate; failed nearest configs cannot fall through to aliases
+        // from a farther ancestor while planning dependencies.
+        let pending_configs: Vec<_> = collector
+            .manifests
+            .iter()
+            .filter(|path| {
+                matches!(
+                    path.rsplit('/').next(),
+                    Some("tsconfig.json" | "jsconfig.json")
+                )
+            })
+            .filter(|path| !loaded_configs.contains(*path))
+            .cloned()
+            .collect();
+        for config_path in pending_configs {
+            loaded_configs.insert(config_path.clone());
+            let limit = config.max_file_bytes.min(256 * 1024);
+            let stat = match project.stat(&config_path) {
+                Ok(stat) if stat.kind == FileKind::File => stat,
+                _ => {
+                    collector.notice("configuration-unavailable", &config_path, 0, 1);
+                    unavailable_configs.insert(config_path);
+                    continue;
+                }
             };
-            if stat.kind != FileKind::File
-                || stat.size > config.max_file_bytes.min(256 * 1024) as u64
-            {
-                clipped = true;
+            if stat.size > limit as u64 {
+                collector.notice("configuration-bytes", &config_path, limit as u64, stat.size);
+                unavailable_configs.insert(config_path);
                 continue;
             }
-            let Ok(text) = project.read_file(config_path) else {
-                clipped = true;
-                continue;
+            let text = match project.read_file(&config_path) {
+                Ok(text) => text,
+                Err(_) => {
+                    collector.notice("configuration-unavailable", &config_path, 0, 1);
+                    unavailable_configs.insert(config_path);
+                    continue;
+                }
             };
-            if text.len() > config.max_file_bytes.min(256 * 1024)
-                || bytes.saturating_add(text.len()) > INPUT_BYTES
-            {
-                clipped = true;
+            if text.len() > limit {
+                collector.notice(
+                    "configuration-bytes",
+                    &config_path,
+                    limit as u64,
+                    text.len() as u64,
+                );
+                unavailable_configs.insert(config_path);
                 continue;
             }
-            bytes += text.len();
-            configs.push((config_path.clone(), text));
+            if scanned_bytes.saturating_add(text.len()) > INPUT_BYTES {
+                collector.notice(
+                    "planning-bytes",
+                    &config_path,
+                    INPUT_BYTES as u64,
+                    scanned_bytes.saturating_add(text.len()) as u64,
+                );
+                unavailable_configs.insert(config_path);
+                continue;
+            }
+            scanned_bytes += text.len();
+            configs.push((config_path, text));
         }
-        let Ok(stat) = project.stat(&path) else {
-            continue;
-        };
-        if stat.kind != FileKind::File
-            || stat.size > config.max_file_bytes as u64
-            || bytes.saturating_add(stat.size as usize) > INPUT_BYTES
+        if required_manifests(project, config, &path)?
+            .iter()
+            .any(|path| unavailable_configs.contains(path))
         {
-            clipped = true;
             continue;
         }
-        let Ok(text) = project.read_file(&path) else {
-            continue;
+        let stat = match project.stat(&path) {
+            Ok(stat) if stat.kind == FileKind::File => stat,
+            _ => {
+                collector.notice("source-unavailable", &path, 0, 1);
+                continue;
+            }
         };
-        if text.len() > config.max_file_bytes || bytes.saturating_add(text.len()) > INPUT_BYTES {
-            clipped = true;
+        if stat.size > config.max_file_bytes as u64 {
+            collector.notice(
+                "source-bytes",
+                &path,
+                config.max_file_bytes as u64,
+                stat.size,
+            );
             continue;
         }
-        bytes += text.len();
-        for request in analysis::source_dependencies(&path, &text) {
+        if scanned_bytes.saturating_add(stat.size as usize) > INPUT_BYTES {
+            collector.notice(
+                "planning-bytes",
+                &path,
+                INPUT_BYTES as u64,
+                (scanned_bytes as u64).saturating_add(stat.size),
+            );
+            continue;
+        }
+        let text = match project.read_file(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                collector.notice("source-unavailable", &path, 0, 1);
+                continue;
+            }
+        };
+        if text.len() > config.max_file_bytes {
+            collector.notice(
+                "source-bytes",
+                &path,
+                config.max_file_bytes as u64,
+                text.len() as u64,
+            );
+            continue;
+        }
+        if scanned_bytes.saturating_add(text.len()) > INPUT_BYTES {
+            collector.notice(
+                "planning-bytes",
+                &path,
+                INPUT_BYTES as u64,
+                scanned_bytes.saturating_add(text.len()) as u64,
+            );
+            continue;
+        }
+        scanned_bytes += text.len();
+        let dependencies = analysis::source_dependencies(&path, &text);
+        if dependencies.len() >= 128 {
+            collector.notice("dependency-window", &path, 128, dependencies.len() as u64);
+        }
+        for request in dependencies {
             let Some(dependency) = analysis::resolve_source_path(
                 &request.resolution_path,
                 &request.specifier,
@@ -796,61 +1069,25 @@ fn import_context_paths(
             ) else {
                 continue;
             };
-            if excluded(&dependency, config)
-                || !is_source_path(&dependency)
-                || targets.contains(&dependency)
-                || imported.contains(&dependency)
-            {
-                continue;
+            if collector.source(&dependency) {
+                queue.push_back(dependency);
             }
-            if imported.len() >= limit {
-                clipped = true;
-                break;
-            }
-            let Ok(stat) = project.stat(&dependency) else {
-                continue;
-            };
-            if stat.kind != FileKind::File || stat.size > config.max_file_bytes as u64 {
-                clipped = true;
-                continue;
-            }
-            let Some(dependency_manifests) = neighbor_manifests(project, config, &dependency)?
-            else {
-                clipped = true;
-                continue;
-            };
-            let additional: Vec<_> = dependency_manifests
-                .difference(manifests)
-                .cloned()
-                .collect();
-            if manifests.len().saturating_add(additional.len()) > MANIFEST_INPUT_FILES {
-                clipped = true;
-                continue;
-            }
-            let mut additional_bytes = stat.size;
-            let mut available = true;
-            for manifest in &additional {
-                let Ok(stat) = project.stat(manifest) else {
-                    available = false;
-                    break;
-                };
-                if stat.kind != FileKind::File || stat.size > config.max_file_bytes as u64 {
-                    available = false;
-                    break;
-                }
-                additional_bytes = additional_bytes.saturating_add(stat.size);
-            }
-            if !available || planned_bytes.saturating_add(additional_bytes) > planned_limit {
-                clipped = true;
-                continue;
-            }
-            planned_bytes = planned_bytes.saturating_add(additional_bytes);
-            manifests.extend(additional);
-            imported.insert(dependency.clone());
-            queue.push_back(dependency);
         }
     }
-    Ok((imported, clipped))
+    // Locks improve dependency resolution but cannot displace a target's identity/configuration.
+    for lock in locks {
+        collector.optional_manifest(&lock);
+    }
+    Ok(ContextInputs {
+        sources: collector
+            .sources
+            .into_iter()
+            .filter(|path| !targets.contains(path))
+            .collect(),
+        manifests: collector.manifests.into_iter().collect(),
+        limitations: collector.limitations.into_values().collect(),
+        requirements: collector.requirements,
+    })
 }
 
 fn collect_inputs(
@@ -861,25 +1098,17 @@ fn collect_inputs(
     task: &host::Task,
 ) -> Result<(ProjectInput, Vec<String>)> {
     let config = effective_config(&session.workspace.config.analysis);
-    let (contexts, manifests, clipped) = context_paths(
+    let plan = scope::planned_inputs(
         project,
         &session.workspace.config.analysis,
         targets,
         &session.demand.known_paths(),
     )?;
-    let mut paths: Vec<_> = targets.iter().take(PAGE_FILES).cloned().collect();
-    paths.extend(manifests.into_iter().take(MANIFEST_INPUT_FILES));
-    paths.extend(
-        contexts
-            .into_iter()
-            .take(SOURCE_INPUT_FILES.saturating_sub(targets.len())),
-    );
-    let mut seen = BTreeSet::new();
-    paths.retain(|path| seen.insert(path.clone()));
-    let mut warnings = Vec::new();
-    if clipped {
-        warnings.push("按需上下文达到单次边界，未读取的模块与依赖仍视为未知。".into());
-    }
+    let targets = plan.targets;
+    let paths = plan.paths;
+    let mut warnings = plan.limitations;
+    let required_manifests = plan.required_manifests;
+    let context_requirements = plan.context_requirements;
     let open_paths: BTreeSet<_> = host::open_editors()
         .unwrap_or_default()
         .into_iter()
@@ -891,35 +1120,98 @@ fn collect_inputs(
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
+        let optional = !targets.contains(path) && !required_manifests.contains(path);
+        if optional && !context_is_available(path, &context_requirements, &files) {
+            warnings.push(context_warning(
+                &targets,
+                "configuration-unavailable",
+                path,
+                0,
+                1,
+            ));
+            continue;
+        }
         task.report(index as u32, Some(paths.len() as u32), Some(path));
         if let Ok(stat) = project.stat(path)
             && (stat.kind != FileKind::File || stat.size > config.max_file_bytes as u64)
         {
+            if required_manifests.contains(path) {
+                return Err(BridgeError::new(
+                    "SOURCE_CONTEXT_UNAVAILABLE",
+                    format!(
+                        "目标的必要包/配置 {path:?} 不是普通文件或超过读取上限；未回退到其它配置"
+                    ),
+                ));
+            }
             if single_file && targets.first() == Some(path) {
                 return Err(BridgeError::new(
                     "SOURCE_LIMIT",
                     "所选文件不是普通文件或超过单文件读取上限",
                 ));
             }
-            warnings.push(format!("按需读取跳过非普通文件或过大文件：{path}"));
+            if optional {
+                warnings.push(context_warning(
+                    &targets,
+                    "source-bytes",
+                    path,
+                    config.max_file_bytes as u64,
+                    stat.size,
+                ));
+            } else {
+                warnings.push(format!("按需读取跳过非普通文件或过大文件：{path}"));
+            }
             continue;
         }
         let text = match project.read_file(path) {
             Ok(text) => text,
+            Err(error) if required_manifests.contains(path) => {
+                return Err(required_context_error(path, error));
+            }
             Err(error) if single_file && targets.first() == Some(path) => return Err(error.into()),
             Err(error) => {
-                warnings.push(format!("按需读取失败：{path}：{error}"));
+                if optional {
+                    warnings.push(context_warning(&targets, "source-unavailable", path, 0, 1));
+                } else {
+                    warnings.push(format!("按需读取失败：{path}：{error}"));
+                }
                 continue;
             }
         };
         if text.len() > config.max_file_bytes || total_bytes + text.len() > config.max_total_bytes {
+            if required_manifests.contains(path) {
+                return Err(BridgeError::new(
+                    "SOURCE_CONTEXT_UNAVAILABLE",
+                    format!(
+                        "目标的必要包/配置 {path:?} 实际内容超过本次读取边界；未回退到其它配置"
+                    ),
+                ));
+            }
             if single_file && targets.first() == Some(path) {
                 return Err(BridgeError::new(
                     "SOURCE_LIMIT",
                     "所选文件超过本次按需读取预算",
                 ));
             }
-            warnings.push(format!("按需读取预算已满，未读取：{path}"));
+            if optional {
+                let (reason, limit, observed) = if text.len() > config.max_file_bytes {
+                    ("source-bytes", config.max_file_bytes, text.len())
+                } else {
+                    (
+                        "input-bytes",
+                        config.max_total_bytes,
+                        total_bytes + text.len(),
+                    )
+                };
+                warnings.push(context_warning(
+                    &targets,
+                    reason,
+                    path,
+                    limit as u64,
+                    observed as u64,
+                ));
+            } else {
+                warnings.push(format!("按需读取预算已满，未读取：{path}"));
+            }
             continue;
         }
         total_bytes += text.len();
@@ -948,7 +1240,7 @@ fn collect_inputs(
         .chain(files.iter().map(|file| file.path.as_str()))
         .collect::<BTreeSet<_>>()
         .len();
-    let initial_coverage = Coverage {
+    let mut initial_coverage = Coverage {
         files_discovered: discovered,
         truncated: true,
         limitations: vec![
@@ -957,6 +1249,9 @@ fn collect_inputs(
         ],
         ..Default::default()
     };
+    initial_coverage
+        .limitations
+        .extend(warnings.iter().cloned());
     Ok((
         ProjectInput {
             root: session.root.clone(),
