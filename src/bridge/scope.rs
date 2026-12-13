@@ -2,7 +2,7 @@
 //! 普通目录展开不调用这里，清单与上下文都不能越界成全仓源码扫描。
 use super::*;
 
-pub(super) const SCOPE_BATCH_FILES: usize = 16;
+pub(super) const SCOPE_BATCH_FILES: usize = 64;
 const MAX_SOURCE_INPUTS: usize = 32;
 const MAX_MANIFEST_INPUTS: usize = 8;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;

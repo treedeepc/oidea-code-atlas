@@ -3,8 +3,11 @@
 //! 每批内可以确认语法调用；跨批关系不冒充已确认边，覆盖标记始终明确。
 use super::*;
 
-// Wasm 宿主只给 256 MiB，单批缩到 8 个源码文件，避免 AST、增量图与 JSON 同驻峰值。
-pub(super) const BATCH_FILES: usize = 8;
+// 首批保守读取 16 个目标；成功后逐步扩大，工作集/归档触限则减半。
+// 64 只是目标数上限，单批字节、图数据与宿主 fuel/内存限制仍独立生效。
+pub(super) const BATCH_FILES: usize = 64;
+const INITIAL_BATCH_FILES: usize = 32;
+const BATCH_GROW_AFTER: usize = 3;
 // 全量地图一旦超过这个体积，降级为结构摘要，详细函数在文件点击时按需分析。
 // 这不是用户调整的逻辑分析预算，而是 256 MiB Wasm 的物理内存保护阀。
 pub(super) const FULL_STAGING_MAX_BYTES: usize = 12 * 1024 * 1024;
@@ -116,6 +119,8 @@ pub(super) struct AnalysisProgress {
     // 仅供当前运行调度；恢复记录继续只描述已经提交的归档前缀。
     #[serde(skip)]
     batch_limit: Option<usize>,
+    #[serde(skip)]
+    successful_batches: usize,
 }
 
 impl AnalysisProgress {
@@ -125,7 +130,36 @@ impl AnalysisProgress {
         } else {
             BATCH_FILES
         };
-        self.batch_limit.unwrap_or(maximum).clamp(1, maximum)
+        self.batch_limit
+            .unwrap_or(INITIAL_BATCH_FILES.min(maximum))
+            .clamp(1, maximum)
+    }
+
+    fn batch_rejected(&mut self, next_limit: usize) {
+        self.batch_limit = Some(next_limit.clamp(1, self.batch_size()));
+        self.successful_batches = 0;
+    }
+
+    fn batch_committed(&mut self, processed: usize, remaining: usize) {
+        if remaining == 0 {
+            return;
+        }
+        // 最后一批不足目标数不代表资源紧张，不能因此把下批上限降下来。
+        let current = self.batch_size();
+        if processed < current {
+            return;
+        }
+        self.successful_batches += 1;
+        if self.successful_batches >= BATCH_GROW_AFTER {
+            self.batch_limit = Some(
+                (current + current.div_ceil(2)).min(if self.scope.is_some() {
+                    scope::SCOPE_BATCH_FILES
+                } else {
+                    BATCH_FILES
+                }),
+            );
+            self.successful_batches = 0;
+        }
     }
 }
 
@@ -879,7 +913,7 @@ impl AtlasBridge {
         batch_limit: usize,
         attempted: usize,
     ) -> Result<()> {
-        progress.batch_limit = Some(batch_limit.clamp(1, progress.batch_size()));
+        progress.batch_rejected(batch_limit);
         let task = session.analysis_task.as_mut().ok_or_else(|| {
             BridgeError::new("ANALYSIS_TASK_NOT_FOUND", "缩批重试缺少当前分析任务")
         })?;
@@ -1032,6 +1066,7 @@ impl AtlasBridge {
             total: 0,
             scope: None,
             batch_limit: None,
+            successful_batches: 0,
             task: Some(task.clone()),
             archive: Some(archive::Checkpoint {
                 run_id: task.id.clone(),
@@ -1514,7 +1549,10 @@ impl AtlasBridge {
             (part, warnings, page, archived)
         };
         // Archive manifest is the commit point. Later preview/checkpoint writes cannot roll it back.
-        progress.batch_limit = Some(page.targets.len());
+        progress.batch_committed(
+            page.targets.len(),
+            page.total.saturating_sub(page.next_cursor),
+        );
         progress.cursor = page.next_cursor;
         progress.total = page.total;
         progress.listing_hash = page.signature;
@@ -1724,6 +1762,7 @@ impl AtlasBridge {
             total: 0,
             scope: Some(selection),
             batch_limit: None,
+            successful_batches: 0,
             task: Some(task.clone()),
             archive: Some(archive::Checkpoint {
                 run_id: task.id.clone(),
@@ -2131,7 +2170,10 @@ impl AtlasBridge {
             (batch, part, next_run, archived)
         };
         let completed = archived.summary.progress.completed;
-        progress.batch_limit = Some(batch.targets.len());
+        progress.batch_committed(
+            batch.targets.len(),
+            next_run.total.saturating_sub(next_run.cursor),
+        );
         progress.cursor = next_run.cursor;
         progress.total = next_run.total;
         progress
@@ -2317,13 +2359,14 @@ mod count_budget_tests {
                 task: Some(task(total, "full")),
                 archive: None,
                 batch_limit: Some(2),
+                successful_batches: 0,
             };
             assert_eq!(progress.clone().batch_size(), 2);
             save_progress(&files, Some(&progress)).unwrap();
             let restored = load_progress(&files).unwrap().unwrap();
             assert_eq!(restored.cursor, total - BATCH_FILES);
             assert_eq!(restored.total, total);
-            assert_eq!(restored.batch_size(), BATCH_FILES);
+            assert_eq!(restored.batch_size(), INITIAL_BATCH_FILES);
             assert!(restored.batch_limit.is_none());
         }
         let mut invalid = load_progress(&files).unwrap().unwrap();
@@ -2343,6 +2386,49 @@ mod count_budget_tests {
             load_progress(&files).unwrap().unwrap().total,
             MAX_ANALYSIS_FILES
         );
+    }
+
+    #[test]
+    fn batch_limit_recovers_after_three_successful_commits() {
+        let mut progress = AnalysisProgress {
+            project_id: "test".into(),
+            config_hash: "config".into(),
+            listing_hash: "listing".into(),
+            snapshot_id: "snapshot".into(),
+            cursor: 0,
+            total: 1000,
+            scope: None,
+            task: None,
+            archive: None,
+            batch_limit: None,
+            successful_batches: 0,
+        };
+        assert_eq!(progress.batch_size(), INITIAL_BATCH_FILES);
+        progress.batch_rejected(4);
+        assert_eq!(progress.batch_size(), 4);
+        for _ in 0..2 {
+            progress.batch_committed(4, 900);
+        }
+        assert_eq!(progress.batch_size(), 4);
+        progress.batch_committed(4, 900);
+        assert_eq!(progress.batch_size(), 6);
+        progress.batch_committed(6, 900);
+        progress.batch_rejected(3);
+        assert_eq!(progress.batch_size(), 3);
+        for _ in 0..3 {
+            progress.batch_committed(3, 900);
+        }
+        assert_eq!(progress.batch_size(), 5);
+        // 尾页不足不能误认为触限，亦不应自动降低下一批上限。
+        progress.batch_committed(2, 800);
+        assert_eq!(progress.batch_size(), 5);
+        for _ in 0..30 {
+            let size = progress.batch_size();
+            progress.batch_committed(size, 100);
+        }
+        assert_eq!(progress.batch_size(), BATCH_FILES);
+        progress.batch_rejected(8);
+        assert_eq!(progress.batch_size(), 8);
     }
 
     #[test]
