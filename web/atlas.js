@@ -1298,10 +1298,10 @@ function renderStatus() {
   $("save-view").disabled = !connected || !currentProject(state) || isBusy("save-view");
   $("restore-view").disabled = !state.graph;
   $("format-map").disabled = !state.graph;
-  for (const [id, mode] of [["open-window", "window"], ["dock-window", "dockPinned"]]) {
+  for (const [id, mode] of [["open-window", "window"], ["float-window", "float"], ["dock-window", "dockPinned"]]) {
     const supported = state.capabilities.windowModeRequests === true && array(state.capabilities.windowModes).includes(mode);
     $(id).disabled = !connected || !currentProject(state) || !supported || isBusy("set-window-mode") || mode === "window" && ui.windowUnsupported;
-    $(id).title = mode === "window" && ui.windowUnsupported ? "当前 IDE 不支持插件独立窗口；请使用支持此功能的 OpenIDEA 版本" : supported ? (mode === "window" ? "请求宿主原生独立窗口；实际支持由宿主执行结果确认" : "请求宿主将 Atlas 停靠回主窗口") :
+    $(id).title = mode === "window" && ui.windowUnsupported ? "当前 IDE 不支持插件独立窗口；请使用支持此功能的 OpenIDEA 版本" : supported ? (mode === "window" ? "请求宿主原生独立窗口；实际支持由宿主执行结果确认" : mode === "float" ? "请求宿主将 Atlas 切换为浮动窗口" : "请求宿主将 Atlas 停靠回主窗口") :
       "当前连接未提供窗口切换请求接口";
   }
   $("export").disabled = !connected || !currentProject(state) || isBusy("export");
@@ -3084,6 +3084,7 @@ function setupEvents() {
   $("save-view").addEventListener("click", saveView);
   $("restore-view").addEventListener("click", restoreSavedView);
   $("open-window").addEventListener("click", () => send("set-window-mode", { mode: "window" }));
+  $("float-window").addEventListener("click", () => send("set-window-mode", { mode: "float" }));
   $("dock-window").addEventListener("click", () => send("set-window-mode", { mode: "dockPinned" }));
   $("export").addEventListener("click", () => send("export"));
   $("import-open").addEventListener("click", () => $("import-dialog").showModal());

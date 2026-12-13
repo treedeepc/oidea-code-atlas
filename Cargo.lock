@@ -114,7 +114,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -393,7 +393,7 @@ dependencies = [
 [[package]]
 name = "openidea-plugin"
 version = "0.1.0"
-source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.59#d63a0b9f5c0ceb86777fb662656c304871606fb2"
+source = "git+https://github.com/l0ng-ai/openidea?tag=v0.1.60#f18c9e997d31e658cfba4287756e738eab88f0a6"
 dependencies = [
  "serde",
  "serde_json",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-treedeep-atlas"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "cssparser",
  "html5gum",

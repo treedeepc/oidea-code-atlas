@@ -537,7 +537,7 @@ impl AtlasBridge {
                 "hostAgentPrefill":true,"hostAgentExecution":false,"hostAgentLifecycle":false,
                 "hostAgentResultFile":true,"hostAgentResultImport":true,"compatibleApi":true,
                 "semantic":true,"externalSources":true,"cargoMetadata":true,"streaming":true,"cancel":true,
-                "windowModeRequests":true,"windowModes":["window","dockPinned"],
+                "windowModeRequests":true,"windowModes":["window","float","dockPinned"],
                 "windowModeStatus":"host-command-required",
                 "backend":session.workspace.config.ai.mode,"granted":self.grants
             }
@@ -2314,6 +2314,10 @@ impl AtlasBridge {
                 "toolwindow.viewMode.window",
                 "已请求宿主将 Atlas 切换为独立窗口；实际创建结果由宿主提示。",
             ),
+            "float" => (
+                "toolwindow.viewMode.float",
+                "已请求宿主将 Atlas 切换为浮动窗口。",
+            ),
             "dockPinned" => (
                 "toolwindow.viewMode.dockPinned",
                 "已请求宿主将 Atlas 恢复为停靠窗口。",
@@ -2321,7 +2325,7 @@ impl AtlasBridge {
             _ => {
                 return Err(BridgeError::new(
                     "INVALID_REQUEST",
-                    "窗口模式仅支持 window 或 dockPinned",
+                    "窗口模式仅支持 window、float 或 dockPinned",
                 ));
             }
         };

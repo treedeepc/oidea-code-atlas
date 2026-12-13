@@ -1502,6 +1502,7 @@ fn native_window_request_is_fixed_permission_gated_and_project_bound() {
     let calls = Rc::new(RefCell::new(Vec::<String>::new()));
     for action in [
         "toolwindow.viewMode.window",
+        "toolwindow.viewMode.float",
         "toolwindow.viewMode.dockPinned",
     ] {
         let calls = calls.clone();
@@ -1527,7 +1528,7 @@ fn native_window_request_is_fixed_permission_gated_and_project_bound() {
         .chain(std::iter::once("ide.commands"))
         .collect::<Vec<_>>();
     let host = host.with_capabilities(&capabilities);
-    for mode in ["window", "dockPinned"] {
+    for mode in ["window", "float", "dockPinned"] {
         let result = success(&mut plugin, &host, "set-window-mode", json!({"mode":mode}));
         assert_eq!(result["status"], "requested");
         assert_eq!(result["mode"], mode);
@@ -1536,9 +1537,9 @@ fn native_window_request_is_fixed_permission_gated_and_project_bound() {
             "接受动作不能伪报原生窗口已创建"
         );
     }
-    assert_eq!(calls.borrow().len(), 2);
+    assert_eq!(calls.borrow().len(), 3);
     for payload in [
-        json!({"mode":"float"}),
+        json!({"mode":"invalid"}),
         json!({"mode":"window","windowId":"plugin.other.panel"}),
         json!({"mode":"window","command":"other.action"}),
     ] {
@@ -1556,7 +1557,7 @@ fn native_window_request_is_fixed_permission_gated_and_project_bound() {
         )["error"]["code"],
         "PROJECT_MISMATCH"
     );
-    assert_eq!(calls.borrow().len(), 2);
+    assert_eq!(calls.borrow().len(), 3);
     assert_eq!(
         success(&mut plugin, &host, "ready", json!({}))["workspace"]["revision"],
         state["workspace"]["revision"]
@@ -1566,7 +1567,7 @@ fn native_window_request_is_fixed_permission_gated_and_project_bound() {
         .unwrap()
         .unwrap();
     assert!(requested.contains("已请求"));
-    assert_eq!(calls.borrow().len(), 3);
+    assert_eq!(calls.borrow().len(), 4);
     host.set_project_root(None);
     assert_eq!(
         send(
@@ -1577,7 +1578,7 @@ fn native_window_request_is_fixed_permission_gated_and_project_bound() {
         )["error"]["code"],
         "NO_PROJECT"
     );
-    assert_eq!(calls.borrow().len(), 3);
+    assert_eq!(calls.borrow().len(), 4);
 }
 
 #[test]
