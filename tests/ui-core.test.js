@@ -308,14 +308,19 @@ describe("图可见性与有界证据", () => {
     expect(ancestors("lib", index).length).toBeLessThan(4);
     expect(descendants("root", index).size).toBeLessThanOrEqual(graph.nodes.length);
   });
-  test("渲染上限优先保留选择与路径，全量等价列表仍保留结果", () => {
+  test("渲染上限优先保留选择及其祖先，路径连同完整层级在足够预算内保留", () => {
     const { graph } = makeFixture(), view = baseView(graph);
     view.expanded.push("index", "store", "dep"); view.selectedNode = "dep-fn"; view.path = ["build"];
     const result = visibleGraph(graph, view, { limit: 3 });
     expect(result.nodes).toHaveLength(3);
     expect(result.truncated).toBe(true);
     expect(ids(result.nodes)).toContain("dep-fn");
-    expect(ids(result.nodes)).toContain("build");
+    expect(ids(result.nodes)).toContain("dep");
+    expect(ids(result.allNodes)).toContain("build");
+    // 3 个位置不足以同时容纳两条完整父链，不再通过删除祖先把深层端点平铺。
+    const expandedBudget = visibleGraph(graph, view, { limit: 7 });
+    expect(ids(expandedBudget.nodes)).toEqual(expect.arrayContaining(["dep", "dep-fn", "root", "pkg", "lib", "index", "build"]));
+    expect(expandedBudget.nodes).toHaveLength(7);
     expect(result.allNodes.length).toBeGreaterThan(3);
     const layout = layoutGraph(result.nodes, graph);
     expect([...layout.positions.values()].every(p => Number.isFinite(p.x + p.y))).toBe(true);
@@ -981,12 +986,21 @@ describe("文件中心直接关系", () => {
     expect(JSON.stringify(graph)).toBe(before);
   });
 
-  test("包根范围显示源码文件与实际外部引用，代表节点缺席仍按范围恢复", () => {
+  test("包根范围显示独立包和target层，代表节点缺席仍可逐层恢复源码与实际外部引用", () => {
     const { graph, view } = fixture();
     view.expanded = []; view.focusedNode = "removed-representative";
     const result = visibleGraph(graph, view, { scopeMode: "path-relations",
       analysisScope: { kind: "package", path: "", label: "fixture" } });
-    expect(result.fileScope.centerIds).toEqual(expect.arrayContaining(["a", "b", "c", "d", "nested-file"]));
+    expect(result.fileScope.centerIds).toEqual(["pkg"]);
+    expect(result.fileScope.scopeIds).toEqual(expect.arrayContaining(["pkg", "lib", "a", "b", "c", "d", "nested-file"]));
+    const grouped = visibleGraph(graph, { ...view, expanded: ["pkg"] }, { scopeMode: "path-relations",
+      analysisScope: { kind: "package", path: "", label: "fixture" } });
+    expect(grouped.fileScope.centerIds).toEqual(["pkg", "lib"]);
+    const opened = visibleGraph(graph, { ...view, expanded: ["pkg", "lib"] }, { scopeMode: "path-relations",
+      analysisScope: { kind: "package", path: "", label: "fixture" } });
+    expect(opened.fileScope.centerIds).toEqual(expect.arrayContaining(["pkg", "lib", "a", "b", "c", "d"]));
+    expect(opened.fileScope.centerIds).not.toContain("nested-file");
+    expect(opened.edges.some(edge => edge.kind === "contains" && edge.from === "lib" && edge.to === "a")).toBe(true);
     expect(result.fileScope.centerIds).not.toContain("dep");
     expect(result.fileScope.downstreamIds).toEqual(["dep"]);
     expect(result.nodes.filter(node => node.external).map(node => node.id)).toEqual(["dep"]);
@@ -1196,7 +1210,11 @@ describe("文件中心直接关系", () => {
     view.selectedNode = "b-fn";
     view.expanded.push("b");
     const result = render(graph, view, { limit: 3 });
-    expect(ids(result.nodes)).toEqual(["a", "b-fn", "a-method"]);
+    expect(ids(result.nodes)).toEqual(["a", "b", "b-fn"]);
+    // 当前端点必须带所属文件；阅读路径必须带 impl，不再省略容器以塞进 3 个位置。
+    const expandedBudget = render(graph, view, { limit: 5 });
+    expect(ids(expandedBudget.nodes)).toEqual(["a", "b", "b-fn", "a-impl", "a-method"]);
+    expect(ids(result.allNodes)).toEqual(expect.arrayContaining(["a-impl", "a-method"]));
     expect(result.truncated).toBe(true);
     expect(result.fileScope.scopeIds).not.toContain("d");
     expect(result.fileScope.scopeIds).not.toContain("d-fn");

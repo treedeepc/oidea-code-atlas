@@ -2721,6 +2721,38 @@ fn validate_ui_context(session: &Session, message: &Message) -> Result<()> {
             "工作区已重新载入，当前源码图尚未恢复；请更新目录后按需读取",
         )
     })?;
+    // 跳转只读取用户当时所选的精确源码。无关文件解析可推进整图快照，
+    // 但不能把稳定 nodeId 的旧意图悄悄绑定到新源码；其它源码操作仍用整图门禁。
+    if message.kind == "open-source"
+        && let Some(value) = message.payload.get("expectedSource")
+    {
+        let mut source: SourceAnchor = decode(value.clone())?;
+        if source.snapshot_id != expected {
+            return Err(BridgeError::new(
+                "STALE_SOURCE",
+                "所选源码与请求的地图快照不一致，请重新选择源码后再跳转",
+            ));
+        }
+        let node_id = required(&message.payload, "nodeId")?;
+        let node = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .ok_or_else(|| BridgeError::new("NODE_NOT_FOUND", "节点已不存在，请刷新选择"))?;
+        let current = node
+            .source
+            .as_ref()
+            .ok_or_else(|| BridgeError::new("SOURCE_UNAVAILABLE", "此节点没有源码"))?;
+        source.snapshot_id.clone_from(&current.snapshot_id);
+        if &source != current {
+            return Err(BridgeError::new(
+                "STALE_SOURCE",
+                "所选源码位置或来源已更新，请重新选择当前源码后再跳转",
+            ));
+        }
+        // dispatch 仍通过 verify_navigation_anchor 读取当前文本并校验完整内容哈希。
+        return Ok(());
+    }
     if expected != graph.snapshot_id {
         return Err(BridgeError::new(
             "STALE_SOURCE",

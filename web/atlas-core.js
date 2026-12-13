@@ -394,7 +394,7 @@ function legacyDependencyContainment(edge, nodes) {
   // 旧缓存用根 contains 做外包目录分组；它不是依赖来源，不能作为结构或路径证据。
   return edge.kind === "contains" && from && !from.external && to?.external && to.kind === "package";
 }
-export function indexGraph(graph) {
+export function indexGraph(graph, options = {}) {
   const nodes = new Map(array(graph?.nodes).map(n => [n.id, n]));
   const children = new Map();
   const parents = new Map();
@@ -406,6 +406,17 @@ export function indexGraph(graph) {
     if (edge.kind === "contains" && !legacyDependencyContainment(edge, nodes) &&
       !parents.has(edge.to) && edge.from !== edge.to) parents.set(edge.to, edge.from);
   }
+  if (!options.semantic) for (const edge of array(graph?.edges)) {
+    const parent = nodes.get(edge.from), child = nodes.get(edge.to);
+    if (edge.kind !== "contains" || !parent || child?.kind !== "file" || child.external ||
+        !["project", "directory"].includes(parent.kind)) continue;
+    const directory = parent.kind === "project" ? "" : parent.pendingSource?.path || parent.qualifiedName;
+    const path = projectRelativePath(child.source?.path || child.pendingSource?.path, graph);
+    // 已解析文件同时有 Rust 模块父边和真实目录清单边；目录视图只沿已验证的物理父目录。
+    // 不改原始 parentId，单文件/包/模块阅读仍可恢复语义父链。
+    if (path !== null && path.slice(0, Math.max(0, path.lastIndexOf("/"))) === normalizedPath(directory))
+      parents.set(child.id, parent.id);
+  }
   for (const [child, parent] of parents) {
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push(child);
@@ -416,8 +427,8 @@ export function indexGraph(graph) {
  * 导航使用真实父链整理可见节点，和输入数组/画布坐标顺序无关。
  * 项目源码与外库分区仅用于阅读；不会生成 contains 或依赖关系。
  */
-export function navigationSections(graph, visibleNodes) {
-  const index = indexGraph(graph);
+export function navigationSections(graph, visibleNodes, options = {}) {
+  const index = indexGraph(graph, options);
   const packages = new Map(array(graph?.packages).map(pkg => [pkg.id, pkg]));
   const category = node => node.external ? "dependencies" : "workspace";
   const rank = { project: 0, package: 1, target: 2, directory: 2, file: 3, module: 4 };
@@ -499,8 +510,9 @@ export function kindMatches(node, kind) {
 }
 export function relations(graph, id, direction = "both", options = {}) {
   const result = new Set([id]);
-  const queue = [id], index = indexGraph(graph);
+  const queue = [id], index = indexGraph(graph, options);
   const edges = array(graph?.edges).filter(e => !legacyDependencyContainment(e, index.nodes) &&
+    (e.kind !== "contains" || index.parents.get(e.to) === e.from) &&
     (options.candidates !== false || e.confidence !== "candidate") &&
     (!options.edgeKind || options.edgeKind === "all" || e.kind === options.edgeKind));
   for (let at = 0; at < queue.length; at++) {
@@ -553,13 +565,68 @@ export function findNode(graph, query) {
   return exact.length === 1 ? exact[0] : null;
 }
 
+function projectRelativePath(value, graph) {
+  if (typeof value !== "string") return null;
+  const path = normalizedPath(value), root = normalizedPath(graph?.project?.root);
+  if (/^(?:\/|[A-Za-z]:\/)/.test(path)) {
+    if (path === root) return "";
+    return root && path.startsWith(root + "/") ? path.slice(root.length + 1) : null;
+  }
+  return path.split("/").some(part => part === "..") ? null : path;
+}
+function validAnalysisScope(scope) {
+  return scope && ["directory", "package"].includes(scope.kind) && typeof scope.path === "string" &&
+    !/^(?:\/|[A-Za-z]:)/.test(scope.path) && !scope.path.replaceAll("\\", "/").split("/").includes("..");
+}
+function inPathScope(path, scope, includeRoot = false) {
+  if (!validAnalysisScope(scope) || path === null) return false;
+  const prefix = normalizedPath(scope.path);
+  return includeRoot && path === prefix || (prefix ? path.startsWith(prefix + "/") : path !== "");
+}
+/** 当前范围使用已经存在的目录/包节点作根；没有目录骨架的旧缓存仍可按文件阅读。 */
+export function analysisScopeRoot(graph, scope) {
+  if (!validAnalysisScope(scope)) return null;
+  const nodes = array(graph?.nodes), path = normalizedPath(scope.path);
+  if (scope.kind === "package") {
+    const packages = new Map(array(graph?.packages).map(pkg => [pkg.id, pkg]));
+    return nodes.find(node => {
+      if (node.external || node.kind !== "package") return false;
+      const manifest = projectRelativePath(packages.get(node.packageId || node.id)?.manifestPath || node.source?.package?.manifestPath, graph);
+      return manifest !== null && manifest.slice(0, Math.max(0, manifest.lastIndexOf("/"))) === path;
+    }) || null;
+  }
+  return nodes.find(node => !node.external && ["project", "directory"].includes(node.kind) &&
+    (node.kind === "project" ? "" : projectRelativePath(node.pendingSource?.path || node.qualifiedName, graph)) === path) || null;
+}
+function hierarchySlice(nodes, index, priority, limit) {
+  if (nodes.length <= limit) return nodes.slice().sort((a, b) => priority(a) - priority(b));
+  const available = new Map(nodes.map(node => [node.id, node])), chosen = new Map();
+  const rank = { project: 0, package: 1, target: 2, directory: 2, module: 3, file: 4 };
+  const ordered = nodes.slice().sort((a, b) => priority(a) - priority(b) ||
+    ancestors(a.id, index).filter(id => available.has(id)).length - ancestors(b.id, index).filter(id => available.has(id)).length ||
+    (rank[a.kind] ?? 5) - (rank[b.kind] ?? 5) ||
+    text(a.qualifiedName || a.name).localeCompare(text(b.qualifiedName || b.name)) || text(a.id).localeCompare(text(b.id)));
+  for (const node of ordered) {
+    const lineage = [...ancestors(node.id, index)].reverse().filter(id => available.has(id));
+    for (const id of [...lineage, node.id]) {
+      if (chosen.has(id)) continue;
+      if (chosen.size === limit) break;
+      chosen.set(id, available.get(id));
+    }
+    if (chosen.size === limit) break;
+  }
+  return [...chosen.values()];
+}
+
+
 /**
  * 文件阅读只沿当前文件符号的实际关系取一跳邻居。
  * contains 仅恢复显示层级，不参与上下游遍历，避免经包/项目祖先扩散到整棵树。
  */
 function visibleFileRelations(graph, view, options, index, centerId) {
   const center = index.nodes.get(centerId), pathScope = options.scopeMode === "path-relations" ? options.analysisScope : null;
-  if (center?.kind !== "file" || !center.source?.path) return null;
+  if (!center || !pathScope && (center.kind !== "file" || !center.source?.path)) return null;
+  const scopeRoot = pathScope ? analysisScopeRoot(graph, pathScope) : null;
   const physicalPath = value => {
     const path = normalizedPath(value);
     return /^(?:\/|[A-Za-z]:\/)/.test(path) ? path :
@@ -570,15 +637,32 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     return JSON.stringify([source.projectId, node.packageId || pkg.id, pkg.id,
       pkg.source, pkg.version, pkg.checksum || null, Boolean(node.external)]);
   };
-  const ownPackage = packageKey(center), ownPath = physicalPath(center.source.path);
+  const ownPackage = packageKey(center), ownPath = physicalPath(center.source?.path);
   // 一个物理文件可被多个 target / module 上下文编译；真实 ID 保留，不能按文件名合并。
   const seeds = new Set([...index.nodes.values()].filter(node =>
     !node.external && !["project", "package", "target"].includes(node.kind) && node.source?.path &&
+    (!scopeRoot || pathScope.kind !== "package" ||
+      (node.packageId || node.source.package?.id) === (scopeRoot.packageId || scopeRoot.id)) &&
     (pathScope ? nodeInAnalysisScope(node, graph, pathScope) :
       packageKey(node) === ownPackage && physicalPath(node.source.path) === ownPath)).map(node => node.id));
   seeds.add(centerId);
-  const scopeIds = new Set(seeds), branches = new Map(), relationEdges = [];
-  const boundaryRoots = new Set([...seeds].filter(id => index.nodes.get(id)?.kind === "file"));
+  const structureIds = new Set(seeds);
+  if (scopeRoot) {
+    structureIds.add(scopeRoot.id);
+    for (const node of index.nodes.values()) {
+      if (node.external) continue;
+      if (pathScope.kind === "directory" && ["directory", "file"].includes(node.kind) &&
+          inPathScope(projectRelativePath(node.pendingSource?.path || node.source?.path ||
+            (node.kind === "directory" ? node.qualifiedName : undefined), graph), pathScope, true)) structureIds.add(node.id);
+    }
+    for (const id of [...structureIds]) {
+      const chain = ancestors(id, index), stop = chain.indexOf(scopeRoot.id);
+      if (stop >= 0) for (const parent of chain.slice(0, stop + 1)) structureIds.add(parent);
+    }
+  }
+  const scopeIds = new Set(structureIds), branches = new Map(), relationEdges = [];
+  const boundaryRoots = scopeRoot ? new Set([...structureIds].filter(id => !structureIds.has(index.parents.get(id)))) :
+    new Set([...seeds].filter(id => index.nodes.get(id)?.kind === "file"));
   const hidden = new Set(array(view.hidden)), expanded = new Set(array(view.expanded));
   const blocked = id => hidden.has(id) || ancestors(id, index).some(parent => hidden.has(parent));
   const structuralChildren = new Map();
@@ -587,6 +671,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     const parent = index.nodes.get(id);
     const children = (index.children.get(id) || []).filter(childId => {
       const child = index.nodes.get(childId);
+      if (scopeRoot) return structureIds.has(childId) && !blocked(childId);
       if (!parent?.source?.path || !child?.source?.path || child.external || blocked(childId) ||
         ["project", "package", "target"].includes(child.kind) || packageKey(parent) !== packageKey(child)) return false;
       if (pathScope && !nodeInAnalysisScope(child, graph, pathScope)) return false;
@@ -597,7 +682,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   };
   // 默认仍是原文件/目录的一跳关系；只有用户展开中心结构时才逐层加入真实子节点。
   // 新增结构不成为一跳关系种子，避免展开模块后把其调用邻居再扩散到整个项目。
-  const centerScopeIds = new Set(seeds), structureQueue = [...seeds];
+  const centerScopeIds = new Set(structureIds), structureQueue = [...structureIds];
   for (let at = 0; at < structureQueue.length; at++) {
     const id = structureQueue[at];
     if (!expanded.has(id) || blocked(id)) continue;
@@ -688,10 +773,13 @@ function visibleFileRelations(graph, view, options, index, centerId) {
       if (query || kind !== "all") for (const parent of localLineage(id)) context.add(parent);
     }
   }
+  const keptContext = new Set();
+  for (const id of [...pinned, ...path]) if (scopeIds.has(id))
+    for (const parent of localLineage(id)) keptContext.add(parent);
   const nodes = [...index.nodes.values()].filter(node => {
     if (!scopeIds.has(node.id) || blocked(node.id)) return false;
     // 旧视图的路径和固定项只能在本次关联范围内生效，不能重新拉入无关文件。
-    const forced = node.id === centerId || pinned.has(node.id) || path.has(node.id);
+    const forced = node.id === centerId || pinned.has(node.id) || path.has(node.id) || keptContext.has(node.id);
     if (!forced && (query || kind !== "all") && !matched.has(node.id) && !context.has(node.id)) return false;
     if (!forced && !query && kind === "all" && localLineage(node.id).some(parent => !expanded.has(parent))) return false;
     return true;
@@ -700,13 +788,14 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   const priority = node => node.id === centerId ? 0 : node.id === view.selectedNode ? 1 :
     path.has(node.id) ? 2 : pinned.has(node.id) ? 3 :
       (boundaryRoots.has(node.id) || centerScopeIds.has(node.id) && node.kind === "file") ? 4 : endpoints.has(node.id) ? 5 : 6;
-  const displayed = nodes.slice().sort((a, b) => priority(a) - priority(b)).slice(0, options.limit || GRAPH_LIMIT);
+  const displayed = hierarchySlice(nodes, index, priority, options.limit || GRAPH_LIMIT);
   const structure = array(graph?.edges).filter(edge => edge.kind === "contains" &&
     scopeIds.has(edge.from) && scopeIds.has(edge.to) && accepts(edge));
   const edges = visibleEdges(graph, displayed, view, options, index,
     { edges: [...structure, ...relationEdges], projectRelations: true });
   const groupIds = role => displayed.filter(node => roles.get(node.id) === role).map(node => node.id);
   const fileScope = {
+    hierarchy: options.hierarchy,
     kind: pathScope?.kind || "file", label: pathScope?.label || pathScope?.path || center.name,
     centerId, centerIds: groupIds("center"), upstreamIds: groupIds("upstream"), downstreamIds: groupIds("downstream"),
     sharedIds: displayed.filter(node => shared.has(node.id)).map(node => node.id),
@@ -715,7 +804,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     externalUsersEnabled, externalUserCount: externalUsers.size,
     relationCount: relationEdges.filter(edge => !blocked(edge.from) && !blocked(edge.to)).length
   };
-  return { nodes: displayed, allNodes: nodes, edges, total: nodes.length,
+  return { nodes: displayed, allNodes: nodes, edges, total: nodes.length, hierarchy: options.hierarchy,
     truncated: displayed.length < nodes.length, matched, fileScope };
 }
 
@@ -732,7 +821,12 @@ export function nodeInAnalysisScope(node, graph, scope) {
 }
 
 export function visibleGraph(graph, view, options = {}) {
-  const index = indexGraph(graph);
+  const focusKind = array(graph?.nodes).find(node => node.id === view.focusedNode)?.kind;
+  const semantic = options.scopeMode === "file-relations" || options.analysisScope?.kind === "package" ||
+    ["package", "target", "module"].includes(focusKind);
+  const hierarchy = semantic ? "semantic" : "catalog";
+  options = { ...options, hierarchy };
+  const index = indexGraph(graph, { semantic });
   const expanded = new Set(array(view.expanded));
   const hidden = new Set(array(view.hidden));
   const pinned = new Set(array(view.pinned));
@@ -742,11 +836,12 @@ export function visibleGraph(graph, view, options = {}) {
   const focused = view.focusedNode && index.nodes.has(view.focusedNode) ? view.focusedNode : null;
   if (options.scopeMode === "path-relations") {
     const center = index.nodes.get(focused);
-    const centerId = center?.kind === "file" && nodeInAnalysisScope(center, graph, options.analysisScope) ? focused :
-      [...index.nodes.values()].find(node => node.kind === "file" && nodeInAnalysisScope(node, graph, options.analysisScope))?.id;
+    const root = analysisScopeRoot(graph, options.analysisScope);
+    const centerId = root?.id || (center?.kind === "file" && nodeInAnalysisScope(center, graph, options.analysisScope) ? focused :
+      [...index.nodes.values()].find(node => node.kind === "file" && nodeInAnalysisScope(node, graph, options.analysisScope))?.id);
     if (centerId) return visibleFileRelations(graph, view, options, index, centerId);
     // 新快照可能尚未覆盖当前目录；空范围不能退回全图而让用户误以为分析成功。
-    return { nodes: [], allNodes: [], edges: [], total: 0, truncated: false, matched: new Set(),
+    return { nodes: [], allNodes: [], edges: [], total: 0, truncated: false, matched: new Set(), hierarchy,
       fileScope: { kind: options.analysisScope?.kind || "directory", label: options.analysisScope?.label || options.analysisScope?.path || "当前范围",
         centerId: null, centerIds: [], upstreamIds: [], downstreamIds: [], sharedIds: [], scopeIds: [],
         externalUsersEnabled: options.showExternalUsers !== false, externalUserCount: 0, relationCount: 0 } };
@@ -756,10 +851,23 @@ export function visibleGraph(graph, view, options = {}) {
     if (fileView) return fileView;
   }
   const scope = focused ? (options.direction ? relations(graph, focused, options.direction, {
-    candidates: options.candidates, edgeKind: options.edgeKind
+    candidates: options.candidates, edgeKind: options.edgeKind, semantic
   }) : descendants(focused, index)) : null;
+  // 方向过滤也保留端点的真实容器。contains 使用所选父树，不从另一套语义父边越过目录折叠。
+  if (scope) for (const id of [...scope]) {
+    if (id === focused) continue;
+    const lineage = ancestors(id, index), boundary = lineage.indexOf(focused);
+    const context = boundary >= 0 ? lineage.slice(0, boundary + 1) :
+      lineage.filter(parent => index.nodes.get(parent)?.kind !== "project");
+    for (const parent of context) scope.add(parent);
+  }
   const matched = new Set();
   const searchContext = new Set();
+  const keptContext = new Set();
+  for (const id of [...pinned, ...path]) {
+    const lineage = ancestors(id, index), boundary = lineage.indexOf(focused);
+    for (const parent of focused && boundary >= 0 ? lineage.slice(0, boundary + 1) : lineage) keptContext.add(parent);
+  }
   for (const node of index.nodes.values()) {
     if (matchesQuery(node, query) && kindMatches(node, kind)) {
       matched.add(node.id);
@@ -770,21 +878,35 @@ export function visibleGraph(graph, view, options = {}) {
   for (const node of index.nodes.values()) {
     const lineage = ancestors(node.id, index);
     if (hidden.has(node.id) || lineage.some(id => hidden.has(id))) continue;
-    const forced = pinned.has(node.id) || path.has(node.id);
+    const forced = pinned.has(node.id) || path.has(node.id) || keptContext.has(node.id);
     if (!forced && scope && !scope.has(node.id)) continue;
     if (!forced && (query || kind !== "all") && !matched.has(node.id) && !searchContext.has(node.id)) continue;
     if (!forced && !query && kind === "all") {
       // 按祖先逐层折叠；聚焦节点可独立显示，不受聚焦范围外的折叠状态阻断。
-      const localLineage = focused ? lineage.slice(0, lineage.indexOf(focused) + 1) : lineage;
+      const boundary = lineage.indexOf(focused);
+      const localLineage = focused ? (boundary >= 0 ? lineage.slice(0, boundary + 1) :
+        lineage.filter(id => scope.has(id))) : lineage;
       if (node.id !== focused && localLineage.some(id => !expanded.has(id))) continue;
     }
     nodes.push(node);
   }
   // 达到画布预算时优先保留当前选择、阅读路径和固定节点，避免关键证据突然消失。
-  const priority = n => (n.id === view.selectedNode ? 0 : path.has(n.id) ? 1 : pinned.has(n.id) ? 2 : 3);
-  const displayed = nodes.slice().sort((a, b) => priority(a) - priority(b)).slice(0, options.limit || GRAPH_LIMIT);
-  const edges = visibleEdges(graph, displayed, view, options, index);
-  return { nodes: displayed, allNodes: nodes, edges, total: nodes.length, truncated: displayed.length < nodes.length, matched };
+  const priority = n => (n.id === focused ? 0 : n.id === view.selectedNode ? 1 : path.has(n.id) ? 2 : pinned.has(n.id) ? 3 : 4);
+  const displayed = hierarchySlice(nodes, index, priority, options.limit || GRAPH_LIMIT);
+  const edges = visibleEdges(graph, displayed, view, options, index, { projectRelations: true });
+  const expandableChildren = new Map([...index.children].map(([id, children]) => [id, children.filter(child =>
+    (!scope || scope.has(child)) && !hidden.has(child) && !ancestors(child, index).some(parent => hidden.has(parent)))]));
+  if (!semantic) {
+    const semanticIndex = indexGraph(graph, { semantic: true });
+    for (const node of nodes) if (["package", "target", "module"].includes(node.kind)) {
+      // 分组在目录视图仍保留入口；显式展开该组时由交互层切入其语义层级。
+      const children = (semanticIndex.children.get(node.id) || []).filter(child =>
+        !hidden.has(child) && !ancestors(child, semanticIndex).some(parent => hidden.has(parent)));
+      if (children.length) expandableChildren.set(node.id, children);
+    }
+  }
+  return { nodes: displayed, allNodes: nodes, edges, total: nodes.length, truncated: displayed.length < nodes.length,
+    matched, hierarchy, expandableChildren };
 }
 function visibleEdges(graph, displayed, view, options, index, scope = null) {
   const ids = new Set(displayed.map(node => node.id)), hidden = new Set(array(view.hidden));
@@ -798,6 +920,7 @@ function visibleEdges(graph, displayed, view, options, index, scope = null) {
   const edges = [], grouped = new Map();
   for (const edge of scope?.edges || array(graph?.edges)) {
     if (legacyDependencyContainment(edge, index.nodes) ||
+      edge.kind === "contains" && index.parents.get(edge.to) !== edge.from ||
       options.candidates === false && edge.confidence === "candidate" ||
       options.edgeKind && options.edgeKind !== "all" && edge.kind !== options.edgeKind) continue;
     const fromNode = index.nodes.get(edge.from), toNode = index.nodes.get(edge.to);
@@ -898,7 +1021,7 @@ function placeNodeRows(list, columns, startX, top, positions, width, stepX) {
 }
 export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
   if (options.fileScope) return layoutFileRelations(nodes, graph, nodePositions, options.fileScope);
-  const index = indexGraph(graph), positions = new Map(), groups = [];
+  const index = indexGraph(graph, { semantic: options.hierarchy === "semantic" }), positions = new Map(), groups = [];
   const width = 220, stepX = 252;
   const sorted = list => list.slice().sort((a, b) =>
     text(a.qualifiedName || a.name).localeCompare(text(b.qualifiedName || b.name)) || a.id.localeCompare(b.id));
@@ -966,7 +1089,7 @@ export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
 
 /** 文件阅读按关系方向排布；分区只是阅读辅助，图中仍使用原始节点和边。 */
 function layoutFileRelations(nodes, graph, nodePositions, scope) {
-  const index = indexGraph(graph), positions = new Map(), groups = [];
+  const index = indexGraph(graph, { semantic: scope.hierarchy === "semantic" }), positions = new Map(), groups = [];
   const width = 220, stepX = 252;
   const visible = new Map(nodes.map(node => [node.id, node]));
   const sorted = values => values.slice().sort((a, b) =>
@@ -993,7 +1116,7 @@ function layoutFileRelations(nodes, graph, nodePositions, scope) {
     if (!part.nodes.length) continue;
     const top = cursorY, ids = new Set(part.nodes.map(node => node.id));
     cursorY += 54;
-    // 目录/包的文件处于同一层级；代表文件只负责阅读选择，不能被排成其它文件的父节点。
+    // 目录/包沿真实容器逐层排布；历史代表文件只负责阅读选择，不充当其它文件的父节点。
     const singleFileCenter = part.kind === "file-center" && !["directory", "package"].includes(scope.kind);
     if (singleFileCenter) {
       const center = visible.get(scope.centerId);

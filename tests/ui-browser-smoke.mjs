@@ -16,6 +16,7 @@ import { makeLanguageScopeFixture, verifyLanguageScope } from "./ui-language-sco
 import { verifyBannerNotices } from "./ui-banner-smoke.mjs";
 import { verifyNodeActions } from "./ui-node-actions-smoke.mjs";
 import { verifyArchiveStatus } from "./ui-archive-status-smoke.mjs";
+import { makeHierarchyFixture, verifyHierarchy } from "./ui-hierarchy-smoke.mjs";
 
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
@@ -670,6 +671,207 @@ async function nodeMenu(page, surface, id) {
   await page.keyboard.press("Shift+F10");
   await page.locator("#node-context-menu").waitFor({ state: "visible" });
   return page.locator("#node-context-source");
+}
+
+/** Source 导航的延迟回执由内存宿主控制；不会打开本机编辑器或自动扫描项目。 */
+async function verifySourceNavigation(page) {
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const messages = type => page.evaluate(type => window.__ATLAS_TEST__.messages.filter(message => message.type === type), type);
+  const counts = () => page.evaluate(() => {
+    const messages = window.__ATLAS_TEST__.messages;
+    return Object.fromEntries(["ready", "refresh", "analyze-project", "analyze-scope", "analyze-current", "open-source", "save-note", "save-reading", "ai-request"]
+      .map(type => [type, messages.filter(message => message.type === type).length]));
+  });
+  const row = id => page.locator('.node-item[data-node-id="' + id + '"] .node-select');
+  const respond = (request, error = null) => page.evaluate(({ request, error }) => window.__ATLAS_TEST__.emit({
+    requestId: request.requestId, type: request.type, ok: !error,
+    data: error ? null : { opened: true, projectId: request.payload.projectId }, error
+  }), { request, error });
+  const stale = (request, reason) => respond(request, { code: "STALE_SOURCE", message: reason });
+  const open = async id => {
+    const before = (await messages("open-source")).length;
+    await (await nodeMenu(page, "navigation", id)).click();
+    await page.waitForFunction(before => window.__ATLAS_TEST__.messages.filter(message => message.type === "open-source").length > before, before);
+    const requests = await messages("open-source");
+    check(requests.length === before + 1, "明确 Source 操作只发送一次导航");
+    return requests.at(-1);
+  };
+  const advanceGraph = (snapshotId, push = true, changed = false) => page.evaluate(({ snapshotId, push, changed }) => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.graph = structuredClone(memory.state.graph);
+    memory.state.graph.snapshotId = snapshotId;
+    for (const node of memory.state.graph.nodes) if (node.source) {
+      node.source.snapshotId = snapshotId;
+      if (changed && node.source.path === "src/center.rs") {
+        node.source.contentHash = "source-navigation-current-file-hash";
+        node.source.excerpt = "// 当前文件已重新读取\npub fn center_current() {}\n";
+      }
+    }
+    memory.state.workspace.revision++;
+    if (push) memory.pushState();
+  }, { snapshotId, push, changed });
+
+  await row("center").click(); await includes(page, "inspector-title", "center.rs"); await settle();
+  const displayed = await page.evaluate(() => ({ projectId: window.__ATLAS_TEST__.state.workspace.config.projectId,
+    projectRoot: window.__ATLAS_TEST__.state.projectRoot, snapshotId: window.__ATLAS_TEST__.state.graph.snapshotId,
+    source: structuredClone(window.__ATLAS_TEST__.state.graph.nodes.find(node => node.id === "center").source) }));
+  await page.evaluate(() => {
+    const original = window.openidea.postMessage;
+    window.openidea.postMessage = raw => {
+      const message = JSON.parse(raw);
+      if (["open-source", "analyze-current"].includes(message.type)) {
+        window.__ATLAS_TEST__.messages.push(message); return;
+      }
+      original(raw);
+    };
+  });
+  const baseline = await counts();
+  await advanceGraph("source-navigation-background-batch", false);
+  const originalIntent = await open("center");
+  assert.deepEqual(originalIntent.payload.expectedSource, displayed.source);
+  check(originalIntent.payload.projectId === displayed.projectId && originalIntent.payload.projectRoot === displayed.projectRoot &&
+    originalIntent.payload.expectedSnapshotId === displayed.snapshotId &&
+    originalIntent.payload.expectedSource.snapshotId === displayed.snapshotId,
+    "后台图先更新时，Source 仍携带用户所见完整源码锚点及原点击快照，不改写原意图");
+  await respond(originalIntent); await includes(page, "toast-region", "已请求在宿主编辑器中打开源码");
+  check((await counts())["open-source"] === baseline["open-source"] + 1 &&
+    (await counts())["ready"] === baseline.ready && (await counts())["analyze-project"] === baseline["analyze-project"],
+    "后台仅推进地图时导航成功回执不重发 Source、不刷新目录、不启动全项目分析");
+  await page.evaluate(() => window.__ATLAS_TEST__.pushState()); await settle();
+
+  const failed = await open("center"), beforeFailure = await counts();
+  const reason = "src/center.rs 的内容指纹已变化，原声明位置不可使用。";
+  await stale(failed, reason); await includes(page, "banner-text", reason);
+  check((await page.locator("#banner-text").textContent()).includes("再次选择") &&
+    (await page.locator("#banner-text").textContent()).includes("解析当前"),
+    "真正过期保留后端具体原因，并提供重新读取当前文件的可执行指引");
+  assert.deepEqual(await counts(), beforeFailure);
+  check(true, "Source 失败反馈本身不读取、分析、保存、调用 AI 或重放导航");
+  await page.screenshot({ path: screenshots + "/source-navigation-stale.png", fullPage: true });
+  await stale(failed, "重复过期回执不得触发恢复"); await settle();
+  assert.deepEqual(await counts(), beforeFailure);
+  check((await page.locator("#banner-text").textContent()).includes(reason),
+    "重复的已完成 Source 回执不覆盖原因，也不落入通用自动恢复");
+
+  await row("center").press("Enter");
+  let current = (await messages("analyze-current")).at(-1);
+  check((await messages("analyze-current")).length === beforeFailure["analyze-current"] + 1 && current.payload.nodeId === "center" &&
+    current.payload.expectedSnapshotId === "source-navigation-background-batch",
+    "已有预览时再次明确选择同一节点也会重读当前文件，不再陷入无请求的重试循环");
+  await respond(current, { code: "FILE_READ_FAILED", message: "当前文件暂时不可读取，稍后可再次选择。" });
+  await includes(page, "banner-text", "当前文件暂时不可读取");
+  const afterReadFailure = await counts(); await settle();
+  assert.deepEqual(await counts(), afterReadFailure);
+  await row("center").press("Enter");
+  current = (await messages("analyze-current")).at(-1);
+  check((await messages("analyze-current")).length === beforeFailure["analyze-current"] + 2,
+    "当前文件重读失败保持可重试，只有下一次用户选择才重新发送");
+  const sameSnapshotSelects = (await messages("select-node")).length;
+  await page.evaluate(request => {
+    const memory = window.__ATLAS_TEST__;
+    memory.emit({ requestId: request.requestId, type: request.type, ok: true, data: structuredClone(memory.state) });
+  }, current);
+  await page.waitForFunction(before => window.__ATLAS_TEST__.messages.filter(message => message.type === "select-node").length > before, sameSnapshotSelects);
+  await includes(page, "source-code", "合成文件关系夹具");
+  check((await messages("select-node")).at(-1).payload.expectedSnapshotId === "source-navigation-background-batch" &&
+    (await counts())["open-source"] === beforeFailure["open-source"],
+    "当前文件重读返回相同快照也会重新取得预览，不残留读取状态或自动导航");
+  const changedTarget = await open("center");
+  await stale(changedTarget, reason); await includes(page, "banner-text", reason);
+  await row("center").press("Enter");
+  current = (await messages("analyze-current")).at(-1);
+  await advanceGraph("source-navigation-file-reread", false, true);
+  await page.evaluate(request => {
+    const memory = window.__ATLAS_TEST__;
+    memory.emit({ requestId: request.requestId, type: request.type, ok: true, data: structuredClone(memory.state) });
+  }, current);
+  await includes(page, "source-code", "当前文件已重新读取");
+  const afterRead = await counts();
+  check(afterRead["open-source"] === beforeFailure["open-source"] + 1 && afterRead.ready === baseline.ready &&
+    afterRead["analyze-project"] === baseline["analyze-project"] && afterRead["analyze-scope"] === baseline["analyze-scope"] &&
+    afterRead["save-note"] === baseline["save-note"] && afterRead["save-reading"] === baseline["save-reading"] && afterRead["ai-request"] === baseline["ai-request"],
+    "恢复仅重读用户选择的当前文件，完成后不自动跳转或执行其它写入与分析");
+  const retried = await open("center");
+  const refreshedSource = await page.evaluate(() => window.__ATLAS_TEST__.state.graph.nodes.find(node => node.id === "center").source);
+  assert.deepEqual(retried.payload.expectedSource, refreshedSource);
+  check(retried.payload.expectedSnapshotId === "source-navigation-file-reread" &&
+    retried.payload.expectedSource.contentHash === "source-navigation-current-file-hash",
+    "再次明确跳转使用重新读取后的完整锚点和快照");
+  await respond(retried); await settle();
+  check(await page.locator("#banner").isHidden(), "当前跳转成功清除本次过期提示");
+
+  const recoveryIntent = await open("callee");
+  await stale(recoveryIntent, "callee.rs 需要重新读取。"); await includes(page, "banner-text", "callee.rs 需要重新读取");
+  await row("callee").press("Enter");
+  const oldRecovery = (await messages("analyze-current")).at(-1);
+  await row("center").press("Enter"); await includes(page, "inspector-title", "center.rs");
+  const recoveryCounts = await counts(), recoveryBanner = await page.locator("#banner-text").textContent();
+  await respond(oldRecovery, { code: "STALE_SOURCE", message: "旧文件恢复的迟到失败" }); await settle();
+  check(await page.locator("#banner-text").textContent() === recoveryBanner,
+    "用户改读其它节点后，Source 恢复子请求的迟到失败也不污染新上下文");
+  assert.deepEqual(await counts(), recoveryCounts);
+
+  const olderIntent = await open("center"), newerIntent = await open("caller");
+  await stale(newerIntent, "caller.rs 是最新选择，当前文件需要重新读取。");
+  await includes(page, "banner-text", "caller.rs 是最新选择");
+  const newestBanner = await page.locator("#banner-text").textContent(), beforeLate = await counts();
+  await stale(olderIntent, "旧 center 跳转的迟到失败"); await settle();
+  check(await page.locator("#banner-text").textContent() === newestBanner,
+    "同一快照里较早 Source 失败不能覆盖后一次 Source 的有效失败反馈");
+  assert.deepEqual(await counts(), beforeLate);
+  await page.locator("#banner-dismiss").click();
+
+  const beforeSelection = await open("center");
+  await row("callee").press("Enter"); await includes(page, "inspector-title", "callee.rs");
+  const selectionCounts = await counts();
+  await stale(beforeSelection, "切换阅读节点后的旧 Source 失败"); await settle();
+  check(await page.locator("#banner").isHidden(), "用户已选择其它阅读节点时，不再展示旧 Source 的失败");
+  assert.deepEqual(await counts(), selectionCounts);
+
+  const missingOldTarget = await open("center");
+  await row("center").press("Enter"); await includes(page, "inspector-title", "center.rs");
+  const missingCounts = await counts();
+  await respond(missingOldTarget, { code: "NODE_NOT_FOUND", message: "上一窗口的旧节点已被归档" }); await settle();
+  check(await page.locator("#banner").isHidden(), "迟到的非STALE导航错误也不能污染新的阅读选择");
+  assert.deepEqual(await counts(), missingCounts);
+
+  const beforeSnapshot = await open("callee");
+  await advanceGraph("source-navigation-new-visible-map"); await settle();
+  const newMapBanner = await page.locator("#banner-text").textContent(), snapshotCounts = await counts();
+  await stale(beforeSnapshot, "已经显示新地图之后的旧 Source 失败"); await settle();
+  check(await page.locator("#banner-text").textContent() === newMapBanner,
+    "新地图到达后，旧快照 Source 失败不污染当前地图或启动恢复");
+  assert.deepEqual(await counts(), snapshotCounts);
+
+  const beforeProject = await open("callee");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, projectId = "source-navigation-other-project";
+    memory.state.projectId = projectId; memory.state.projectRoot = "/fixture/source-navigation-other";
+    Object.assign(memory.state.graph.project, { id: projectId, name: "source-nav-other", root: memory.state.projectRoot });
+    memory.state.workspace.config.projectId = projectId; memory.state.workspace.revision++;
+    memory.state.graph.snapshotId = "source-navigation-other-snapshot";
+    for (const node of memory.state.graph.nodes) if (node.source) {
+      node.source.projectId = projectId; node.source.snapshotId = memory.state.graph.snapshotId;
+    }
+    memory.state.workspace.view = { ...memory.state.workspace.view, tab: "map", selectedNode: "center-entry",
+      focusedNode: null, expanded: ["root", "pkg", "lib", "center"], path: ["center-entry", "center-work"] };
+    memory.pushState();
+  });
+  await includes(page, "project-name", "source-nav-other"); await settle();
+  const newProjectBanner = await page.locator("#banner-text").textContent(), projectCounts = await counts();
+  await stale(beforeProject, "上一项目的迟到 Source 失败"); await settle();
+  check(await page.locator("#banner-text").textContent() === newProjectBanner,
+    "切换项目后旧 Source 回执不覆盖新项目提示、不启动任何旧项目恢复");
+  assert.deepEqual(await counts(), projectCounts);
+  await page.locator("#flow-open-source").click();
+  const guide = (await messages("open-source")).at(-1);
+  const guideSource = await page.evaluate(() => window.__ATLAS_TEST__.state.graph.nodes.find(node => node.id === "center-entry").source);
+  assert.deepEqual(guide.payload.expectedSource, guideSource);
+  check(guide.payload.nodeId === "center-entry" && guide.payload.projectId === "source-navigation-other-project" &&
+    guide.payload.expectedSnapshotId === "source-navigation-other-snapshot",
+    "阅读向导使用同一完整锚点协议，来源保持当前项目与当前步骤");
+  await respond(guide); await settle();
+  await page.screenshot({ path: screenshots + "/source-navigation-current.png", fullPage: true });
 }
 
 /** 实际鼠标/键盘事件只使用合成源码；导航发送由内存宿主记录，不操作本机编辑器。 */
@@ -2612,15 +2814,39 @@ async function verifyPathFocus(page) {
     "重复包命令状态不覆盖用户后来阅读的邻居，也不重复确认");
   await command("path-root-package", { kind: "package", path: "", label: "工作区包" });
   await page.locator("#save-view").click(); await includes(page, "toast-region", "视图与阅读路径已保存");
-  check((await ids()).includes("unrelated") && await page.evaluate(() =>
-    window.__ATLAS_TEST__.state.workspace.view.filters.includes("scope-path:")),
-    "项目根包使用空相对路径仍可表达和保存，覆盖真实工作区源文件");
+  const rootPackageBefore = { ids: await ids(), view: await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.view)) };
+  check(rootPackageBefore.view.focusedNode === "pkg" && JSON.stringify(rootPackageBefore.view.expanded) === JSON.stringify(["pkg"]) &&
+    rootPackageBefore.view.filters.includes("scope-path:") && ["pkg", "lib", "unrelated"].every(id => rootPackageBefore.ids.includes(id)) &&
+    !rootPackageBefore.ids.includes("peer"),
+    "项目根包空路径保存真实包根并先展开直属 target；保留阅读路径不会使其他文件越层平铺");
   await command("path-file-compatible", null, "file-relations");
   check((await ids()).includes("center-entry") && !(await ids()).includes("peer") &&
     (await page.locator("#breadcrumbs").textContent()).includes("文件关系"), "旧文件命令继续只聚焦该文件并展开符号");
   await page.locator("#focus-back").click();
-  check((await page.locator("#breadcrumbs").textContent()).includes("包关系") && (await ids()).includes("peer"),
-    "从文件聚焦返回可恢复先前包范围");
+  assert.deepEqual((await ids()).slice().sort(), rootPackageBefore.ids.slice().sort(), "返回必须恢复包范围原有可见集合，不能重置或平铺");
+  await page.locator("#save-view").click(); await includes(page, "toast-region", "视图与阅读路径已保存");
+  const restoredPackage = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.view));
+  assert.deepEqual(restoredPackage.expanded, rootPackageBefore.view.expanded);
+  assert.deepEqual(restoredPackage.path, rootPackageBefore.view.path);
+  check((await page.locator("#breadcrumbs").textContent()).includes("包关系") &&
+    restoredPackage.focusedNode === rootPackageBefore.view.focusedNode && restoredPackage.selectedNode === rootPackageBefore.view.selectedNode &&
+    ["scope:path-relations", "scope-kind:package", "scope-path:"].every(filter => restoredPackage.filters.includes(filter)),
+    "从文件聚焦返回恢复相同包根、范围、折叠层级、阅读节点与路径");
+  await page.locator('[data-expand-node="lib"]').click();
+  const expandedPackage = await ids();
+  check(["center", "peer", "package-only", "unrelated"].every(id => expandedPackage.includes(id)) &&
+    !expandedPackage.includes("center-entry") && !expandedPackage.includes("center-work") &&
+    (await page.locator("#breadcrumbs").textContent()).includes("包关系"),
+    "恢复包范围后明确展开 target 才显示其文件，文件符号仍保持下一层折叠");
+  await page.locator('[data-expand-node="lib"]').click();
+  assert.deepEqual((await ids()).slice().sort(), rootPackageBefore.ids.slice().sort());
+  await page.locator('.graph-node[data-node-id="caller"] .node-box').click();
+  await includes(page, "inspector-title", "caller.rs");
+  await page.locator('[data-inspector="notes"]').click();
+  check(await page.locator("#note-body").inputValue() === "目录范围内保留 B 的未保存理解。" &&
+    await page.evaluate(saved => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes) === saved &&
+      !window.__ATLAS_TEST__.messages.some(message => ["save-note", "migrate-note"].includes(message.type)), savedNotes),
+    "包层级展开、折叠和文件聚焦往返均保留邻居草稿及原保存绑定");
   const beforeFailure = { ids: await ids(), title: await page.locator("#inspector-title").textContent(), acks: await ackCount() };
   const beforeRequests = await page.evaluate(() => window.__ATLAS_TEST__.messages.length);
   await page.evaluate(() => {
@@ -3766,6 +3992,7 @@ try {
     process.env.ATLAS_UI_ONLY === "edge-alignment" ? makeEdgeAlignmentFixture() :
     process.env.ATLAS_UI_ONLY === "module-expansion" ? makeModuleExpansionFixture() :
     process.env.ATLAS_UI_ONLY === "language-scope" ? makeLanguageScopeFixture() :
+    process.env.ATLAS_UI_ONLY === "hierarchy" ? makeHierarchyFixture() :
     process.env.ATLAS_UI_ONLY === "demand-catalog" ? makeDemandCatalogFixture() :
     ["analysis-lifecycle", "no-graph-recovery", "directory-task", "banner-notices", "archive-status"].includes(process.env.ATLAS_UI_ONLY) ? makeAnalysisLifecycleFixture() :
     process.env.ATLAS_UI_ONLY === "analysis-budgets" ? makeAnalysisBudgetFixture() :
@@ -3783,7 +4010,7 @@ try {
     process.env.ATLAS_UI_ONLY === "path-focus" ? makePathFocusFixture() :
     ["focus-notes", "canvas-panel"].includes(process.env.ATLAS_UI_ONLY) ? makeFocusNotesFixture() :
     process.env.ATLAS_UI_ONLY === "file-command" ? makeFileCommandFixture() :
-    ["file-focus", "node-menu", "node-actions"].includes(process.env.ATLAS_UI_ONLY) ? makeFileFocusFixture() : makeFixture());
+    ["file-focus", "node-menu", "node-actions", "source-nav"].includes(process.env.ATLAS_UI_ONLY) ? makeFileFocusFixture() : makeFixture());
   await page.goto(origin);
   if (["real-entry", "demand-catalog"].includes(process.env.ATLAS_UI_ONLY)) {
     await page.waitForFunction(() => document.getElementById("project-name").textContent === window.__ATLAS_TEST__.state.graph.project.name);
@@ -3794,6 +4021,10 @@ try {
     await verifyEdgeAlignment(page);
   } else if (process.env.ATLAS_UI_ONLY === "node-actions") {
     await verifyNodeActions(page, check, screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "source-nav") {
+    await verifySourceNavigation(page);
+  } else if (process.env.ATLAS_UI_ONLY === "hierarchy") {
+    await verifyHierarchy(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "node-menu") {
     await verifyNodeMenu(page);
   } else if (process.env.ATLAS_UI_ONLY === "node-context") {

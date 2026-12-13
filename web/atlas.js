@@ -1,7 +1,7 @@
 import {
   NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, fullAnalysisCompletion, snapshot,
-  normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily, describeGraphRelation,
+  normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily, describeGraphRelation, analysisScopeRoot,
   visibleGraph, layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines, relationLegendType,
@@ -33,7 +33,8 @@ const ui = {
   noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), analysisBinding: null, retiredAnalysisTasks: new Set(), initialProject: null, commandSelection: null,
   viewDirty: false, settingsDirty: false, settingsForOverview: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
-  bannerNotice: null, dismissedBanners: new Set(), bannerRequests: new Map()
+  bannerNotice: null, dismissedBanners: new Set(), bannerRequests: new Map(),
+  sourceNavigationRequest: null, sourceNavigationRetry: null
 };
 const sourceComments = installSourceCommentTooltip({
   container: $("graph-nodes"), tooltip: $("source-comment-tooltip"), readNode: id => graphIndex.nodes.get(id),
@@ -382,6 +383,21 @@ function finishGraphRecovery(entry) {
   if (ui.bannerOwner === "no-graph") showBanner("");
 }
 
+function currentSourceNavigation(entry) {
+  return entry?.type === "open-source" && entry.id === ui.sourceNavigationRequest &&
+    entry.projectId === currentProject(state) && entry.root === state.projectRoot &&
+    entry.snapshot === snapshot(state) && entry.sourceSelectionVersion === ui.selectionVersion;
+}
+function currentSourceNavigationRecovery(entry) {
+  return entry?.sourceNavigationRecovery && entry.projectId === currentProject(state) &&
+    entry.root === state.projectRoot && entry.snapshot === snapshot(state) &&
+    entry.readSelectionVersion === ui.selectionVersion && entry.payload.nodeId === view.selectedNode;
+}
+function sourceNavigationNeedsRead(node) {
+  const target = ui.sourceNavigationRetry;
+  return target && target.nodeId === node.id && target.projectId === currentProject(state) &&
+    target.root === state.projectRoot && target.snapshot === snapshot(state);
+}
 function send(type, payload = {}, meta = {}) {
   if (!connected) { showBanner("尚未连接宿主。请在 OpenIDEA 的 Atlas 工具窗口中打开此页面。", "warning"); return null; }
   const replaceDirectory = type === "analyze-scope" && payload.directoryAnalysis === true &&
@@ -391,10 +407,20 @@ function send(type, payload = {}, meta = {}) {
   }
   if (type === "analysis-cancel" && (state.analysisTask?.status !== "running" ||
       payload.taskId !== state.analysisTask.id || isBusy("analysis-cancel"))) return null;
+  if (type === "open-source") {
+    const node = graphIndex.nodes.get(payload.nodeId);
+    if (!canOpenSource(node)) return null;
+    // 固定用户此次点击所见的完整锚点；后台仅更新其它文件时仍能精确核验目标。
+    payload = { ...payload, projectRoot: state.projectRoot, expectedSource: structuredClone(node.source) };
+  }
   payload = boundPayload(type, state, payload);
   const requestId = gate.begin(type, state, payload);
   const request = gate.get(requestId);
   Object.assign(request, meta);
+  if (type === "open-source") {
+    ui.sourceNavigationRequest = requestId;
+    request.sourceSelectionVersion = ui.selectionVersion;
+  }
   if (["select-node", "analyze-scope", "analyze-current"].includes(type)) {
     request.readTarget = readRecoveryTarget(graphIndex.nodes.get(payload.nodeId));
     request.readSelectionVersion = meta.explicitRead && payload.nodeId === view.selectedNode ? ui.selectionVersion : null;
@@ -408,6 +434,10 @@ function send(type, payload = {}, meta = {}) {
       if (!ui.pending.has(requestId)) return;
       const entry = gate.get(requestId);
       if (entry?.projectId && entry.projectId !== currentProject(state) || entry?.root && entry.root !== state.projectRoot) {
+        finishRequest(requestId); return;
+      }
+      if (entry?.type === "open-source" && !currentSourceNavigation(entry) ||
+          entry?.sourceNavigationRecovery && !currentSourceNavigationRecovery(entry)) {
         finishRequest(requestId); return;
       }
       ui.pending.delete(requestId); ui.timers.delete(requestId);
@@ -518,7 +548,12 @@ function applyAnalysisDelta(delta) {
   if (!result.graph) { synchronizeAnalysisGraph(); return false; }
   const previousNode = selectedNode(), position = ui.layout?.positions.get(view.selectedNode);
   const screen = position ? { x: position.x * view.zoom + view.panX, y: position.y * view.zoom + view.panY } : null;
+  const previousSnapshot = snapshot(state);
   state.graph = result.graph; graphIndex = indexGraph(state.graph);
+  if (previousSnapshot !== snapshot(state)) {
+    ui.sourceNavigationRetry = null;
+    if (ui.bannerOwner === "source-navigation") showBanner("");
+  }
   view = restoreView(view, state.graph); preservePendingSelection(previousNode);
   const node = selectedNode();
   ui.detail = ui.detail && samePreviewSource(previousNode?.source, node?.source) ? { ...ui.detail, node } : null;
@@ -597,9 +632,18 @@ async function receive(raw) {
     const code = text(message.error?.code || "HOST_ERROR");
     const explanation = text(message.error?.message || "宿主未完成请求");
     const noticeRequestId = message.requestId || uid("notice");
+    const sourceReply = (entry?.type || message.type) === "open-source";
+    if (sourceReply && (entry || message.requestId || code === "STALE_SOURCE") && !currentSourceNavigation(entry) ||
+        entry?.sourceNavigationRecovery && !currentSourceNavigationRecovery(entry)) {
+      renderStatus(); return;
+    }
     if (array(message.error?.budgetExceeded).length || code === "FILE_ANALYSIS_LIMIT")
       analysisBudgets.update(state, message.error);
     if (["analyze-current", "analyze-file", "analyze-editor-file"].includes(entry?.type || message.type)) {
+      if (entry?.sourceNavigationRecovery) {
+        ui.sourceLoading = false; ui.sourceError = explanation;
+        ui.sourceNavigationRetry = entry.sourceNavigationRecovery; renderSource();
+      }
       // 文件菜单命令由用户明确触发；失败只回显，不把 STALE_SOURCE 自动重发成全项目分析。
       showBanner(explanation + " [" + code + "]", "error", "file-analysis", noticeRequestId);
       ui.lastErrorType = entry?.type || message.type; renderStatus(); return;
@@ -607,9 +651,12 @@ async function receive(raw) {
     if (entry?.type === "ai-import-result" && ui.aiResult?.requestId === entry.payload.requestId) {
       $("ai-result-status").textContent = explanation + " 输入已保留。";
     }
-    if (code === "STALE_SOURCE" && entry?.type === "open-source") {
-      // 用户明确发起的跳转失败不能自动重启大项目分析；仍可选择新图中的节点重试。
-      showBanner("当前文件或地图快照已更新，未执行 Source 跳转。请在地图中重新选择源码后重试。", "warning", "source-navigation", noticeRequestId);
+    if (code === "STALE_SOURCE" && (entry?.type || message.type) === "open-source") {
+      // 旧跳转不能给新地图或之后的用户选择留下错误提示，也不能重放导航。
+      ui.sourceNavigationRetry = { nodeId: entry.payload.nodeId, projectId: entry.projectId,
+        root: entry.root, snapshot: entry.snapshot };
+      showBanner(explanation + " [" + code + "]。请再次选择该节点以重新读取当前文件，或右键选择「解析当前」；完成后再跳转 Source。",
+        "warning", "source-navigation", noticeRequestId);
       renderStatus(); return;
     }
     if (entry?.type === "analysis-cancel" &&
@@ -728,6 +775,9 @@ async function receive(raw) {
       else toast("宿主未返回导出内容；请检查默认导出目录。", "error");
       break;
     case "open-source":
+      if (!currentSourceNavigation(entry)) break;
+      ui.sourceNavigationRetry = null;
+      if (ui.bannerOwner === "source-navigation") showBanner("");
       toast("已请求在宿主编辑器中打开源码。");
       break;
     case "set-window-mode":
@@ -787,6 +837,7 @@ function acceptState(data, entry) {
   ui.cancelPanelResize?.();
   ui.cancelGraphDrag?.();
   const previousProject = currentProject(state);
+  const navigationRead = currentSourceNavigationRecovery(entry);
   const previousSnapshot = snapshot(state), previousNode = selectedNode(), previousDetail = ui.detail;
   const demandSelected = entry?.type === "analyze-scope" && view.selectedNode === entry.payload.nodeId ? data.selectedNodeId : null;
   const demandExpanded = entry?.type === "analyze-scope" && view.expanded.includes(entry.payload.nodeId);
@@ -813,6 +864,10 @@ function acceptState(data, entry) {
   if (projectChanged) { ui.staleRecovery = null; ui.staleRecoveryCutoff = null; if (ui.bannerOwner === "stale-source") showBanner(""); }
   if (projectChanged && ui.reading?.dirty) ui.readingDrafts.set(ui.reading.projectId + ":" + ui.reading.id, ui.reading);
   state = incoming;
+  if (projectChanged || previousSnapshot !== snapshot(state)) {
+    ui.sourceNavigationRetry = null;
+    if (ui.bannerOwner === "source-navigation") showBanner("");
+  }
   if (state.analysisTask?.status !== "running" || state.analysisTask.mode !== "full") {
     ui.stagedFullTaskId = null;
     ui.stagedFullPaths.clear();
@@ -963,7 +1018,10 @@ function acceptState(data, entry) {
   if (!projectChanged && previousScreen && !ui.fitPending) keepNodePosition(layoutAnchorId, previousScreen);
   ui.layoutAnchorId = null;
   const graphResumed = resumeGraphRecovery(entry);
-  if (!graphResumed && recovered && graphIndex.nodes.has(view.selectedNode)) loadSelection({ staleRecoverySelection: true });
+  if (navigationRead && entry.readSelectionVersion === ui.selectionVersion && graphIndex.nodes.has(view.selectedNode)) {
+    // 幂等重读可能保留同一快照；成功也必须重新取得预览，不能停留在读取中。
+    ui.detail = null; ui.sourceLoading = false; loadSelection({ explicitRead: true });
+  } else if (!graphResumed && recovered && graphIndex.nodes.has(view.selectedNode)) loadSelection({ staleRecoverySelection: true });
   else if (!graphResumed && view.selectedNode && !ui.detail && (commandApplied || projectChanged || previousSnapshot !== snapshot(state))) loadSelection();
   analysisBudgets.update(state);
 }
@@ -1360,7 +1418,8 @@ function renderMap() {
   $("external-user-count").hidden = !ui.visible.fileScope;
   $("external-user-count").textContent = ui.visible.fileScope?.externalUserCount ?? 0;
   if (!ui.visible.edges.some(edge => edge.id === ui.selectedEdgeId)) ui.selectedEdgeId = null;
-  ui.layout = layoutGraph(ui.visible.nodes, state.graph, view.nodePositions, { fileScope: ui.visible.fileScope });
+  ui.layout = layoutGraph(ui.visible.nodes, state.graph, view.nodePositions,
+    { fileScope: ui.visible.fileScope, hierarchy: ui.visible.hierarchy });
   $("node-count").textContent = ui.visible.total;
   $("format-map").disabled = !state.graph;
   renderNodeList();
@@ -1406,16 +1465,17 @@ function renderMap() {
   if (ui.tab === "map" && ui.fitPending) requestAnimationFrame(fitGraph);
 }
 function nodeExpansion(node) {
-  const children = ui.visible?.fileScope ? ui.visible.fileScope.expandableChildren?.get(node.id) || [] :
-    graphIndex.children.get(node.id) || [];
+  const children = (ui.visible?.fileScope?.expandableChildren || ui.visible?.expandableChildren || graphIndex.children).get(node.id) || [];
   const loadable = node.external && node.kind === "package" && !graphIndex.children.has(node.id);
-  return { children, loadable, expandable: children.length > 0 || loadable || node.pendingSource?.kind === "file" };
+  const semanticEntry = !node.external && ui.visible?.hierarchy === "catalog" &&
+    ["package", "target", "module"].includes(node.kind) && children.length > 0;
+  return { children, loadable, semanticEntry, expandable: children.length > 0 || loadable || node.pendingSource?.kind === "file" };
 }
 function renderNodeList() {
   const list = $("node-list"), visible = ui.visible, fragment = document.createDocumentFragment();
   const searching = Boolean(view.query.trim() || ui.kind !== "all");
   let remaining = 1000;
-  for (const section of navigationSections(state.graph, visible.allNodes)) {
+  for (const section of navigationSections(state.graph, visible.allNodes, { semantic: visible.hierarchy === "semantic" })) {
     const group = element("details", "navigation-group");
     group.dataset.section = section.id;
     group.open = searching || !ui.navigationCollapsed.has(section.id);
@@ -1431,13 +1491,13 @@ function renderNodeList() {
       const row = element("div", "node-item" + (node.id === view.selectedNode ? " active" : "") + (node.external ? " external" : ""));
       row.dataset.nodeId = node.id; row.dataset.nodeKind = node.kind; row.setAttribute("role", "listitem");
       row.style.setProperty("--node-depth", Math.min(5, depth));
-      const expandable = nodeExpansion(node).expandable;
-      const expanded = view.expanded.includes(node.id);
+      const expansion = nodeExpansion(node), expandable = expansion.expandable;
+      const expanded = !expansion.semanticEntry && view.expanded.includes(node.id);
       const toggle = button("", "expand-button", () => toggleExpansion(node.id));
       toggle.disabled = !expandable;
       if (expandable) {
         toggle.append(icon("chevron"));
-        toggle.setAttribute("aria-label", (expanded ? "折叠 " : "展开 ") + node.name);
+        toggle.setAttribute("aria-label", (expansion.semanticEntry ? "展开分组 " : expanded ? "折叠 " : "展开 ") + node.name);
         toggle.setAttribute("aria-expanded", String(expanded));
       } else { toggle.setAttribute("aria-hidden", "true"); toggle.tabIndex = -1; }
       const select = button("", "node-select", () => selectNode(node.id),
@@ -1623,7 +1683,7 @@ function renderSvg() {
     const pin = pinned ? svgElement("text", { class: "node-marker node-pin", x: expandable ? p.width - 47 : p.width - 14,
       y: 25, "text-anchor": "end" }, "◆") : null;
     if (pin) group.append(pin);
-    const count = children && !view.expanded.includes(node.id) ? svgElement("text",
+    const count = children && (expansion.semanticEntry || !view.expanded.includes(node.id)) ? svgElement("text",
       { class: "node-marker node-child-count", x: p.width - 14, y: isFile ? 66 : 47, "text-anchor": "end" }, "+" + children) : null;
     if (count) group.append(count);
     const countSpace = () => count ? count.getComputedTextLength() + 8 : 0;
@@ -1642,7 +1702,7 @@ function renderSvg() {
       labelsToFit.push({ node: summary, value: "源码注释 · " + comment.summary, width: () => p.width - 28 });
     }
     if (expandable) {
-      const expanded = view.expanded.includes(node.id);
+      const expanded = !expansion.semanticEntry && view.expanded.includes(node.id);
       const expand = svgElement("g", { class: "node-expand", "data-expand-node": node.id, transform: "translate(" + (p.width - 32) + " 8)",
         tabindex: "0", role: "button", "aria-label": (expanded ? "折叠 " : "展开 ") + node.name, "aria-expanded": expanded });
       expand.append(svgElement("rect", { width: 24, height: 24, rx: 4 }),
@@ -1724,6 +1784,11 @@ function toggleExpansion(id) {
   if (!node) return;
   const expansion = nodeExpansion(node);
   if (!expansion.expandable) return;
+  if (expansion.semanticEntry) {
+    // 目录中显式展开语义分组才切换到它的真实成员；保留返回位置，不触发源码分析。
+    prepareFocus(id); view.expanded = [...new Set([...view.expanded, id])];
+    markViewDirty(); renderMap(); keepNodePosition(id, oldScreen); return;
+  }
   if (view.expanded.includes(id)) view.expanded = view.expanded.filter(value => value !== id);
   else {
     view.expanded = [...view.expanded, id];
@@ -1746,6 +1811,8 @@ function rememberFocus() {
   });
 }
 function prepareFocus(id, direction = null, resetFilters = false, analysisScope = null) {
+  const scopeRoot = analysisScope ? analysisScopeRoot(state.graph, analysisScope) : null;
+  id = scopeRoot?.id || id;
   const node = graphIndex.nodes.get(id);
   if (!node) return;
   const fileMode = node.kind === "file" && !node.external;
@@ -1756,7 +1823,7 @@ function prepareFocus(id, direction = null, resetFilters = false, analysisScope 
   if (scopeMode && changedScope) {
     // 局部地图独立保存手工坐标；目录/包先展示折叠文件，避免一次展开整包符号。
     view.nodePositions = {}; view.hidden = []; view.query = "";
-    view.expanded = analysisScope ? [] : [...graphIndex.nodes.values()].filter(item => item.kind === "file" && !item.external &&
+    view.expanded = analysisScope ? scopeRoot ? [id] : [] : [...graphIndex.nodes.values()].filter(item => item.kind === "file" && !item.external &&
       item.source?.path === node.source?.path && item.packageId === node.packageId).map(item => item.id);
     if (!analysisScope && !view.expanded.includes(id)) view.expanded.push(id);
     ui.allEdges = true;
@@ -1962,6 +2029,7 @@ function setupNodeMenu() {
 function selectNode(id, reveal = false) {
   const node = graphIndex.nodes.get(id);
   if (!node) return;
+  const navigationRetry = sourceNavigationNeedsRead(node) ? ui.sourceNavigationRetry : null;
   ui.selectionVersion++;
   const changed = view.selectedNode !== id;
   if (!ui.canvasMaximized) setInspectorOpen(true);
@@ -1979,14 +2047,22 @@ function selectNode(id, reveal = false) {
     }
     view.query = ""; ui.kind = "all";
   }
-  if (changed) {
+  if (changed || navigationRetry) {
     ui.detail = null; ui.sourceError = "";
     ui.activeNoteId = ui.notePreferences.get(currentProject(state) + ":" + id) || null;
   }
   ui.flowIndex = view.path.indexOf(id);
   markViewDirty(); renderMap(); renderInspector();
   // 选择只更新 Atlas 的阅读内容；源码跳转由节点菜单中的明确动作单独发起。
-  if (node.pendingSource?.kind === "file") requestDemandScope(id);
+  if (navigationRetry) {
+    // 只在用户再次选择后重读当前文件；错误回执、重绘和进度都不启动分析或跳转。
+    const requestId = send("analyze-current", { nodeId: id }, { explicitRead: true, sourceNavigationRecovery: navigationRetry });
+    if (requestId) {
+      ui.sourceNavigationRetry = null; ui.sourceLoading = true;
+      if (ui.bannerOwner === "source-navigation") showBanner("");
+      renderSource();
+    }
+  } else if (node.pendingSource?.kind === "file") requestDemandScope(id);
   else if (changed || !ui.detail) loadSelection({ explicitRead: true });
   if (reveal) centerNode(id);
 }

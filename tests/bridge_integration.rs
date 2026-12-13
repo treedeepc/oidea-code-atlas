@@ -1600,6 +1600,236 @@ fn native_window_missing_host_action_is_reported_without_fallback() {
     assert_eq!(*fallback_calls.borrow(), 0);
 }
 
+fn source_navigation_payload(state: &Value, name: &str) -> Value {
+    let selected = node(state, name);
+    json!({
+        "projectId":state["projectId"],"projectRoot":state["projectRoot"],
+        "expectedSnapshotId":state["graph"]["snapshotId"],
+        "nodeId":selected["id"],"expectedSource":selected["source"]
+    })
+}
+
+fn source_navigation_graph_change() -> (MockHost, Main, Value, Value) {
+    let (host, mut plugin, _) = setup();
+    host.add_file("src/other.rs", "pub fn other() {}\n");
+    let catalog = success(&mut plugin, &host, "refresh", json!({}));
+    let file_id = |state: &Value, path: &str| {
+        state["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["pendingSource"]["path"] == path)
+            .unwrap()["id"]
+            .clone()
+    };
+    let before = success(
+        &mut plugin,
+        &host,
+        "analyze-current",
+        json!({"nodeId":file_id(&catalog,"src/lib.rs")}),
+    );
+    let after = success(
+        &mut plugin,
+        &host,
+        "analyze-current",
+        json!({"nodeId":file_id(&before,"src/other.rs")}),
+    );
+    assert_ne!(before["graph"]["snapshotId"], after["graph"]["snapshotId"]);
+    assert_eq!(node(&before, "greet")["id"], node(&after, "greet")["id"]);
+    let mut original: SourceAnchor =
+        serde_json::from_value(node(&before, "greet")["source"].clone()).unwrap();
+    let current: SourceAnchor =
+        serde_json::from_value(node(&after, "greet")["source"].clone()).unwrap();
+    original.snapshot_id.clone_from(&current.snapshot_id);
+    assert_eq!(original, current, "only the surrounding graph may change");
+    (host, plugin, before, after)
+}
+
+#[test]
+fn source_navigation_rebinds_unchanged_anchor_across_graph_snapshots() {
+    let (host, mut plugin, before, _) = source_navigation_graph_change();
+    let intent = source_navigation_payload(&before, "greet");
+    let mut legacy = intent.clone();
+    legacy.as_object_mut().unwrap().remove("expectedSource");
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", legacy)["error"]["code"],
+        "STALE_SOURCE",
+        "legacy requests without source evidence keep the strict snapshot gate"
+    );
+    let opened = send_unbound(&mut plugin, &host, "open-source", intent);
+    assert_eq!(opened["data"]["opened"], true, "{opened}");
+    assert_eq!(host.opened_locations().len(), 1);
+    assert_eq!(host.opened_locations()[0].0, "/project/src/lib.rs");
+}
+
+#[test]
+fn source_navigation_evidence_does_not_relax_other_source_intents() {
+    let (host, mut plugin, before, _) = source_navigation_graph_change();
+    let intent = source_navigation_payload(&before, "greet");
+    for kind in ["select-node", "save-note", "migrate-note", "ai-request"] {
+        assert_eq!(
+            send_unbound(&mut plugin, &host, kind, intent.clone())["error"]["code"],
+            "STALE_SOURCE",
+            "{kind} must still require the displayed graph snapshot"
+        );
+    }
+    assert!(host.opened_locations().is_empty());
+}
+
+#[test]
+fn source_navigation_requires_exact_displayed_source_identity() {
+    let (host, mut plugin, before, after) = source_navigation_graph_change();
+    type SourceMutation = (&'static str, fn(&mut Value));
+    let changes: &[SourceMutation] = &[
+        ("project", |source| {
+            source["projectId"] = json!("other-project")
+        }),
+        ("package", |source| {
+            source["package"]["source"] = json!("other-origin")
+        }),
+        ("path", |source| source["path"] = json!("src/other.rs")),
+        ("symbol", |source| source["symbol"] = json!("other-symbol")),
+        ("kind", |source| source["kind"] = json!("method")),
+        ("range", |source| {
+            source["range"]["start"]["line"] = json!(99)
+        }),
+        ("hash", |source| {
+            source["contentHash"] = json!("other-content")
+        }),
+        ("unsaved", |source| source["unsaved"] = json!(true)),
+        ("analysis config", |source| {
+            source["analysisConfig"] = json!("other-config")
+        }),
+        ("commit", |source| {
+            source["gitCommit"] = json!("other-commit")
+        }),
+        ("excerpt", |source| {
+            source["excerpt"] = json!("other excerpt")
+        }),
+    ];
+    // Exact evidence is required both across graph generations and within the current one.
+    for state in [&before, &after] {
+        let intent = source_navigation_payload(state, "greet");
+        for (label, change) in changes {
+            let mut altered = intent.clone();
+            change(&mut altered["expectedSource"]);
+            assert_eq!(
+                send_unbound(&mut plugin, &host, "open-source", altered)["error"]["code"],
+                "STALE_SOURCE",
+                "changed {label} cannot inherit the old navigation intent"
+            );
+        }
+        let mut other_node = intent;
+        other_node["nodeId"] = node(state, "helper")["id"].clone();
+        assert_eq!(
+            send_unbound(&mut plugin, &host, "open-source", other_node)["error"]["code"],
+            "STALE_SOURCE"
+        );
+    }
+    assert!(host.opened_locations().is_empty());
+}
+
+#[test]
+fn source_navigation_requires_source_snapshot_bound_to_the_request() {
+    let (host, mut plugin, before, after) = source_navigation_graph_change();
+    let intent = source_navigation_payload(&before, "greet");
+    let mut rebound_envelope = intent.clone();
+    rebound_envelope["expectedSnapshotId"] = after["graph"]["snapshotId"].clone();
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", rebound_envelope)["error"]["code"],
+        "STALE_SOURCE"
+    );
+    let mut forged_source = intent.clone();
+    forged_source["expectedSource"]["snapshotId"] = json!("unrelated-snapshot");
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", forged_source)["error"]["code"],
+        "STALE_SOURCE"
+    );
+    for (field, code) in [
+        ("projectId", "PROJECT_CONTEXT_REQUIRED"),
+        ("expectedSnapshotId", "SNAPSHOT_REQUIRED"),
+    ] {
+        let mut missing = intent.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            send_unbound(&mut plugin, &host, "open-source", missing)["error"]["code"],
+            code
+        );
+    }
+    let mut malformed = intent;
+    malformed["expectedSource"] = Value::Null;
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", malformed)["error"]["code"],
+        "INVALID_REQUEST"
+    );
+    assert!(host.opened_locations().is_empty());
+}
+
+#[test]
+fn source_navigation_rejects_changed_file_and_stale_stable_node_intent() {
+    let (host, mut plugin, before, _) = source_navigation_graph_change();
+    let intent = source_navigation_payload(&before, "greet");
+    host.add_file("src/lib.rs", &SOURCE.replacen("helper();", "caller();", 1));
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", intent.clone())["error"]["code"],
+        "STALE_SOURCE",
+        "current text must be checked even without a file-change event"
+    );
+    let refreshed = success(
+        &mut plugin,
+        &host,
+        "analyze-current",
+        json!({"nodeId":node(&before,"greet")["id"]}),
+    );
+    assert_eq!(
+        node(&before, "greet")["id"],
+        node(&refreshed, "greet")["id"]
+    );
+    assert_ne!(
+        node(&before, "greet")["source"]["contentHash"],
+        node(&refreshed, "greet")["source"]["contentHash"]
+    );
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", intent)["error"]["code"],
+        "STALE_SOURCE",
+        "the stable node id must not silently bind the old intent to new source"
+    );
+    assert!(host.opened_locations().is_empty());
+    let opened = send_unbound(
+        &mut plugin,
+        &host,
+        "open-source",
+        source_navigation_payload(&refreshed, "greet"),
+    );
+    assert_eq!(opened["data"]["opened"], true, "{opened}");
+    assert_eq!(host.opened_locations().len(), 1);
+}
+
+#[test]
+fn source_navigation_does_not_follow_source_evidence_outside_current_project_or_window() {
+    let (host, mut plugin, before, _) = source_navigation_graph_change();
+    let intent = source_navigation_payload(&before, "greet");
+    let mut other_root = intent.clone();
+    other_root["projectRoot"] = json!("/another-project");
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", other_root)["error"]["code"],
+        "PROJECT_MISMATCH"
+    );
+    success(&mut plugin, &host, "refresh", json!({}));
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", intent.clone())["error"]["code"],
+        "NODE_NOT_FOUND",
+        "a supplied source path cannot restore a node absent from the reading window"
+    );
+    host.set_project_root(Some("/other-project"));
+    success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "open-source", intent)["error"]["code"],
+        "PROJECT_MISMATCH"
+    );
+    assert!(host.opened_locations().is_empty());
+}
+
 // 更新另一个源码文件时，允许用户定位旧图中未变化的文件；
 // 当前文件内容不同则仍必须拒绝，不能用过期位置误跳转。
 #[test]
