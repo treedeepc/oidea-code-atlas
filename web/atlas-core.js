@@ -11,6 +11,47 @@ export const EDGE_LABELS = {
   contains: "包含", "declares-dependency": "声明依赖", "resolves-dependency": "解析依赖",
   "locks-dependency": "锁文件依赖", calls: "调用", references: "引用", implements: "实现", "uses-type": "使用类型"
 };
+// 关系方向严格采用 graph.edges[].from → .to。候选关系不等于运行时事实；
+// 投影线的端点可能是折叠祖先，必须同时展示原始源码关系。
+const EDGE_DIRECTIONS = {
+  contains: ["包含方", "被包含方", "包含 → 成员"],
+  calls: ["调用方", "被调用方", "调用方 → 被调用方"],
+  references: ["引用方", "被引用方", "引用方 → 被引用方"],
+  implements: ["实现方", "接口 / Trait", "实现方 → 被实现对象"],
+  "uses-type": ["使用方", "被使用类型", "使用方 → 类型"],
+  renders: ["渲染方", "被渲染方", "渲染方 → 组件"],
+  "declares-dependency": ["声明方", "依赖项", "声明方 → 依赖项"],
+  "resolves-dependency": ["解析方", "依赖项", "解析方 → 依赖项"],
+  "locks-dependency": ["锁定方", "依赖项", "锁定方 → 依赖项"]
+};
+export function describeGraphRelation(edge, nodes) {
+  if (!edge) return null;
+  const lookup = id => nodes instanceof Map ? nodes.get(id) : nodes?.find?.(node => node.id === id);
+  const endpoint = id => {
+    const node = lookup(id);
+    return { id, name: node?.name || id, qualifiedName: node?.qualifiedName || node?.name || id,
+      kind: node?.kind || "unknown", path: node?.source?.path || node?.pendingSource?.path || "" };
+  };
+  const [fromRole, toRole, direction] = EDGE_DIRECTIONS[edge.kind] || ["起点", "终点", "起点 → 终点"];
+  const sourceEdges = Array.isArray(edge.sourceEdges) && edge.sourceEdges.length ? edge.sourceEdges : [edge];
+  const projected = Boolean(edge.projected || sourceEdges.some(source => source.from !== edge.from || source.to !== edge.to));
+  return {
+    id: edge.id, kind: edge.kind, kindLabel: label(edge.kind, EDGE_LABELS),
+    from: endpoint(edge.from), to: endpoint(edge.to), fromRole, toRole, direction,
+    confidence: edge.confidence === "confirmed" ? "confirmed" : "candidate",
+    confidenceLabel: edge.confidence === "confirmed" ? "已确认的静态关系" : "候选关系 · 尚需核验",
+    projected, sourceCount: sourceEdges.length,
+    evidence: edge.evidence || "当前关系未附带文字证据", conditions: array(edge.conditions).map(text),
+    source: edge.source || null,
+    // 对折叠关系有界展示；原始关系可能很多，不能把全部条目一次灌进 DOM。
+    originalRelations: sourceEdges.slice(0, 60).map(source => ({
+      id: source.id, from: endpoint(source.from), to: endpoint(source.to),
+      kindLabel: label(source.kind, EDGE_LABELS), evidence: source.evidence || "未记录文字证据",
+      confidence: source.confidence === "confirmed" ? "已确认" : "候选", source: source.source || null
+    }))
+  };
+}
+
 export const AI_LABELS = {
   explain: "源码解读", architecture: "架构梳理", pattern: "模式分析",
   learn: "随读学习", summary: "阅读摘要", flow: "静态流程讲解"

@@ -1,7 +1,7 @@
 import {
   NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, fullAnalysisCompletion, snapshot,
-  normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily,
+  normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily, describeGraphRelation,
   visibleGraph, layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
@@ -28,7 +28,7 @@ let graphIndex = indexGraph(null);
 const ui = {
   tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true, showExternalUsers: true,
   stagedFullTaskId: null, stagedFullPaths: new Set(),
-  direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, nodeDetailOpen: false, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
+  direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, nodeDetailOpen: false, detailDialogKind: null, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
   layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), analysisBinding: null, retiredAnalysisTasks: new Set(), initialProject: null, commandSelection: null,
@@ -1016,7 +1016,9 @@ function setInspectorOpen(open) {
   resizeMapDisplay(() => { ui.inspectorOpen = open; });
 }
 function openNodeDetailDialog() {
-  if (!ui.canvasMaximized || ui.tab !== "map" || !selectedNode()) return;
+  if (!ui.canvasMaximized || ui.tab !== "map" || !selectedNode() || activeEdge()) return;
+  $("node-detail-title").textContent = "节点详情";
+  ui.detailDialogKind = "node";
   sourceComments.hide();
   const dialog = $("node-detail-dialog");
   if (ui.nodeDetailOpen && dialog.open) return;
@@ -1026,16 +1028,33 @@ function openNodeDetailDialog() {
   dialog.showModal(); updateMapChrome();
   $("inspector").querySelector(".inspector-tabs .active")?.focus({ preventScroll: true });
 }
+function openRelationDetailDialog() {
+  if (!ui.canvasMaximized || ui.tab !== "map" || !activeEdge()) return;
+  const dialog = $("node-detail-dialog");
+  if (ui.nodeDetailOpen && dialog.open) return;
+  sourceComments.hide();
+  $("node-detail-title").textContent = "关系详情";
+  ui.detailDialogKind = "relation";
+  $("node-detail-host").append($("inspector"));
+  ui.nodeDetailOpen = true;
+  dialog.showModal();
+  renderInspector();
+  $("relation-panel").focus({ preventScroll: true });
+}
 function closeNodeDetailDialog(restoreFocus = false) {
   const dialog = $("node-detail-dialog"), inspector = $("inspector");
   if (!ui.nodeDetailOpen && !dialog.open && inspector.parentElement !== $("node-detail-host")) return;
-  ui.nodeDetailOpen = false;
+  const dialogKind = ui.detailDialogKind;
+  ui.nodeDetailOpen = false; ui.detailDialogKind = null;
   if (dialog.open) dialog.close();
   // 同步归位；退出最大化、恢复视图和项目切换不能依赖随后才触发的close事件。
   $("inspector-home").after(inspector);
   updateMapChrome(); applyPanelWidths();
-  if (restoreFocus && ui.canvasMaximized && ui.tab === "map")
-    sourceComments.focusWithoutPreview(ui.graphNodes.get(view.selectedNode) || $("graph-viewport"));
+  if (restoreFocus && ui.canvasMaximized && ui.tab === "map") {
+    const edgeHit = dialogKind === "relation" ? [...document.querySelectorAll(".graph-edge-hit")]
+      .find(hit => hit.dataset.edgeHit === ui.selectedEdgeId) : null;
+    sourceComments.focusWithoutPreview(edgeHit || ui.graphNodes.get(view.selectedNode) || $("graph-viewport"));
+  }
 }
 function setCanvasMaximized(maximized) {
   if (ui.canvasMaximized === maximized) return;
@@ -1264,6 +1283,7 @@ function renderMap() {
     scope.title = ui.analysisScope?.path || focused?.qualifiedName || focused?.name || "";
     $("breadcrumbs").append(document.createTextNode(" / "), scope);
   }
+  const previouslySelectedEdge = ui.selectedEdgeId;
   ui.visible = visibleGraph(state.graph, view, graphOptions());
   $("external-user-count").hidden = !ui.visible.fileScope;
   $("external-user-count").textContent = ui.visible.fileScope?.externalUserCount ?? 0;
@@ -1302,6 +1322,7 @@ function renderMap() {
     $(direction).title = isRelationScope() ? "查看当前" + (ui.analysisScope?.kind === "package" ? "包" : ui.analysisScope ? "目录" : "文件") + "的" + (direction === "upstream" ? "上游" : "下游") + "，再次点击恢复双向" : "";
   }
   renderEdgeSelection();
+  if (previouslySelectedEdge && !ui.selectedEdgeId) renderInspector();
   for (const node of $$(".needs-node")) node.disabled = !selectedNode();
   if (isRelationScope() && ui.visible.fileScope?.centerId) for (const id of ["upstream", "downstream"]) $(id).disabled = false;
   $("selected-label").textContent = selectedNode()?.qualifiedName || selectedNode()?.name || "选择节点以查看源码";
@@ -1391,9 +1412,10 @@ function renderEdgeSelection() {
 }
 function selectEdge(id) {
   if (id && !ui.visible?.edges.some(edge => edge.id === id)) return;
+  if (id && !ui.canvasMaximized) setInspectorOpen(true);
   ui.selectedEdgeId = id || null;
-  // 连线选择只是临时阅读高亮，不改节点选择、阅读路径，也不打开编辑器。
-  renderSvg(); renderEdgeSelection();
+  // 连线选择只改变临时关系阅读，不修改节点选择、笔记草稿或持久化视图。
+  renderSvg(); renderEdgeSelection(); renderInspector();
   // 重绘会替换 SVG 元素，恢复焦点以保留键盘 Escape 与后续操作。
   const target = [...document.querySelectorAll(".graph-edge-hit")].find(hit => hit.dataset.edgeHit === ui.selectedEdgeId);
   (target || $("graph-viewport")).focus({ preventScroll: true });
@@ -1448,9 +1470,14 @@ function renderSvgGeometry() {
         (edge.sourceEdges.length > 12 ? "\n其余来源可展开节点查看。" : "") : "")));
     // 透明点击带保持屏幕像素宽度，缩小地图后仍可稳定命中细线。
     const hit = svgElement("path", { d: route, class: "graph-edge-hit", "data-edge-hit": edge.id, tabindex: "0", role: "button",
-      "aria-label": label(edge.kind, EDGE_LABELS) + "：" + (graphIndex.nodes.get(edge.from)?.name || edge.from) + " → " + (graphIndex.nodes.get(edge.to)?.name || edge.to) });
+      "aria-label": label(edge.kind, EDGE_LABELS) + "：" + (graphIndex.nodes.get(edge.from)?.name || edge.from) + " → " + (graphIndex.nodes.get(edge.to)?.name || edge.to) + "。点击查看右侧关系，最大化时双击打开详情" });
     hit.addEventListener("keydown", event => {
-      if (["Enter", " "].includes(event.key)) { event.preventDefault(); event.stopPropagation(); selectEdge(edge.id); }
+      if (["Enter", " "].includes(event.key)) {
+        event.preventDefault(); event.stopPropagation();
+        const wasSelected = ui.selectedEdgeId === edge.id;
+        selectEdge(edge.id);
+        if (ui.canvasMaximized && wasSelected && event.key === "Enter") openRelationDetailDialog();
+      }
     });
     hit.addEventListener("click", event => { if (!event.detail) { event.stopPropagation(); selectEdge(edge.id); } });
     // 统一在组上合成透明度，避免线与箭身重叠后变深；marker 载体自身没有可见描边。
@@ -1864,8 +1891,89 @@ function loadSelection(meta = {}) {
   return send("select-node", { nodeId: view.selectedNode }, meta);
 }
 function renderPath() { readingGuide.render(); }
+function relationEndpointCard(endpoint, role) {
+  const card = element("section", "relation-endpoint");
+  card.append(element("span", "relation-label", role), element("strong", "relation-name", endpoint.name));
+  if (endpoint.qualifiedName !== endpoint.name) card.append(element("div", "relation-qualified", endpoint.qualifiedName));
+  card.append(element("span", "relation-meta", label(endpoint.kind) + (endpoint.path ? " · " + endpoint.path : "")));
+  if (graphIndex.nodes.has(endpoint.id)) card.append(button("阅读节点", "text-button", () => {
+    if (ui.nodeDetailOpen) closeNodeDetailDialog();
+    selectNode(endpoint.id, true);
+    if (ui.canvasMaximized) openNodeDetailDialog();
+  }, "在代码地图中阅读此节点，不会自动跳转 IDE 编辑器"));
+  return card;
+}
+function renderRelationPanel(relation) {
+  const container = $("relation-content"), fragment = document.createDocumentFragment();
+  const heading = element("div", "relation-summary");
+  heading.append(element("span", "badge", relation.kindLabel),
+    element("span", "badge " + (relation.confidence === "candidate" ? "candidate" : ""), relation.confidenceLabel));
+  if (relation.projected) heading.append(element("span", "badge", "折叠关系 · 汇总 " + relation.sourceCount + " 条"));
+  fragment.append(heading);
+  const direction = element("div", "relation-direction");
+  direction.append(relationEndpointCard(relation.from, relation.fromRole),
+    element("div", "relation-direction-arrow", "→"), relationEndpointCard(relation.to, relation.toRole));
+  fragment.append(direction, element("p", "relation-direction-hint", "方向：" + relation.direction +
+    " · 箭头始终由起点指向终点"));
+  const facts = element("section", "relation-facts");
+  const field = (name, value) => {
+    const row = element("div", "relation-fact");
+    row.append(element("span", "relation-label", name), element("div", "relation-fact-value", value));
+    facts.append(row);
+  };
+  field("关系类型", relation.kindLabel + "（" + relation.kind + "）");
+  field("证据状态", relation.confidenceLabel);
+  field("证据说明", relation.evidence);
+  if (relation.conditions.length) field("适用条件", relation.conditions.join(" · "));
+  if (relation.source) {
+    const source = relation.source;
+    const location = source.path + (source.range?.start?.line != null ?
+      " · L" + (Number(source.range.start.line) + 1) : "");
+    field("源码位置", location);
+    if (source.symbol) field("源码符号", source.symbol);
+    if (source.contentHash) field("源码版本", source.contentHash);
+    if (source.gitCommit) field("Git 提交", source.gitCommit);
+    if (source.unsaved) field("来源状态", "未保存源码快照");
+  } else field("来源", "当前连线没有独立源码锚点；可阅读两端节点核对具体实现");
+  fragment.append(facts);
+  if (relation.projected || relation.sourceCount > 1) {
+    const originals = element("details", "relation-originals");
+    originals.append(element("summary", "", "原始关系（" + relation.sourceCount + " 条）"));
+    const list = element("ol", "relation-original-list");
+    for (const original of relation.originalRelations) {
+      const item = element("li", "relation-original-item");
+      item.append(element("strong", "", original.from.qualifiedName + " → " + original.to.qualifiedName),
+        element("span", "relation-meta", original.kindLabel + " · " + original.confidence),
+        element("p", "", original.evidence));
+      if (original.source?.path) item.append(element("span", "relation-meta", original.source.path +
+        (original.source.range?.start?.line != null ? " · L" + (Number(original.source.range.start.line) + 1) : "")));
+      list.append(item);
+    }
+    originals.append(list);
+    if (relation.sourceCount > relation.originalRelations.length) originals.append(element("p", "help-text",
+      "当前仅展示前 " + relation.originalRelations.length + " 条；请进一步展开对应节点查看其余来源。"));
+    fragment.append(originals);
+  }
+  fragment.append(element("p", "help-text", "本详情来自静态源码关系图。候选、动态调用及未分析范围不能视为已确认的运行时行为。"));
+  container.replaceChildren(fragment);
+}
 function renderInspector() {
   updateMapChrome(); applyPanelWidths();
+  const relation = describeGraphRelation(activeEdge(), graphIndex.nodes);
+  $("relation-panel").hidden = !relation;
+  $("inspector").setAttribute("aria-label", relation ? "关系阅读面板" : "节点阅读面板");
+  if (relation) {
+    $("inspector-kind").textContent = "关系 · " + relation.kindLabel;
+    $("inspector-title").textContent = relation.from.name + " → " + relation.to.name;
+    $("inspector-title").title = relation.from.qualifiedName + " → " + relation.to.qualifiedName;
+    for (const id of ["inspector-location", "source-anchor-summary", "source-anchor-details", "source-anchor"]) $(id).hidden = true;
+    $("inspector").querySelector(".inspector-tabs").hidden = true;
+    for (const tab of ["source", "analysis", "notes"]) $(tab + "-panel").hidden = true;
+    renderRelationPanel(relation);
+    renderStatus();
+    return;
+  }
+  $("inspector").querySelector(".inspector-tabs").hidden = false;
   const node = selectedNode();
   $("inspector-title").textContent = node?.name || node?.qualifiedName || "选一个节点，开始阅读。";
   $("inspector-title").title = node?.qualifiedName || node?.name || "";
@@ -2875,7 +2983,7 @@ function setupPanelResizing() {
 }
 function setupGraphGestures() {
   const viewport = $("graph-viewport");
-  let drag = null, suppressClickUntil = 0, nodeClicks = null;
+  let drag = null, suppressClickUntil = 0, nodeClicks = null, edgeClicks = null;
   const localPoint = event => {
     const rect = viewport.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
@@ -2907,6 +3015,7 @@ function setupGraphGestures() {
       }
     } else if (completed.moved) markViewDirty();
     if (cancelled || completed.moved || !completed.nodeId) nodeClicks = null;
+    if (cancelled || completed.moved || !completed.edgeId) edgeClicks = null;
     // 先清空手势再释放捕获，避免 lostpointercapture 将正常结束误判为取消。
     if (viewport.hasPointerCapture(completed.pointer)) viewport.releasePointerCapture(completed.pointer);
     if (!cancelled && !completed.moved) {
@@ -2922,13 +3031,21 @@ function setupGraphGestures() {
         if (ui.canvasMaximized && repeated) openNodeDetailDialog();
         if (!ui.nodeDetailOpen) ui.graphNodes.get(completed.nodeId)?.focus({ preventScroll: true });
       } else {
-        selectEdge(completed.edgeId || null);
+        if (completed.edgeId) {
+          const key = currentProject(state) + ":" + snapshot(state), at = performance.now();
+          const repeated = edgeClicks?.id === completed.edgeId && edgeClicks.key === key &&
+            at - edgeClicks.at <= 500 && Math.hypot(completed.x - edgeClicks.x, completed.y - edgeClicks.y) < 8;
+          edgeClicks = repeated ? null : { id: completed.edgeId, key, at, x: completed.x, y: completed.y };
+          selectEdge(completed.edgeId);
+          // 首次选择会替换 SVG path，不能依赖浏览器对旧 DOM 的原生 dblclick。
+          if (ui.canvasMaximized && repeated) openRelationDetailDialog();
+        } else selectEdge(null);
         // 只在未移动的空白点击收起阅读栏；平移、拖节点、点连线均不会触发。
         if (!completed.edgeId && !ui.inspectorPinned && !ui.canvasMaximized) setInspectorOpen(false);
       }
     }
   };
-  ui.cancelGraphDrag = () => { nodeClicks = null; finishDrag(null, true); };
+  ui.cancelGraphDrag = () => { nodeClicks = null; edgeClicks = null; finishDrag(null, true); };
   document.addEventListener("pointerdown", event => { if (!viewport.contains(event.target)) nodeClicks = null; }, true);
   viewport.addEventListener("pointerdown", event => {
     suppressClickUntil = 0;
@@ -2974,7 +3091,7 @@ function setupGraphGestures() {
   viewport.addEventListener("lostpointercapture", event => finishDrag(event, true));
   window.addEventListener("pointerup", event => finishDrag(event));
   window.addEventListener("pointercancel", event => finishDrag(event, true));
-  window.addEventListener("blur", () => { nodeClicks = null; finishDrag(null, true); });
+  window.addEventListener("blur", () => { nodeClicks = null; edgeClicks = null; finishDrag(null, true); });
   viewport.addEventListener("click", event => {
     if (event.detail && performance.now() < suppressClickUntil) {
       event.preventDefault(); event.stopPropagation();
