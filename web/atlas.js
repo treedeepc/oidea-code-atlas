@@ -119,6 +119,7 @@ function samePreviewSource(before, after) {
 const readingGuide = createReadingGuide({
   getContext: () => ({ graph: state.graph, projectId: currentProject(state), snapshotId: snapshot(state),
     selectedNodeId: view.selectedNode, path: view.path, candidates: ui.candidates, connected, aiBusy: isBusy("ai-request"),
+    aiEnabled: state.workspace.config.ai.mode !== "disabled",
     question: $("ai-question").value }),
   onApplyRoute: route => {
     view.path = [...route.nodeIds]; ui.flowIndex = 0; ui.inspector = "source";

@@ -206,14 +206,20 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     $("flow-open-source").disabled = !context.connected || !canOpenSource(step?.node);
     $("flow-open-source").title = step?.node?.external ? "外部源码可在右侧源码面板阅读" : "在编辑器中打开当前步骤的源码";
     updateActions(context, info);
-    $("flow-explain").title = info.sourceIds.length > 16 ? "整条路线讲解最多支持 16 处源码，请先选择较短路线" :
-      !info.explainable ? "需先获得完整路线与源码关系证据" : "按路线顺序讲解各步职责、调用或渲染关系";
     $("path-to-reading").disabled = !info.sourceIds.length || info.missing;
   }
   function updateActions(context = getContext(), info = pathState(context)) {
-    $("flow-explain-step").disabled = !context.connected || context.aiBusy ||
+    const aiDisabled = context.aiEnabled === false;
+    const disabledReason = "AI 已关闭，请在分析与 AI 设置中启用后再讲解。";
+    $("flow-explain-step").disabled = aiDisabled || !context.connected || context.aiBusy ||
       !context.path.includes(context.selectedNodeId) || !nodes.get(context.selectedNodeId)?.source;
-    $("flow-explain").disabled = !context.connected || context.aiBusy || !info.explainable;
+    $("flow-explain").disabled = aiDisabled || !context.connected || context.aiBusy || !info.explainable;
+    $("flow-explain-step").title = aiDisabled ? disabledReason : "讲解当前阅读步骤及其源码关系";
+    $("flow-explain").title = aiDisabled ? disabledReason : info.sourceIds.length > 16 ?
+      "整条路线讲解最多支持 16 处源码，请先选择较短路线" :
+      !info.explainable ? "需先获得完整路线与源码关系证据" : "按路线顺序讲解各步职责、调用或渲染关系";
+    $("flow-explain-step").setAttribute("aria-label", "AI 讲解本步" + (aiDisabled ? "，AI 已关闭" : ""));
+    $("flow-explain").setAttribute("aria-label", "AI 讲解整条路线" + (aiDisabled ? "，AI 已关闭" : ""));
   }
   function render() {
     const context = getContext(), changedGraph = sync(context); setMode(mode);

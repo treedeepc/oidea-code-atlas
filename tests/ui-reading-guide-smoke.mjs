@@ -90,6 +90,10 @@ export async function verifyReadingGuide(page, check) {
   check(await ui("guide-active-route").isVisible() && (await routeIds()).length >= 2 &&
     (await ui("guide-step-purpose").textContent()).trim().length > 0,
     "选择推荐路线立即生成可逐步阅读的步骤与阅读重点");
+  check(await ui("flow-explain-step").isDisabled() && await ui("flow-explain").isDisabled() &&
+    (await ui("flow-explain-step").getAttribute("title")).includes("AI 已关闭") &&
+    (await ui("flow-explain").getAttribute("aria-label")).includes("AI 已关闭") && await ui("flow-next").isEnabled(),
+    "初始关闭AI时两处讲解禁用并说明原因，静态路线仍可逐步阅读");
   const pathBeforeCollapse = await routeIds();
   await ui("add-path").click();
   check(!await ui("path-panel").evaluate(node => node.open) &&
@@ -169,6 +173,9 @@ export async function verifyReadingGuide(page, check) {
     memory.pushState();
   });
   await page.locator("[data-inspector='analysis']").click();
+  check(await ui("flow-explain-step").isEnabled() && await ui("flow-explain").isEnabled() &&
+    !(await ui("flow-explain").getAttribute("title")).includes("AI 已关闭"),
+    "宿主推送已生效的开启状态后两处讲解恢复，不保留旧关闭文案");
   await ui("ai-question").fill("请同时关注错误传播。");
   const stepCount = (await messages("ai-request")).length;
   await ui("flow-explain-step").click(); await waitMessage("ai-request", stepCount);

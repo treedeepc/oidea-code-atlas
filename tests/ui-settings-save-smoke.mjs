@@ -3,7 +3,7 @@ import { makeFixture } from "./ui-fixture.js";
 export function makeSettingsSaveFixture() {
   const fixture = makeFixture();
   fixture.workspace.view = { ...fixture.workspace.view, tab: "map", selectedNode: "build",
-    expanded: ["root", "pkg", "lib", "index"], filters: ["layout:compact-v2"] };
+    expanded: ["root", "pkg", "lib", "index"], filters: ["layout:compact-v2"], path: ["build", "write"] };
   return fixture;
 }
 export async function verifySettingsSave(page, check, screenshots) {
@@ -14,6 +14,8 @@ export async function verifySettingsSave(page, check, screenshots) {
   const save = async () => { await page.locator("#save-config").click(); await form.waitFor({ state: "hidden" }); };
   await page.locator('[data-tab="map"]').click();
   await page.locator('.node-item[data-node-id="build"] .node-select').click();
+  check(await page.locator("#flow-explain-step").isEnabled() && await page.locator("#flow-explain").isEnabled(),
+    "已生效的开启状态允许讲解保留路线及当前步骤");
   await open();
   check(await page.locator("#config-mode").inputValue() === await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.mode) &&
     !(await page.locator("#settings-draft-status").textContent()).includes("尚未保存"),
@@ -49,6 +51,8 @@ export async function verifySettingsSave(page, check, screenshots) {
     (await page.locator("#disabled-config").textContent()).includes("保存配置后") &&
     (await page.locator("#ai-backend-description").textContent()).includes("combined-model") &&
     await page.locator("#ai-send").isEnabled(), "关闭选项尚为草稿，明确标注且不改变已生效右栏");
+  check(await page.locator("#flow-explain-step").isEnabled() && await page.locator("#flow-explain").isEnabled(),
+    "尚未保存的关闭草稿不会提前禁用阅读向导讲解");
   await page.screenshot({ path: screenshots + "/settings-unsaved-disabled.png", fullPage: true });
   await form.locator("[data-close-dialog]").click();
   check(await page.locator("#ai-send").isEnabled() && await count("ai-request") === 0,
@@ -59,13 +63,25 @@ export async function verifySettingsSave(page, check, screenshots) {
     (await page.locator("#ai-backend-description").textContent()).includes("AI 已关闭") &&
     !(await page.locator("#ai-backend-description").textContent()).includes("本项目") &&
     await page.evaluate(() => window.__ATLAS_TEST__.secretSet), "保存关闭后右栏即时禁用，保留已有密钥");
+  check(await page.locator("#flow-explain-step").isDisabled() && await page.locator("#flow-explain").isDisabled() &&
+    (await page.locator("#flow-explain-step").getAttribute("title")).includes("AI 已关闭") &&
+    (await page.locator("#flow-explain").getAttribute("aria-label")).includes("AI 已关闭") &&
+    await page.locator("#flow-open-source").isEnabled(),
+    "保存关闭后两处向导讲解同步禁用并说明原因，源码阅读仍可用");
   await open();
   check(await page.locator("#config-mode").inputValue() === "disabled" &&
     !(await page.locator("#settings-draft-status").textContent()).includes("尚未保存"),
     "重新打开与已保存关闭状态一致");
-  await page.locator("#config-mode").selectOption("compatible-api"); await save();
+  await page.locator("#config-mode").selectOption("compatible-api");
+  check(await page.locator("#flow-explain-step").isDisabled() && await page.locator("#flow-explain").isDisabled(),
+    "尚未保存的开启草稿不会恢复已关闭的向导讲解");
+  await save();
   check(await page.locator("#ai-send").isEnabled() && (await page.locator("#ai-backend-description").textContent()).includes("combined-model"),
     "重新启用保存后右栏即时恢复");
+  check(await page.locator("#flow-explain-step").isEnabled() && await page.locator("#flow-explain").isEnabled() &&
+    !(await page.locator("#flow-explain").getAttribute("title")).includes("AI 已关闭") &&
+    await page.locator("#reading-path .path-step").count() === 2 && await count("ai-request") === 0,
+    "保存开启后两处向导讲解恢复且清除关闭提示，保留路线并不自动请求模型");
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, original = window.openidea.postMessage.bind(window.openidea);
     memory.pendingSettings = []; memory.holdSettings = true;
