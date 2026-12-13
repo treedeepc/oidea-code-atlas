@@ -8,7 +8,10 @@ const PAGE_FILES: usize = 16;
 const SOURCE_INPUT_FILES: usize = 32;
 const MANIFEST_INPUT_FILES: usize = 8;
 const INPUT_BYTES: usize = 8 * 1024 * 1024;
-const CACHE_BYTES: usize = 8 * 1024 * 1024;
+const WORKING_EDGE_BYTES: usize = 4 * 1024 * 1024;
+const WORKING_GRAPH_BYTES: usize = 12 * 1024 * 1024;
+// Cache records wrap a bounded graph; this allowance must not enlarge the graph itself.
+const CACHE_RECORD_BYTES: usize = WORKING_GRAPH_BYTES + 4 * 1024;
 const CACHE_SLOTS: usize = 4;
 // 候选关系缓冲策略变化后重建按需片段，避免复用旧候选池截断的结果。
 const CACHE_VERSION: u32 = 4;
@@ -51,12 +54,12 @@ pub(super) fn effective_config(saved: &AnalysisConfig) -> AnalysisConfig {
     config.max_nodes = config.max_nodes.min(6000);
     config.max_edges = config.max_edges.min(24_000);
     config.max_node_bytes = config.max_node_bytes.min(6 * 1024 * 1024);
-    config.max_edge_bytes = config.max_edge_bytes.min(2 * 1024 * 1024);
-    config.max_graph_bytes = config.max_graph_bytes.min(8 * 1024 * 1024);
+    config.max_edge_bytes = config.max_edge_bytes.min(WORKING_EDGE_BYTES);
+    config.max_graph_bytes = config.max_graph_bytes.min(WORKING_GRAPH_BYTES);
     config
 }
 
-/// 分层阅读使用与普通按需一致的每批 8 MiB/6000 节点安全界限，
+/// 分层阅读使用与普通按需一致的每批 12 MiB 图/6000 节点安全界限，
 /// 但允许批次之间累积项目配置中的文件数和读取字节账本；避免固定 40 文件后无法再前进。
 pub(super) fn cumulative_config(saved: &AnalysisConfig) -> AnalysisConfig {
     let mut config = effective_config(saved);
@@ -283,7 +286,7 @@ pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
     let mut remaining = graph
         .config
         .max_graph_bytes
-        .min(CACHE_BYTES)
+        .min(WORKING_GRAPH_BYTES)
         .saturating_sub(
             json_bytes(&graph)
                 .unwrap_or(usize::MAX)
@@ -473,11 +476,11 @@ fn combine_reading_fragments(previous: Graph, mut next: Graph) -> Result<Graph> 
     incremental::stitch_cross_batch_calls(&mut next, &fresh);
     if next.nodes.len() > next.config.max_nodes
         || next.edges.len() > next.config.max_edges
-        || json_bytes(&next)? > next.config.max_graph_bytes.min(8 * 1024 * 1024)
+        || json_bytes(&next)? > next.config.max_graph_bytes.min(WORKING_GRAPH_BYTES)
     {
         return Err(BridgeError::new(
             "ANALYSIS_MEMORY_BUDGET",
-            "累计解析图达到 8 MiB Wasm 安全上限；当前结果已保留，可缩小范围继续分层阅读",
+            "累计解析图达到本次阅读工作集上限；当前结果已保留，可缩小范围继续分层阅读",
         ));
     }
     Ok(next)
@@ -1030,18 +1033,23 @@ fn cache_valid(graph: &Graph, input: &ProjectInput) -> bool {
 fn read_cache(project: &Project, input: &ProjectInput, fingerprint: &str) -> Option<Graph> {
     let path = cache_path(fingerprint);
     let stat = project.stat(&path).ok()?;
-    if stat.kind != FileKind::File || stat.size > CACHE_BYTES as u64 {
+    if stat.kind != FileKind::File || stat.size > CACHE_RECORD_BYTES as u64 {
         return None;
     }
     let text = project.read_file(&path).ok()?;
-    if text.len() > CACHE_BYTES {
+    if text.len() > CACHE_RECORD_BYTES {
         return None;
     }
     let cached: CachedFragment = serde_json::from_str(&text).ok()?;
     if cached.version != CACHE_VERSION
         || cached.fingerprint != fingerprint
         || !cache_valid(&cached.graph, input)
-        || content_hash(&serde_json::to_string(&cached.graph).ok()?) != cached.graph_hash
+    {
+        return None;
+    }
+    let graph_json = serde_json::to_string(&cached.graph).ok()?;
+    if graph_json.len() > cached.graph.config.max_graph_bytes.min(WORKING_GRAPH_BYTES)
+        || content_hash(&graph_json) != cached.graph_hash
     {
         return None;
     }
@@ -1049,21 +1057,29 @@ fn read_cache(project: &Project, input: &ProjectInput, fingerprint: &str) -> Opt
 }
 
 fn write_cache(project: &Project, graph: &Graph, fingerprint: &str) -> Result<()> {
+    let graph_hash = {
+        let graph_json = serde_json::to_string(graph)
+            .map_err(|error| BridgeError::new("CACHE_ERROR", error.to_string()))?;
+        if graph_json.len() > graph.config.max_graph_bytes.min(WORKING_GRAPH_BYTES) {
+            return Err(BridgeError::new(
+                "CACHE_LIMIT",
+                "本次图超过片段工作集上限；当前结果仍可阅读",
+            ));
+        }
+        content_hash(&graph_json)
+    };
     let cached = CachedFragment {
         version: CACHE_VERSION,
         fingerprint: fingerprint.into(),
-        graph_hash: content_hash(
-            &serde_json::to_string(graph)
-                .map_err(|error| BridgeError::new("CACHE_ERROR", error.to_string()))?,
-        ),
+        graph_hash,
         graph: graph.clone(),
     };
     let text = serde_json::to_string(&cached)
         .map_err(|error| BridgeError::new("CACHE_ERROR", error.to_string()))?;
-    if text.len() > CACHE_BYTES {
+    if text.len() > CACHE_RECORD_BYTES {
         return Err(BridgeError::new(
             "CACHE_LIMIT",
-            "本次图超过 8 MiB 小片缓存上限；当前结果仍可阅读",
+            "本次片段超过缓存记录上限；当前结果仍可阅读",
         ));
     }
     project.write_file(&cache_path(fingerprint), &text)?;
@@ -1346,10 +1362,10 @@ impl AtlasBridge {
         };
         let usage = measure_usage(&input, &graph)?;
         let graph = attach_catalog(graph, session);
-        if json_bytes(&graph)? > 8 * 1024 * 1024 {
+        if json_bytes(&graph)? > graph.config.max_graph_bytes.min(WORKING_GRAPH_BYTES) {
             return Err(BridgeError::new(
                 "ANALYSIS_MEMORY_BUDGET",
-                "当前层源码及目录合计已达到 8 MiB 显示预算；请缩小范围",
+                "当前层源码及目录合计已达到本次图显示预算；请缩小范围",
             ));
         }
         let files = HostFiles { project };

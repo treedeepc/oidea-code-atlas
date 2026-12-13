@@ -177,11 +177,17 @@ fn ready_shows_real_path_stubs_without_loading_old_graph_or_starting_analysis() 
     let state = success(&mut plugin, &host, "ready", json!({}));
     assert_eq!(state["analysisMode"], "on-demand");
     assert!(state["activeAnalysisConfig"]["maxFiles"].as_u64().unwrap() <= 40);
-    assert!(
-        state["activeAnalysisConfig"]["maxEdgeBytes"]
-            .as_u64()
-            .unwrap()
-            <= 2 * 1024 * 1024
+    assert_eq!(
+        state["activeAnalysisConfig"]["maxNodeBytes"],
+        6 * 1024 * 1024
+    );
+    assert_eq!(
+        state["activeAnalysisConfig"]["maxEdgeBytes"],
+        4 * 1024 * 1024
+    );
+    assert_eq!(
+        state["activeAnalysisConfig"]["maxGraphBytes"],
+        12 * 1024 * 1024
     );
     assert_eq!(
         state["graph"]["config"],
@@ -336,15 +342,81 @@ fn small_scope_cache_survives_restart_without_restoring_a_large_graph() {
         .find_files(".atlas/cache/demand-*.json", 20)
         .unwrap();
     assert!(caches.len() <= 4);
+    let record_limit = 12 * 1024 * 1024 + 4 * 1024;
     let total: u64 = caches
         .iter()
         .map(|path| {
             let size = project.stat(path).unwrap().size;
-            assert!(size <= 8 * 1024 * 1024);
+            assert!(size <= record_limit);
+            let record: Value = serde_json::from_str(&project.read_file(path).unwrap()).unwrap();
+            assert!(record["graph"].to_string().len() <= 12 * 1024 * 1024);
             size
         })
         .sum();
-    assert!(total <= 32 * 1024 * 1024);
+    assert!(total <= 4 * record_limit);
+}
+
+#[test]
+fn cache_record_padding_cannot_enlarge_the_graph_budget() {
+    use openidea_plugin_treedeep_atlas::model::{Graph, content_hash};
+
+    for graph_limit in [12 * 1024 * 1024, 2 * 1024 * 1024] {
+        let (host, mut plugin, mut state) = setup();
+        if graph_limit < 12 * 1024 * 1024 {
+            let mut config = state["workspace"]["config"].clone();
+            config["analysis"]["maxNodeBytes"] = json!(1024 * 1024);
+            config["analysis"]["maxEdgeBytes"] = json!(1024 * 1024);
+            config["analysis"]["maxGraphBytes"] = json!(graph_limit);
+            success(
+                &mut plugin,
+                &host,
+                "save-config",
+                json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
+            );
+            state = success(&mut plugin, &host, "ready", json!({}));
+        }
+        let first = success(
+            &mut plugin,
+            &host,
+            "analyze-scope",
+            json!({"nodeId":pending_id(&state,"src/alpha.rs")}),
+        );
+        assert_eq!(first["graph"]["config"]["maxGraphBytes"], graph_limit);
+        let project = host.invocation().project().unwrap();
+        let caches = project
+            .find_files(".atlas/cache/demand-*.json", 20)
+            .unwrap();
+        assert_eq!(caches.len(), 1);
+        let mut record: Value =
+            serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
+        let mut graph: Graph = serde_json::from_value(record["graph"].clone()).unwrap();
+        graph.coverage.limitations.push(String::new());
+        let base_bytes = serde_json::to_string(&graph).unwrap().len();
+        *graph.coverage.limitations.last_mut().unwrap() =
+            "x".repeat(graph_limit + 512 - base_bytes);
+        let graph_json = serde_json::to_string(&graph).unwrap();
+        assert_eq!(graph_json.len(), graph_limit + 512);
+        record["graphHash"] = json!(content_hash(&graph_json));
+        record["graph"] = serde_json::to_value(graph).unwrap();
+        let oversized = record.to_string();
+        assert!(oversized.len() <= graph_limit + 4 * 1024);
+        assert!(oversized.len() <= 12 * 1024 * 1024 + 4 * 1024);
+        project.write_file(&caches[0], &oversized).unwrap();
+
+        let reparsed = success(
+            &mut plugin,
+            &host,
+            "analyze-scope",
+            json!({"nodeId":actual_file_id(&first,"src/alpha.rs")}),
+        );
+        assert_eq!(
+            reparsed["demandScope"]["cacheHit"], false,
+            "a matching hash cannot let record padding enlarge a {graph_limit}-byte graph"
+        );
+        let replacement: Value =
+            serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
+        assert!(replacement["graph"].to_string().len() <= graph_limit);
+    }
 }
 
 #[test]

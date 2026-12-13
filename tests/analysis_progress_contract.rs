@@ -16,6 +16,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(1);
 const ROOT: &str = "/progress-contract";
 const PROGRESS: &str = ".atlas/cache/analysis-progress.json";
 const TASK: &str = ".atlas/cache/analysis-task.json";
+const DENSE_ARCHIVE_FUNCTIONS: usize = 800;
 
 struct MockFiles<'a>(&'a MockHost);
 impl Files for MockFiles<'_> {
@@ -1373,9 +1374,9 @@ fn archive_read_recomputes_changed_source_instead_of_reusing_old_symbols() {
 fn dense_archive_fixture() -> (MockHost, Main) {
     let (host, plugin) = fixture(4);
     for file in 0..4 {
-        let text = (0..400)
+        let text = (0..DENSE_ARCHIVE_FUNCTIONS)
             .map(|function| {
-                let body = if function + 1 < 400 {
+                let body = if function + 1 < DENSE_ARCHIVE_FUNCTIONS {
                     format!("step_{file}_{}();", function + 1)
                 } else {
                     String::new()
@@ -1451,20 +1452,26 @@ fn archive_dense_batches_shrink_and_exceed_the_resident_edge_window_without_stop
             done["analysisArchive"]["usage"]["maxEdgeBytes"]
                 .as_u64()
                 .unwrap()
-                > 2 * 1024 * 1024
+                > 4 * 1024 * 1024
         );
+        let resident_edge_bytes = done["graph"]["edges"].to_string().len();
+        assert!(resident_edge_bytes <= 4 * 1024 * 1024);
         assert!(
-            done["analysisArchive"]["usage"]["maxEdges"]
+            done["analysisArchive"]["usage"]["maxEdgeBytes"]
                 .as_u64()
                 .unwrap()
-                > done["graph"]["edges"].as_array().unwrap().len() as u64
+                > resident_edge_bytes as u64,
+            "the bounded preview can retain edge counts by compacting repeated anchors"
         );
-        assert!(done["graph"].to_string().len() <= 8 * 1024 * 1024);
+        assert!(done["graph"].to_string().len() <= 12 * 1024 * 1024);
         let mut restarted = Main::default();
         restarted.activate(&host.context("treedeep.atlas")).unwrap();
         let loaded = read_archived_file(&mut restarted, &host, "src/item_000.rs");
         assert_eq!(loaded["analysisArchive"]["loadedForReading"], true);
-        for name in ["step_0_0", "step_0_399"] {
+        for name in [
+            "step_0_0".to_owned(),
+            format!("step_0_{}", DENSE_ARCHIVE_FUNCTIONS - 1),
+        ] {
             assert!(
                 loaded["graph"]["nodes"]
                     .as_array()
