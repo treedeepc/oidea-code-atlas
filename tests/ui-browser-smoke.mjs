@@ -2350,21 +2350,31 @@ async function verifyCanvasPanel(page) {
   await page.mouse.move(box.x + box.width / 2 + 18, box.y + box.height / 2 + 15, { steps: 4 }); await page.mouse.up();
   check(await page.locator("#inspector").isVisible(), "拖动节点不误关阅读栏或切换笔记");
   await page.locator("#zoom-fit").click();
-  const edgePoint = await page.evaluate(() => {
+  const findEdgePoint = () => page.evaluate(() => {
     const bounds = document.getElementById("graph-viewport").getBoundingClientRect();
     for (const path of document.querySelectorAll(".graph-edge-hit")) for (const factor of [.5, .35, .65]) {
       const point = path.getPointAtLength(path.getTotalLength() * factor);
       const screen = new DOMPoint(point.x, point.y).matrixTransform(path.getScreenCTM());
       if (screen.x > bounds.left + 4 && screen.x < bounds.right - 4 && screen.y > bounds.top + 4 && screen.y < bounds.bottom - 4 &&
-        document.elementFromPoint(screen.x, screen.y)?.closest(".graph-edge-hit")) return { x: screen.x, y: screen.y };
+        document.elementFromPoint(screen.x, screen.y)?.closest(".graph-edge-hit")) return { x: screen.x, y: screen.y, id: path.dataset.edgeHit };
     }
     return null;
   });
+  const edgePoint = await findEdgePoint();
   assert.ok(edgePoint, "合成图须有可点击关系线");
   await page.mouse.click(edgePoint.x, edgePoint.y);
+  const selectedRelation = await page.evaluate(id => {
+    const edge = window.__ATLAS_TEST__.state.graph.edges.find(e => e.id === id);
+    return edge && {from:edge.from,to:edge.to,kind:edge.kind,evidence:edge.evidence};
+  }, edgePoint.id);
   check(await page.locator("#inspector").isVisible() && await page.locator(".graph-node.edge-endpoint").count() === 2 &&
+    await page.locator("#relation-panel").isVisible() && await page.locator(".relation-endpoint").count() === 2 &&
+    (await page.locator("#relation-content").textContent()).includes(selectedRelation.evidence) &&
+    (await page.locator("#relation-content").textContent()).includes("方向：") &&
+    await page.locator(".inspector-tabs").isHidden() &&
     await page.locator("#note-title").inputValue() === "面板开合测试草稿",
-    "点击关系线仅点亮两端，阅读栏和当前草稿保留");
+    "单击关系线在右侧显示两端、方向、关系类型、证据，保留未保存的笔记草稿");
+  await page.screenshot({ path: screenshots + "/edge-relation-inspector.png", fullPage: true });
   await page.locator("#inspector-pin").click(); await blankClick();
   check(await page.locator("#inspector").isVisible() &&
     await page.locator("#inspector-pin").getAttribute("aria-pressed") === "true",
@@ -2407,6 +2417,26 @@ async function verifyCanvasPanel(page) {
       (await page.locator("#maximize-map").textContent()).includes("退出最大化"),
       width + (dark ? " 深色" : " 浅色") + "画布最大化占满 Atlas 宽度并增加高度，保留清晰退出且无水平溢出");
     if (width === 1360 && !dark) {
+      const maxEdge = await findEdgePoint(); assert.ok(maxEdge, "最大化地图仍有可命中的关系线");
+      await page.mouse.dblclick(maxEdge.x, maxEdge.y, { delay: 70 }); await settle();
+      check(await page.locator("#node-detail-dialog").isVisible() &&
+        await page.locator("#node-detail-title").textContent() === "关系详情" &&
+        await page.locator("#relation-panel").isVisible() &&
+        await page.locator(".relation-endpoint").count() === 2 &&
+        await page.locator(".inspector-tabs").isHidden(),
+        "最大化画布双击关系线弹出完整关系详情，复用阅读栏而不覆盖节点草稿");
+      await page.screenshot({ path: screenshots + "/edge-relation-dialog.png", fullPage: true });
+      await page.locator("#close-node-detail").click(); await settle();
+      check(await page.locator("#node-detail-dialog").isHidden() &&
+        await page.locator(".app-shell").evaluate(node => node.classList.contains("canvas-maximized")),
+        "关闭关系详情仍保持最大化地图");
+      await page.locator('[data-edge-hit="' + maxEdge.id + '"]').focus();
+      await page.keyboard.press("Enter"); await settle();
+      check(await page.locator("#node-detail-dialog").isVisible() &&
+        await page.locator("#node-detail-title").textContent() === "关系详情",
+        "键盘已选中连线后 Enter 同样可打开关系详情");
+      await page.keyboard.press("Escape"); await settle();
+      check(await page.locator("#node-detail-dialog").isHidden(), "关系弹窗支持 Escape 关闭");
       await page.keyboard.press("ControlOrMeta+s");
       await includes(page, "toast-region", "视图与阅读路径已保存");
       check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "save-note")),
@@ -2433,6 +2463,54 @@ async function verifyCanvasPanel(page) {
     await page.evaluate(saved => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes) === saved &&
       !window.__ATLAS_TEST__.messages.some(message => ["save-note", "migrate-note", "set-window-mode"].includes(message.type)), savedNotes),
     "最大化、窄屏和恢复不修改面板宽度偏好、笔记绑定，也不请求宿主窗口模式");
+  const originalEdges = await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, graph = memory.state.graph;
+    const original = structuredClone(graph.edges), edge = graph.edges.find(item => item.id === "file-external");
+    edge.kind = "renders"; edge.evidence = "合成组件渲染来源";
+    graph.edges.push({ ...structuredClone(edge), id: "file-external-peer", from: "center-entry", evidence: "另一个合成组件渲染来源" });
+    memory.pushState();
+    return original;
+  });
+  await settle();
+  const selectRenderEdge = async () => {
+    await page.locator('[data-edge-hit="file-external"]').focus();
+    await page.keyboard.press("Enter"); await settle();
+  };
+  await selectRenderEdge();
+  check((await page.locator("#relation-content").textContent()).includes("组件渲染") &&
+    (await page.locator("#relation-content").textContent()).includes("候选关系") &&
+    (await page.locator(".relation-summary").textContent()).includes("汇总 2 条") &&
+    (await page.locator("#inspector-title").textContent()).includes("center.rs"),
+    "候选渲染关系保留中文标签，并显示折叠文件的两条真实来源");
+  await page.locator('[data-legend-edge="candidate"]').click(); await settle();
+  check((await page.locator('[data-relation-id="file-external"]').getAttribute("class")).includes("legend-matched") &&
+    (await page.locator('[data-edge-id="file-external"]').getAttribute("class")).includes("edge-candidate") &&
+    await page.locator("#relation-panel").isVisible(),
+    "候选图例突出渲染边，同时保留当前关系详情");
+  await page.locator("#show-candidates").uncheck(); await settle();
+  check(await page.locator("#relation-panel").isHidden() &&
+    await page.locator(".graph-node.edge-endpoint").count() === 0 &&
+    (await page.locator("#inspector-title").textContent()).includes("unrelated_fn") &&
+    await page.locator("#note-title").inputValue() === "面板开合测试草稿" &&
+    await page.locator("#note-body").inputValue() === "最大化、固定、空白关闭不能丢失这段未保存正文。",
+    "关闭候选过滤会清除所选候选边和详情，恢复原节点及未保存草稿");
+  await page.locator("#show-candidates").check();
+  await page.locator('[data-legend-edge="candidate"]').click(); await settle();
+  await selectRenderEdge();
+  await page.locator('#node-list .node-item[data-node-id="center"] .expand-button').click(); await settle();
+  check(await page.locator('[data-edge-hit="file-external"]').count() === 1 &&
+    (await page.locator("#inspector-title").textContent()).includes("center_work") &&
+    (await page.locator(".relation-summary").textContent()).includes("汇总 1 条") &&
+    await page.locator(".relation-original-item").count() === 1 &&
+    (await page.locator("#relation-content").textContent()).includes("合成组件渲染来源"),
+    "展开投影文件保留所选边 ID，立即更新真实端点和汇总来源数量");
+  await page.screenshot({ path: screenshots + "/edge-relation-projection.png", fullPage: true });
+  await page.evaluate(edges => { window.__ATLAS_TEST__.state.graph.edges = edges; window.__ATLAS_TEST__.pushState(); }, originalEdges);
+  await settle();
+  check(await page.locator("#note-title").inputValue() === "面板开合测试草稿" &&
+    await page.evaluate(saved => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes) === saved &&
+      !window.__ATLAS_TEST__.messages.some(message => message.type === "save-note"), savedNotes),
+    "关系筛选、图例和投影刷新均不提交或覆盖节点笔记");
   await writeFile(screenshots + "/canvas-panel-measurements.json", JSON.stringify(measurements, null, 2));
   await page.screenshot({ path: screenshots + "/inspector-pinned-dark.png", fullPage: true });
 }

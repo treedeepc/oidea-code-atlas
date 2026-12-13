@@ -3,7 +3,7 @@ import {
   normalizeGraph, indexGraph, initialExpanded, visibleGraph, ancestors, descendants, relations,
   shortestPath, findNode, layoutGraph, graphNodeContext, sourceCommentPreview, sameAnchor, sameNoteSource, sameSourceFamily, matchingBinding,
   relatedNote, noteBody, sourceLines, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate, label, canUpdateRequest,
-  boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent, fullAnalysisCompletion,
+  boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent, fullAnalysisCompletion, describeGraphRelation,
   sanitizeNodePositions, positionLayout, graphPoint, draggedNodePosition, canOpenSource, viewForSave, MAX_NODE_POSITIONS, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths
 } from "../web/atlas-core.js";
 import { ChunkAssembler, encodeTransport } from "../web/atlas-transport.js";
@@ -14,6 +14,62 @@ const baseView = graph => ({ expanded: initialExpanded(graph), hidden: [], pinne
   selectedNode: null, focusedNode: null });
 const ids = nodes => nodes.map(node => node.id);
 const anchor = () => makeFixture().graph.nodes.find(n => n.id === "build").source;
+
+describe("点击关系线的来源、方向与聚合证据", () => {
+  const nodes = new Map([
+    ["a", {id:"a",name:"issue",qualifiedName:"auth::issue",kind:"function",source:{path:"src/auth.rs"}}],
+    ["b", {id:"b",name:"rotate",qualifiedName:"auth::rotate",kind:"method",source:{path:"src/token.rs"}}],
+    ["root", {id:"root",name:"auth",qualifiedName:"auth",kind:"module"}]
+  ]);
+  test("明确展示调用起点、终点、方向、静态证据和源码位置", () => {
+    const detail = describeGraphRelation({id:"e1",from:"a",to:"b",kind:"calls",confidence:"confirmed",
+      evidence:"issue() calls rotate()",conditions:['cfg(feature="token")'],
+      source:{path:"src/auth.rs",range:{start:{line:20}},contentHash:"abcdef"}},nodes);
+    expect(detail).toMatchObject({kindLabel:"调用",direction:"调用方 → 被调用方",
+      fromRole:"调用方",toRole:"被调用方",confidenceLabel:"已确认的静态关系",
+      from:{qualifiedName:"auth::issue",path:"src/auth.rs"},to:{qualifiedName:"auth::rotate",path:"src/token.rs"},
+      source:{path:"src/auth.rs"},sourceCount:1,projected:false});
+    expect(detail.conditions).toEqual(['cfg(feature="token")']);
+  });
+  test("候选关系必须显示待核验，缺失的证据不被捏造", () => {
+    const detail = describeGraphRelation({id:"c",from:"a",to:"b",kind:"references",confidence:"candidate"},nodes);
+    expect(detail.confidenceLabel).toContain("候选");
+    expect(detail.evidence).toContain("未附带");
+    expect(detail.source).toBeNull();
+  });
+  test("折叠祖先投影必须展示原始端点，且大聚合列表最多渲染 60 条", () => {
+    const sourceEdges = Array.from({length:80},(_,i)=>({id:"raw"+i,from:"a",to:"b",kind:"calls",
+      evidence:"raw evidence " + i,confidence:"candidate"}));
+    const detail = describeGraphRelation({id:"aggregate",from:"root",to:"b",kind:"calls",projected:true,
+      sourceEdges,confidence:"candidate",evidence:"aggregated"},nodes);
+    expect(detail.projected).toBe(true);
+    expect(detail.from.qualifiedName).toBe("auth");
+    expect(detail.originalRelations[0].from.qualifiedName).toBe("auth::issue");
+    expect(detail.sourceCount).toBe(80);
+    expect(detail.originalRelations).toHaveLength(60);
+  });
+  test("多语言关系保持专用方向、中文标签与候选状态", () => {
+    const cases = [
+      ["renders", "组件渲染", "渲染方", "被渲染方", "渲染方 → 组件"],
+      ["imports", "导入", "导入方", "被导入模块 / 资源", "导入方 → 模块 / 资源"],
+      ["exports", "导出", "导出方", "被导出符号 / 模块", "导出方 → 符号 / 模块"],
+      ["extends", "继承", "派生类型", "基类型", "派生类型 → 基类型"]
+    ];
+    for (const [kind, kindLabel, fromRole, toRole, direction] of cases) {
+      const detail = describeGraphRelation({id:kind,from:"b",to:"a",kind,confidence:"candidate"},nodes);
+      expect(detail).toMatchObject({kindLabel,fromRole,toRole,direction,confidence:"candidate",
+        from:{id:"b"},to:{id:"a"}});
+      expect(detail.confidenceLabel).toContain("候选");
+      expect(detail.source).toBeNull();
+    }
+  });
+  test("未知关系类型也严格保持原始方向", () => {
+    const detail = describeGraphRelation({id:"x",from:"b",to:"a",kind:"custom",confidence:"candidate"},nodes);
+    expect(detail.direction).toBe("起点 → 终点");
+    expect(detail.from.id).toBe("b");
+    expect(detail.to.id).toBe("a");
+  });
+});
 
 describe("全项目任务完成与静态覆盖状态区分", () => {
   const completed = (coverage, override = {}) => ({

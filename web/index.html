@@ -190,6 +190,9 @@
             </details>
             <nav class="inspector-tabs" aria-label="节点内容"><button data-inspector="source" class="active" aria-selected="true">源码</button><button data-inspector="analysis" aria-selected="false">解读<span id="analysis-count" class="count">0</span></button><button data-inspector="notes" aria-selected="false">笔记<span id="note-count" class="count">0</span></button></nav>
             <div class="inspector-content">
+              <section id="relation-panel" class="inspector-panel relation-panel" aria-label="选中连线的关系详情" tabindex="-1" hidden>
+                <div id="relation-content"></div>
+              </section>
               <section id="source-panel" class="inspector-panel">
                 <div id="source-empty" class="panel-empty"><span class="empty-line"></span><p>选择地图或列表中的节点，查看绑定的来源、源码与关系证据。</p></div>
                 <div id="source-content" hidden><div id="source-notice" class="inline-notice" hidden></div><details id="source-description" class="source-description" hidden><summary>签名与文档</summary><pre class="signature" id="source-signature"></pre><div id="source-docs" class="source-docs"></div></details><div class="source-toolbar"><span id="source-file"></span><div class="source-toolbar-actions"><button class="text-button" id="source-wrap" aria-pressed="false" title="源码预览的自动折行开关" aria-label="源码预览的自动折行开关">换行</button></div></div><div id="source-code" class="source-code" tabindex="0" aria-label="源码预览"></div><div id="source-conditions" class="tag-row"></div><details class="evidence-details"><summary>关系与证据<span id="evidence-count" class="count">0</span></summary><div id="evidence-list"></div></details><div class="semantic-actions"><span class="subtle">宿主语义补充</span><button class="text-button" data-semantic="definitions">定义</button><button class="text-button" data-semantic="references">引用</button><button class="text-button" data-semantic="implementations">实现</button></div></div>

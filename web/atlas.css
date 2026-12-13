@@ -787,3 +787,50 @@ dialog .field { margin: 15px 0; }
 .analysis-project-menu button:focus-visible, .analysis-project-menu button:hover:not(:disabled) {
   outline: 2px solid #5c90dc; outline-offset: -2px; background: #5589cc15; }
 .analysis-project-menu button:disabled { opacity: .5; cursor: not-allowed; }
+
+/* 关系详情与节点阅读共用右侧阅读栏。点击线只改变临时关系视图，不动节点草稿。 */
+.relation-panel { min-width: 0; overflow-wrap: anywhere; }
+.relation-panel:focus { outline: none; }
+.relation-summary { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; }
+.relation-direction { display: flex; flex-direction: column; align-items: stretch; gap: 7px; }
+.relation-endpoint { display: flex; flex-direction: column; gap: 5px; padding: 11px 12px;
+  border: 1px solid var(--border); border-radius: 7px; background: var(--subtle-fill); min-width: 0; }
+.relation-label { font-size: 11px; color: var(--muted); }
+.relation-name { font-size: 13px; font-weight: 600; color: var(--strong); overflow-wrap: anywhere; }
+.relation-qualified { font: 11px/1.6 var(--mono); color: var(--fg); overflow-wrap: anywhere; }
+.relation-meta { display: block; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.relation-endpoint .text-button { align-self: flex-start; margin-top: 2px; }
+.relation-direction-arrow { align-self: center; color: var(--edge-call); font-size: 20px; line-height: 1;
+  transform: rotate(90deg); }
+.relation-direction-hint { color: var(--muted); font-size: 11px; margin: 8px 0 14px; line-height: 1.6; }
+.relation-facts { display: grid; gap: 0; border-top: 1px solid var(--border); }
+.relation-fact { display: grid; grid-template-columns: minmax(70px, 28%) minmax(0, 1fr); gap: 12px;
+  padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
+.relation-fact-value { color: var(--fg); line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
+.relation-originals { margin-top: 14px; border: 1px solid var(--border); border-radius: 7px; padding: 9px 11px; }
+.relation-originals summary { cursor: pointer; color: var(--strong); font-weight: 600; font-size: 12px; }
+.relation-original-list { padding: 0 0 0 19px; margin: 10px 0 0; display: grid; gap: 9px; }
+.relation-original-item { padding-bottom: 9px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.relation-original-item strong { display: block; font-size: 11px; line-height: 1.5; }
+.relation-original-item p { margin: 4px 0; font-size: 11px; line-height: 1.5; }
+.relation-panel > #relation-content > .help-text { margin: 14px 0 2px; line-height: 1.65; }
+.node-detail-dialog .relation-panel { width: 100%; padding: 18px 24px; }
+.node-detail-dialog .relation-direction { display: grid; grid-template-columns: minmax(0,1fr) 28px minmax(0,1fr); align-items: stretch; }
+.node-detail-dialog .relation-direction-arrow { transform: none; }
+@media (max-width: 580px) {
+  .node-detail-dialog .relation-panel { padding: 12px; }
+  .node-detail-dialog .relation-direction { display: flex; flex-direction: column; }
+  .node-detail-dialog .relation-direction-arrow { transform: rotate(90deg); }
+  .relation-fact { grid-template-columns: 1fr; gap: 4px; }
+}
+/* 最大化下选中线不允许改变 graph-statusbar 高度，否则第一次点击后线位移，第二次双击落到空白。 */
+.canvas-maximized .graph-statusbar { position: relative; }
+.canvas-maximized .edge-selection:not([hidden]) { position: absolute; z-index: 5; right: 8px; top: 2px;
+  width: min(420px, calc(100% - 16px)); max-width: calc(100% - 16px); flex: none; flex-wrap: nowrap;
+  padding: 3px 7px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); box-shadow: var(--shadow); }
+.canvas-maximized .edge-selection > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* 窄屏下阅读向导曾把最大化画布锁在 240px；最大化应覆盖此布局规则。 */
+.canvas-maximized .map-workspace .graph-column:has(.path-panel[open]) .graph-viewport {
+  flex: 1 1 auto; height: auto; min-height: 0;
+}
