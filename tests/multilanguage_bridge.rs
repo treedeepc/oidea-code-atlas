@@ -483,8 +483,26 @@ fn resumed_web_scan_rejects_offline_configuration_changes() {
         .map(|(_, raw)| serde_json::from_str::<Value>(raw).unwrap())
         .find(|reply| reply["requestId"] == "reject-config-resume")
         .unwrap();
-    assert_eq!(reply["ok"], false, "{reply}");
-    assert_eq!(reply["error"]["code"], "ANALYSIS_CHECKPOINT", "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["data"]["analysisProgress"]["completed"], 8);
+    let resumed_timer = stable_id(
+        "atlas-batch",
+        reply["data"]["analysisTask"]["id"].as_str().unwrap(),
+    );
+    // Resume acknowledges immediately, then verifies at most one small input page per
+    // timer. The changed configuration must fail before any new target is committed.
+    for _ in 0..8 {
+        let Some(event) = host.fire_timer(&resumed_timer) else {
+            break;
+        };
+        restarted.handle_events(&[event], &host.invocation());
+    }
+    let failed = request(&mut restarted, &host, "ready", json!({}));
+    assert_eq!(failed["analysisTask"]["status"], "failed", "{failed}");
+    assert_eq!(failed["analysisTask"]["result"]["completed"], 8);
+    assert_eq!(failed["analysisArchive"]["generation"], 1);
+    assert_eq!(failed["analysisArchive"]["completed"], 8);
+    assert!(!host.timers().contains_key(&resumed_timer));
 }
 
 #[test]

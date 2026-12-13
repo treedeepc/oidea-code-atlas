@@ -2,6 +2,8 @@
  * Atlas 阅读域的纯函数：不访问 DOM、存储、网络或宿主。
  * JSON 字段与 model.rs 一致；未知节点类型仍可显示，避免扩展语法导致空白页。
  */
+import { analysisArchiveBudget } from "./atlas-budgets.js";
+
 export const NODE_LABELS = {
   project: "项目", package: "包", target: "目标", directory: "目录", module: "模块", file: "文件", configuration: "配置文件",
   struct: "结构体", enum: "枚举", trait: "Trait", impl: "实现", function: "函数",
@@ -294,22 +296,30 @@ export function fullAnalysisCompletion(state) {
       state.analysisTask.status !== "completed" || !state?.graph?.coverage) return null;
   const coverage = state.graph.coverage;
   const result = state.analysisTask.result;
+  const archive = analysisArchiveBudget(state);
   const summary = Array.isArray(coverage.limitations) &&
     coverage.limitations.some(item => typeof item === "string" && item.startsWith("full-scan-memory-"));
+  const discoveryLimited = archive?.discoveryLimited === true || array(coverage.limitations).some(item => typeof item === "string" &&
+    (item.startsWith("discovery-page-limit:") || item.startsWith("discovery-branch-limit:")));
   // 增量扫描的覆盖记录始终设置 truncated=true：这只是静态证据边界，
   // 不代表目标文件未处理。filesDiscovered 还包含 Cargo/上下文输入，
   // 不可直接和 Rust 目标完成数比较并宣告“部分覆盖”。
   const incomplete = Number.isInteger(result?.total) && result.total > 0 &&
     Number(result?.completed) !== result.total;
+  const retainedTargets = archive ? archive.retainedFiles ?? archive.completed : coverage.filesAnalyzed;
   const missingTargets = Number.isInteger(result?.completed) &&
-    Number.isInteger(coverage.filesAnalyzed) && coverage.filesAnalyzed < result.completed;
-  const restricted = incomplete || missingTargets ||
+    Number.isInteger(retainedTargets) && retainedTargets < result.completed;
+  const restricted = discoveryLimited || incomplete || missingTargets || archive?.hasErrors === true || archive?.sourceLimited === true ||
     (Array.isArray(coverage.budgetExceeded) && coverage.budgetExceeded.length > 0) ||
     (Array.isArray(coverage.errors) && coverage.errors.length > 0);
   const count = Number.isInteger(result?.completed) && Number.isInteger(result?.total) && result.total >= result.completed ?
     `${result.completed} / ${result.total} 个目标文件` : "已完成当前清单";
-  if (restricted) return {status:"limited", label:"分析完成·结果受限", footer:`已处理 ${count} · 有未纳入的目标或解析错误`,
-    tooltip:"扫描任务已经结束，但存在明确的目标缺失、解析错误或预算上限，无法将结果标记为完整；请检查预算和错误详情。"};
+  if (restricted) return {status:"limited", label:"分析完成·结果受限",
+    footer:`已处理 ${count} · ${discoveryLimited ? "文件发现受限，项目总量未知" : "有未纳入的目标或解析错误"}`,
+    tooltip:discoveryLimited ? "扫描任务已经结束，但文件发现触及宿主枚举或分支上限，已处理数量只覆盖已发现清单，项目文件总量仍未知；请检查覆盖详情。" :
+      "扫描任务已经结束，但存在明确的目标缺失、解析错误或预算上限，无法将结果标记为完整；请检查预算和错误详情。"};
+  if (archive) return {status:"ready", label:"已发现源码分析完成", footer:`已处理 ${count} · 结果已保存，按范围加载`,
+    tooltip:"已处理本次发现清单并保存分析结果，当前只载入阅读范围；跨范围关系仍以已经核验的静态证据为准。"};
   if (summary) return {status:"ready", label:"结构分析完成", footer:`已处理 ${count} · 部分符号细节按需解析`,
     tooltip:"已处理全项目目标清单。受 Wasm 内存限制，部分函数或调用细节被简化，右键“解析当前”可查看具体源码。"};
   return {status:"ready", label:"全项目分析完成", footer:`已处理 ${count} · 静态源码关系已生成`,

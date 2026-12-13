@@ -266,6 +266,29 @@ pub(super) fn mark_layer_complete(graph: &mut Graph, path: &str) {
 
 pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
     let catalog = catalog_graph(session);
+    graph.project.language =
+        language::project_language(session.demand.paths.iter().map(String::as_str)).into();
+    graph.coverage.files_discovered = graph
+        .coverage
+        .files_discovered
+        .max(catalog.coverage.files_discovered);
+    graph.coverage.truncated = true;
+    graph.coverage.limitations.push(
+        "on-demand-scope: 当前快照只包含本次范围及必要入口；其余目录和文件仍是无源码锚点的清单。"
+            .into(),
+    );
+    // The source core gets priority. Directory placeholders use only remaining resident
+    // capacity; filling a reading window must not prevent opening another real file.
+    let mut remaining = graph
+        .config
+        .max_graph_bytes
+        .min(CACHE_BYTES)
+        .saturating_sub(
+            json_bytes(&graph)
+                .unwrap_or(usize::MAX)
+                .saturating_add(4096),
+        );
+    let mut catalog_limited = false;
     let actual_files: BTreeMap<_, _> = graph
         .nodes
         .iter()
@@ -297,7 +320,20 @@ pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
             replacement.insert(node.id, actual.clone());
             continue;
         }
-        if node_ids.insert(node.id.clone()) {
+        if !node_ids.contains(&node.id) {
+            let bytes = json_bytes(&node).unwrap_or(usize::MAX).saturating_add(1);
+            if bytes > remaining
+                || graph.nodes.len() >= graph.config.max_nodes
+                || node
+                    .parent_id
+                    .as_ref()
+                    .is_some_and(|parent| !node_ids.contains(parent))
+            {
+                catalog_limited = true;
+                continue;
+            }
+            remaining -= bytes;
+            node_ids.insert(node.id.clone());
             graph.nodes.push(node);
         }
     }
@@ -309,22 +345,22 @@ pub(super) fn attach_catalog(mut graph: Graph, session: &Session) -> Graph {
         }
         if node_ids.contains(&edge.from)
             && node_ids.contains(&edge.to)
-            && edge_ids.insert(edge.id.clone())
+            && !edge_ids.contains(&edge.id)
         {
+            let bytes = json_bytes(&edge).unwrap_or(usize::MAX).saturating_add(1);
+            if bytes > remaining || graph.edges.len() >= graph.config.max_edges {
+                catalog_limited = true;
+                continue;
+            }
+            remaining -= bytes;
+            edge_ids.insert(edge.id.clone());
             graph.edges.push(edge);
         }
     }
-    graph.project.language =
-        language::project_language(session.demand.paths.iter().map(String::as_str)).into();
-    graph.coverage.files_discovered = graph
-        .coverage
-        .files_discovered
-        .max(catalog.coverage.files_discovered);
-    graph.coverage.truncated = true;
-    graph.coverage.limitations.push(
-        "on-demand-scope: 当前快照只包含本次范围及必要入口；其余目录和文件仍是无源码锚点的清单。"
-            .into(),
-    );
+    if catalog_limited {
+        graph.coverage.limitations.push(
+            "catalog-working-set: 部分未解析目录占位未载入当前阅读窗口；真实源码核心优先保留，清单可按范围继续浏览。".into());
+    }
     graph
 }
 
@@ -454,8 +490,10 @@ pub(super) fn reusable_cache(project: &Project, session: &Session) -> Option<Gra
         .ok()??;
     if graph.project.id != session.workspace.config.project_id
         || normalize_root(&graph.project.root) != normalize_root(&session.root)
-        || serde_json::to_value(&graph.config).ok()
+        || (serde_json::to_value(&graph.config).ok()
             != serde_json::to_value(cumulative_config(&session.workspace.config.analysis)).ok()
+            && serde_json::to_value(&graph.config).ok()
+                != serde_json::to_value(effective_config(&session.workspace.config.analysis)).ok())
         || graph.coverage.files_analyzed == 0
         || graph
             .coverage
@@ -1036,7 +1074,19 @@ fn analyze_fragment(
     input: &ProjectInput,
     selection: Option<&AnalysisSelection>,
     task: &host::Task,
-) -> Result<(Graph, bool, Vec<String>)> {
+    saved: &AtlasConfig,
+) -> Result<(Graph, bool, Vec<String>, Option<archive::State>)> {
+    let mut warnings = Vec::new();
+    if let Some(selection) = selection.filter(|scope| scope.is_file()) {
+        match archive::read_file(project, &input.root, saved, &selection.path, &input.files) {
+            Ok(Some((graph, archived))) => return Ok((graph, true, warnings, Some(archived))),
+            Ok(None) => {}
+            Err(error) => warnings.push(format!(
+                "归档来源未通过核验，已按当前源码重新分析：{}",
+                error.message
+            )),
+        }
+    }
     let fingerprint = input_fingerprint(input, selection);
     if let Some(mut graph) = read_cache(project, input, &fingerprint) {
         // 清单可在源码片未变化时更新；校对已发现输入口径，不重写源码身份或缓存。
@@ -1044,7 +1094,7 @@ fn analyze_fragment(
             .initial_coverage
             .files_discovered
             .max(graph.coverage.files_analyzed);
-        return Ok((graph, true, Vec::new()));
+        return Ok((graph, true, warnings, None));
     }
     if task.is_cancelled() {
         return Err(Error::Cancelled.into());
@@ -1061,11 +1111,21 @@ fn analyze_fragment(
     if task.is_cancelled() {
         return Err(Error::Cancelled.into());
     }
-    let mut warnings = Vec::new();
     if let Err(error) = write_cache(project, &graph, &fingerprint) {
         warnings.push(format!("按需缓存尚未保存：{}", error.message));
     }
-    Ok((graph, false, warnings))
+    Ok((graph, false, warnings, None))
+}
+
+fn adopt_read_archive(session: &mut Session, loaded: Option<archive::State>) {
+    if session
+        .analysis_task
+        .as_ref()
+        .is_some_and(|task| task.status == "running")
+    {
+        return;
+    }
+    session.archive = loaded;
 }
 
 fn overview_targets(paths: &[String]) -> Vec<String> {
@@ -1133,7 +1193,7 @@ impl AtlasBridge {
         let mut listing_clipped = false;
         for glob in language::SOURCE_GLOBS {
             let found = project.find_files(glob, (CATALOG_FILES + 1) as u32)?;
-            listing_clipped |= found.len() > CATALOG_FILES;
+            listing_clipped |= discovery_query_saturated(found.len(), CATALOG_FILES);
             for path in found {
                 if let Some(path) = relative_path(&session.root, &path)
                     && is_source_path(&path)
@@ -1241,9 +1301,16 @@ impl AtlasBridge {
         let targets = vec![selection.path.clone()];
         let (mut input, mut warnings) = collect_inputs(project, session, &targets, true, &task)?;
         input.config = cumulative_config(&session.workspace.config.analysis);
-        let (fragment, cached, fragments_warnings) =
-            analyze_fragment(project, &input, Some(&selection), &task)?;
+        let (fragment, cached, fragments_warnings, loaded_archive) = analyze_fragment(
+            project,
+            &input,
+            Some(&selection),
+            &task,
+            &session.workspace.config,
+        )?;
         warnings.extend(fragments_warnings);
+        let from_archive = loaded_archive.is_some();
+        adopt_read_archive(session, loaded_archive);
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
@@ -1263,8 +1330,16 @@ impl AtlasBridge {
             .filter(|graph| graph.nodes.iter().any(|n| n.source.is_some()))
             .cloned()
             .or_else(|| reusable_cache(project, session));
-        let graph = if let Some(previous) = previous {
-            combine_reading_fragments(previous, fragment)?
+        let graph = if !from_archive && let Some(previous) = previous {
+            let fallback = fragment.clone();
+            match combine_reading_fragments(previous, fragment) {
+                Ok(graph) => graph,
+                Err(error) if error.code == "ANALYSIS_MEMORY_BUDGET" => {
+                    warnings.push("当前阅读窗口已切换到所选文件；旧片段缓存与阅读记录仍保留，未声称未归档内容已归档。".into());
+                    fallback
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             fragment
         };
@@ -1327,9 +1402,15 @@ impl AtlasBridge {
         let task = host::begin_task("Atlas：按需解析所选源码", true);
         let targets = vec![selection.path.clone()];
         let (input, mut warnings) = collect_inputs(project, session, &targets, true, &task)?;
-        let (graph, cache_hit, cache_warnings) =
-            analyze_fragment(project, &input, Some(&selection), &task)?;
+        let (graph, cache_hit, cache_warnings, loaded_archive) = analyze_fragment(
+            project,
+            &input,
+            Some(&selection),
+            &task,
+            &session.workspace.config,
+        )?;
         warnings.extend(cache_warnings);
+        adopt_read_archive(session, loaded_archive);
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
@@ -1371,8 +1452,10 @@ impl AtlasBridge {
         let task = host::begin_task("Atlas：准备有界架构入口证据", true);
         let targets = overview_targets(&session.demand.paths);
         let (input, mut warnings) = collect_inputs(project, session, &targets, false, &task)?;
-        let (graph, _, cache_warnings) = analyze_fragment(project, &input, None, &task)?;
+        let (graph, _, cache_warnings, loaded_archive) =
+            analyze_fragment(project, &input, None, &task, &session.workspace.config)?;
         warnings.extend(cache_warnings);
+        adopt_read_archive(session, loaded_archive);
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }

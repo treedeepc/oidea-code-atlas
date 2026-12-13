@@ -459,6 +459,7 @@ mod tests {
             analysis_mode: "on-demand".into(),
             demand: demand::DemandState::default(),
             scope_analysis: None,
+            archive: None,
         }
     }
 

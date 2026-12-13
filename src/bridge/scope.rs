@@ -44,6 +44,7 @@ pub(super) struct ScopeBatch {
     pub listing_hash: String,
     pub warnings: Vec<String>,
     pub budget_exceeded: Vec<BudgetExceeded>,
+    #[cfg(test)]
     pub aggregate_snapshot_id: String,
     base_cursor: usize,
     base_snapshot_id: String,
@@ -64,6 +65,49 @@ fn budget(code: &str, limit: usize, observed: usize) -> BudgetExceeded {
         limit,
         observed,
         unit: if code == "maxFiles" { "files" } else { "bytes" }.into(),
+    }
+}
+
+// Directory and full scans share a bounded AST input plan, independent of archive capacity.
+pub(super) fn planned_inputs(
+    project: &Project,
+    config: &AnalysisConfig,
+    candidates: &[String],
+    known_paths: &BTreeSet<String>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut count = candidates.len();
+    loop {
+        let targets = candidates[..count].to_vec();
+        let (contexts, cargo, clipped) =
+            demand::context_paths(project, config, &targets, known_paths)?;
+        let context_fits = !clipped
+            && targets.len() + contexts.len() <= MAX_SOURCE_INPUTS
+            && cargo.len() <= MAX_MANIFEST_INPUTS;
+        let mut paths = targets.clone();
+        paths.extend(cargo);
+        paths.extend(contexts);
+        let mut unique = BTreeSet::new();
+        paths.retain(|path| unique.insert(path.clone()));
+        let predicted = paths.iter().try_fold(0u64, |bytes, path| {
+            project
+                .stat(path)
+                .map(|stat| bytes.saturating_add(stat.size))
+        })?;
+        if context_fits && predicted <= MAX_BATCH_BYTES as u64 {
+            return Ok((targets, paths));
+        }
+        if count > 1 {
+            count = count.div_ceil(2);
+            continue;
+        }
+        if !context_fits {
+            return Err(BridgeError::new(
+                "WORKING_SET_LIMIT",
+                "单个目标的必要上下文超过本批工作集边界；已提交结果保留，可选择更小范围",
+            ));
+        }
+        // 单目标可能超过单文件/累计预算；交由实际读取步骤给出准确预算证据。
+        return Ok((targets, paths));
     }
 }
 
@@ -90,7 +134,7 @@ fn list_targets(
             &format!("{prefix}{suffix}"),
             config.max_files.saturating_add(1) as u32,
         )?;
-        clipped |= found.len() > config.max_files;
+        clipped |= discovery_query_saturated(found.len(), config.max_files);
         raw.extend(found);
     }
     let mut paths: BTreeSet<_> = raw
@@ -288,44 +332,33 @@ impl ScopeRun {
         Ok(())
     }
 
-    fn planned_paths(&self, project: &Project) -> Result<(Vec<String>, Vec<String>)> {
-        let mut count = SCOPE_BATCH_FILES.min(self.total.saturating_sub(self.cursor));
-        loop {
-            let targets = self.targets[self.cursor..self.cursor + count].to_vec();
-            let (contexts, cargo, clipped) =
-                demand::context_paths(project, &self.config, &targets, &self.known_paths)?;
-            let context_fits = !clipped
-                && targets.len() + contexts.len() <= MAX_SOURCE_INPUTS
-                && cargo.len() <= MAX_MANIFEST_INPUTS;
-            let mut paths = targets.clone();
-            paths.extend(cargo);
-            paths.extend(contexts);
-            let mut unique = BTreeSet::new();
-            paths.retain(|path| unique.insert(path.clone()));
-            let predicted = paths.iter().try_fold(0u64, |bytes, path| {
-                project
-                    .stat(path)
-                    .map(|stat| bytes.saturating_add(stat.size))
-            })?;
-            if context_fits && predicted <= MAX_BATCH_BYTES as u64 {
-                return Ok((targets, paths));
-            }
-            if count > 1 {
-                count = count.div_ceil(2);
-                continue;
-            }
-            if !context_fits {
-                return Err(BridgeError::new(
-                    "SCOPE_CONTEXT_LIMIT",
-                    "单个目标的必要上下文超过本批边界；已提交结果保留，请选择更小范围",
-                ));
-            }
-            // 单目标可能超过单文件/累计预算；交由实际读取步骤给出准确预算证据。
-            return Ok((targets, paths));
-        }
+    fn planned_paths(
+        &self,
+        project: &Project,
+        max_targets: usize,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let count = max_targets
+            .clamp(1, SCOPE_BATCH_FILES)
+            .min(self.total.saturating_sub(self.cursor));
+        planned_inputs(
+            project,
+            &self.config,
+            &self.targets[self.cursor..self.cursor + count],
+            &self.known_paths,
+        )
     }
 
+    #[cfg(test)]
     pub(super) fn next_batch(&self, project: &Project, task: &host::Task) -> Result<ScopeBatch> {
+        self.next_batch_bounded(project, task, SCOPE_BATCH_FILES)
+    }
+
+    pub(super) fn next_batch_bounded(
+        &self,
+        project: &Project,
+        task: &host::Task,
+        max_targets: usize,
+    ) -> Result<ScopeBatch> {
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
@@ -333,7 +366,7 @@ impl ScopeRun {
         if self.cursor >= self.total {
             return Err(BridgeError::new("SCOPE_COMPLETE", "所选目录清单已处理完成"));
         }
-        let (planned_targets, paths) = self.planned_paths(project)?;
+        let (planned_targets, paths) = self.planned_paths(project, max_targets)?;
         let target_set: BTreeSet<_> = planned_targets.iter().map(String::as_str).collect();
         let open_paths: BTreeSet<_> = host::open_editors()
             .unwrap_or_default()
@@ -461,6 +494,7 @@ impl ScopeRun {
             .chain(ledger.keys())
             .collect::<BTreeSet<_>>()
             .len();
+        #[cfg(test)]
         let snapshot = self.snapshot_with(next_cursor, &ledger);
         let coverage = Coverage {
             files_discovered: discovered,
@@ -478,7 +512,7 @@ impl ScopeRun {
                 files,
                 cargo_metadata: None,
                 git_commit: None,
-                config: self.config.clone(),
+                config: demand::effective_config(&self.config),
                 initial_coverage: coverage,
             },
             targets,
@@ -488,6 +522,7 @@ impl ScopeRun {
             listing_hash: self.listing_hash.clone(),
             warnings,
             budget_exceeded: evidence,
+            #[cfg(test)]
             aggregate_snapshot_id: snapshot,
             base_cursor: self.cursor,
             base_snapshot_id: self.snapshot_id(),
@@ -610,7 +645,12 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(&first.input.config).unwrap(),
-            serde_json::to_value(&config.analysis).unwrap()
+            serde_json::to_value(demand::effective_config(&config.analysis)).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&run.config).unwrap(),
+            serde_json::to_value(&config.analysis).unwrap(),
+            "the cumulative ledger retains the saved archive limits"
         );
         let mut unique: BTreeMap<_, _> = first
             .input
@@ -888,6 +928,7 @@ mod tests {
             analysis_mode: "on-demand".into(),
             demand: demand::DemandState::default(),
             scope_analysis: None,
+            archive: None,
         };
         let mut bridge = AtlasBridge::default();
         bridge.refresh_demand(&mut session, &project, true).unwrap();

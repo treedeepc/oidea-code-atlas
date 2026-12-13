@@ -68,11 +68,37 @@ fn fixture(extra_files: usize) -> (MockHost, Main) {
 }
 
 fn messages_since(host: &MockHost, before: usize) -> Vec<Value> {
-    host.view_messages()
-        .into_iter()
-        .skip(before)
-        .map(|(_, raw)| serde_json::from_str(&raw).unwrap())
-        .collect()
+    let mut decoded = Vec::new();
+    let mut transfers = std::collections::BTreeMap::<String, Vec<Option<String>>>::new();
+    for (_, raw) in host.view_messages().into_iter().skip(before) {
+        let message: Value = serde_json::from_str(&raw).unwrap();
+        if message["type"] != "transport-chunk" {
+            decoded.push(message);
+            continue;
+        }
+        let data = &message["data"];
+        let id = data["transferId"].as_str().unwrap().to_owned();
+        let total = data["total"].as_u64().unwrap() as usize;
+        let index = data["index"].as_u64().unwrap() as usize;
+        let parts = transfers
+            .entry(id.clone())
+            .or_insert_with(|| vec![None; total]);
+        parts[index] = Some(data["chunk"].as_str().unwrap().to_owned());
+        if parts.iter().all(Option::is_some) {
+            let text = transfers
+                .remove(&id)
+                .unwrap()
+                .into_iter()
+                .map(Option::unwrap)
+                .collect::<String>();
+            decoded.push(serde_json::from_str(&text).unwrap());
+        }
+    }
+    assert!(
+        transfers.is_empty(),
+        "view transfer must finish within one host callback"
+    );
+    decoded
 }
 
 fn call(plugin: &mut Main, host: &MockHost, op: &str, mut payload: Value) -> (Value, Vec<Value>) {
@@ -182,7 +208,7 @@ fn full_analysis_ack_is_small_batches_only_send_progress_and_final_state_is_sent
     assert_eq!(final_state["graph"]["coverage"]["filesDiscovered"], 66);
     assert!(final_state["graph"]["nodes"].as_array().unwrap().len() > 64);
     assert!(!host.timers().contains_key(&id));
-    assert!(cached_text(&host, PROGRESS).is_empty());
+    assert_eq!(cached_text(&host, PROGRESS), "null");
     let stored: Value = serde_json::from_str(&cached_text(&host, TASK)).unwrap();
     assert_eq!(stored["task"]["status"], "completed");
     assert_eq!(
@@ -619,12 +645,12 @@ fn directory_requires_explicit_flag_then_runs_automatically_with_real_cumulative
         );
         apply_delta(&mut displayed, &update["data"]["graphDelta"]);
         assert_eq!(
-            displayed["coverage"]["filesAnalyzed"],
+            update["data"]["analysisArchive"]["usage"]["maxFiles"],
             update["data"]["analysisUsage"]["values"]["maxFiles"],
-            "coverage counts every unique committed input, including Cargo files"
+            "archive usage counts each unique committed source and Cargo input"
         );
         assert_eq!(
-            displayed["coverage"]["filesAnalyzed"],
+            update["data"]["analysisArchive"]["usage"]["maxFiles"],
             completed + 2,
             "directory targets exclude the real Cargo manifest and lock inputs"
         );
@@ -673,10 +699,11 @@ fn directory_requires_explicit_flag_then_runs_automatically_with_real_cumulative
     assert_eq!(done["analysisTask"]["result"]["completed"], 35);
     assert_eq!(done["analysisTask"]["result"]["total"], 35);
     assert_eq!(
-        done["graph"]["coverage"]["filesAnalyzed"],
+        done["analysisArchive"]["usage"]["maxFiles"],
         done["analysisUsage"]["values"]["maxFiles"]
     );
-    assert_eq!(done["graph"]["coverage"]["filesAnalyzed"], 37);
+    assert_eq!(done["graph"]["coverage"]["filesAnalyzed"], 35);
+    assert_eq!(done["analysisArchive"]["usage"]["maxFiles"], 37);
     assert_eq!(done["graph"]["coverage"]["filesDiscovered"], 39);
     assert_eq!(done["analysisTask"]["result"]["unread"], 0);
     assert_eq!(done["analysisMode"], "scope");
@@ -1115,22 +1142,22 @@ fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
             messages[0]["data"]["analysisProgress"]["completed"]
                 .as_u64()
                 .unwrap()
-                > 16
+                >= 16,
+            "paged input validation leaves the committed cursor unchanged"
         );
     }
     assert_eq!(completed["analysisTask"]["status"], "completed");
-    assert_eq!(completed["graph"]["coverage"]["filesAnalyzed"], 28);
-    assert!(cached_text(&host, PROGRESS).is_empty());
-    assert_eq!(
-        completed["graph"]["nodes"]
+    assert_eq!(completed["analysisArchive"]["completed"], 28);
+    assert_eq!(completed["analysisArchive"]["retainedFiles"], 28);
+    assert_eq!(cached_text(&host, PROGRESS), "null");
+    let restored = read_archived_file(&mut resumed_plugin, &host, "src/item_000.rs");
+    assert_eq!(restored["analysisArchive"]["loadedForReading"], true);
+    assert!(
+        restored["graph"]["nodes"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|n| n["kind"] == "file" && n["source"].is_object())
-            .filter_map(|n| n["source"]["path"].as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        28
+            .any(|node| node["name"] == "step_000")
     );
 }
 
@@ -1164,4 +1191,246 @@ fn status_heartbeat_detects_old_wasm_instance_without_restarting_the_scan() {
     let after = success(&mut restarted, &host, "ready", json!({}));
     assert_eq!(after["graph"]["snapshotId"], ready["graph"]["snapshotId"]);
     assert_eq!(after["analysisResume"]["completed"], 8);
+}
+
+fn drain_archive_task(plugin: &mut Main, host: &MockHost, started: &Value) -> Value {
+    let id = timer(started);
+    for _ in 0..128 {
+        let messages = tick(plugin, host, &id);
+        if let Some(done) = messages.iter().find(|message| message["type"] == "state") {
+            return done["data"].clone();
+        }
+        if !host.timers().contains_key(&id) {
+            return success(plugin, host, "ready", json!({}));
+        }
+    }
+    panic!("archive task did not terminate");
+}
+
+fn read_archived_file(plugin: &mut Main, host: &MockHost, path: &str) -> Value {
+    let state = success(plugin, host, "ready", json!({}));
+    let node = state["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| {
+            node["kind"] == "file"
+                && (node["pendingSource"]["path"] == path || node["source"]["path"] == path)
+        })
+        .expect("listed archive file");
+    success(
+        plugin,
+        host,
+        "analyze-current",
+        json!({"nodeId":node["id"]}),
+    )
+}
+
+#[test]
+fn archive_final_pointer_write_failure_keeps_completed_run_readable_after_restart() {
+    for directory in [false, true] {
+        let (host, mut plugin) = fixture(2);
+        let initial = success(&mut plugin, &host, "ready", json!({}));
+        // The SDK mock refuses to overwrite an open editor buffer. Other project writes
+        // still succeed, so this injects a failure after the archive manifest commits.
+        host.add_file(".atlas/cache/archive-current.json", "");
+        host.open_editor(".atlas/cache/archive-current.json", "json", "", &[]);
+        let started = if directory {
+            start_directory(&mut plugin, &host, &initial, "src")
+        } else {
+            success(&mut plugin, &host, "analyze-project", json!({}))
+        };
+        let done = drain_archive_task(&mut plugin, &host, &started);
+        assert_eq!(done["analysisTask"]["status"], "completed", "{done}");
+        assert_eq!(done["analysisArchive"]["completed"], 3);
+        let saved: Value = serde_json::from_str(&cached_text(&host, PROGRESS)).unwrap();
+        assert_eq!(saved["archive"]["runId"], started["analysisTask"]["id"]);
+        assert!(saved["archive"]["generation"].as_u64().unwrap() > 0);
+        assert!(
+            done["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning.as_str().unwrap().contains("索引"))
+        );
+
+        let mut restarted = Main::default();
+        restarted.activate(&host.context("treedeep.atlas")).unwrap();
+        let loaded = read_archived_file(&mut restarted, &host, "src/item_000.rs");
+        assert_eq!(
+            loaded["analysisArchive"]["runId"],
+            started["analysisTask"]["id"]
+        );
+        assert_eq!(loaded["analysisArchive"]["loadedForReading"], true);
+        assert_eq!(loaded["demandScope"]["cacheHit"], true);
+        assert!(
+            loaded["graph"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["name"] == "step_000")
+        );
+    }
+}
+
+#[test]
+fn archive_manifest_ahead_of_generation_zero_checkpoint_is_resumed_without_replaying_commit() {
+    let (host, mut plugin) = fixture(19);
+    success(&mut plugin, &host, "ready", json!({}));
+    let started = success(&mut plugin, &host, "analyze-project", json!({}));
+    let initial_checkpoint = cached_text(&host, PROGRESS);
+    host.open_editor(PROGRESS, "json", &initial_checkpoint, &[]);
+    let first = tick(&mut plugin, &host, &timer(&started));
+    assert_eq!(first[0]["data"]["analysisArchive"]["completed"], 8);
+    assert_eq!(cached_text(&host, PROGRESS), initial_checkpoint);
+    let committed_generation = first[0]["data"]["analysisArchive"]["generation"].clone();
+    // Restore disk readability while retaining the old valid checkpoint as if a process
+    // stopped after archive commit and before its small progress record was synchronized.
+    host.open_editor("src/item_018.rs", "rust", "pub fn step_018() {}\n", &[]);
+    let mut restarted = Main::default();
+    restarted.activate(&host.context("treedeep.atlas")).unwrap();
+    let ready = success(&mut restarted, &host, "ready", json!({}));
+    assert_eq!(ready["analysisResume"]["completed"], 8);
+    let resumed = success(&mut restarted, &host, "analysis-resume", json!({}));
+    assert_eq!(resumed["analysisProgress"]["completed"], 8);
+    assert_eq!(
+        resumed["analysisArchive"]["generation"],
+        committed_generation
+    );
+    let done = drain_archive_task(&mut restarted, &host, &resumed);
+    assert_eq!(done["analysisArchive"]["completed"], 20);
+    assert_eq!(done["analysisArchive"]["retainedFiles"], 20);
+    assert_eq!(done["analysisArchive"]["generation"], 3);
+}
+
+#[test]
+fn archive_full_parse_error_is_recorded_and_later_targets_are_still_committed() {
+    let (host, mut plugin) = fixture(19);
+    host.add_file("src/item_005.rs", "pub fn unfinished( {");
+    success(&mut plugin, &host, "ready", json!({}));
+    let started = success(&mut plugin, &host, "analyze-project", json!({}));
+    let done = drain_archive_task(&mut plugin, &host, &started);
+    assert_eq!(done["analysisTask"]["status"], "completed", "{done}");
+    assert_eq!(done["analysisArchive"]["completed"], 20);
+    assert_eq!(done["analysisArchive"]["hasErrors"], true);
+    assert!(done["analysisArchive"]["errorCount"].as_u64().unwrap() > 0);
+    // A failed parser may still retain the real file anchor; it is not a successful symbol analysis.
+    assert!(
+        done["analysisArchive"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error.as_str().unwrap().contains("src/item_005.rs"))
+    );
+    let loaded = read_archived_file(&mut plugin, &host, "src/item_018.rs");
+    assert_eq!(loaded["analysisArchive"]["loadedForReading"], true);
+    assert!(
+        loaded["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["name"] == "step_018")
+    );
+}
+
+#[test]
+fn archive_read_recomputes_changed_source_instead_of_reusing_old_symbols() {
+    let (host, mut plugin) = fixture(2);
+    success(&mut plugin, &host, "ready", json!({}));
+    let started = success(&mut plugin, &host, "analyze-project", json!({}));
+    drain_archive_task(&mut plugin, &host, &started);
+    host.add_file("src/item_000.rs", "pub fn replacement_symbol() {}\n");
+    let mut restarted = Main::default();
+    restarted.activate(&host.context("treedeep.atlas")).unwrap();
+    let loaded = read_archived_file(&mut restarted, &host, "src/item_000.rs");
+    assert!(loaded["analysisArchive"].is_null());
+    assert_eq!(loaded["demandScope"]["cacheHit"], false);
+    assert!(
+        loaded["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["name"] == "replacement_symbol")
+    );
+    assert!(
+        !loaded["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["name"] == "step_000")
+    );
+}
+
+#[test]
+fn archive_dense_batches_shrink_and_exceed_the_resident_edge_window_without_stopping() {
+    for directory in [false, true] {
+        let (host, mut plugin) = fixture(4);
+        for file in 0..4 {
+            let text = (0..400)
+                .map(|function| {
+                    let body = if function + 1 < 400 {
+                        format!("step_{file}_{}();", function + 1)
+                    } else {
+                        String::new()
+                    };
+                    format!("pub fn step_{file}_{function}() {{ {body} }}\n")
+                })
+                .collect::<String>();
+            host.add_file(&format!("src/item_{file:03}.rs"), &text);
+        }
+        let initial = success(&mut plugin, &host, "ready", json!({}));
+        let started = if directory {
+            start_directory(&mut plugin, &host, &initial, "src")
+        } else {
+            success(&mut plugin, &host, "analyze-project", json!({}))
+        };
+        let first = tick(&mut plugin, &host, &timer(&started));
+        let committed = first[0]["data"]["analysisArchive"]["completed"]
+            .as_u64()
+            .expect("accepted reduced batch");
+        assert!(
+            committed > 0 && committed < 4,
+            "dense output must cause automatic batch reduction"
+        );
+        let done = drain_archive_task(&mut plugin, &host, &started);
+        assert_eq!(
+            done["analysisTask"]["status"], "completed",
+            "{}",
+            done["warnings"]
+        );
+        assert_eq!(done["analysisArchive"]["completed"], 5);
+        assert!(
+            done["analysisArchive"]["usage"]["maxEdgeBytes"]
+                .as_u64()
+                .unwrap()
+                > 2 * 1024 * 1024
+        );
+        assert!(
+            done["analysisArchive"]["usage"]["maxEdges"]
+                .as_u64()
+                .unwrap()
+                > done["graph"]["edges"].as_array().unwrap().len() as u64
+        );
+        assert!(done["graph"].to_string().len() <= 8 * 1024 * 1024);
+        let mut restarted = Main::default();
+        restarted.activate(&host.context("treedeep.atlas")).unwrap();
+        let loaded = read_archived_file(&mut restarted, &host, "src/item_000.rs");
+        assert_eq!(loaded["analysisArchive"]["loadedForReading"], true);
+        for name in ["step_0_0", "step_0_399"] {
+            assert!(
+                loaded["graph"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|node| node["name"] == name)
+            );
+        }
+        assert!(
+            loaded["graph"]["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["kind"] == "calls")
+        );
+    }
 }

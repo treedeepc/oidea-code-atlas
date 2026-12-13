@@ -54,7 +54,7 @@
       </div>
     </div>
 
-    <div id="banner" class="banner" role="status" hidden><span id="banner-text"></span><button class="text-button" id="banner-dismiss" aria-label="关闭提示">关闭</button></div>
+    <div id="banner" class="banner" role="status" aria-atomic="true" hidden><span id="banner-text"></span><button type="button" class="text-button" id="banner-dismiss" aria-label="关闭提示">关闭</button></div>
     <div id="analysis-budget-pending" class="analysis-budget-pending" role="status" hidden><span id="analysis-budget-pending-message"></span><button id="analysis-budget-review" class="text-button" type="button">查看预算差异</button></div>
 
     <main class="workspace">
@@ -105,7 +105,8 @@
               <div class="graph-info" id="graph-info" role="status"></div>
               <div class="edge-selection" id="edge-selection" hidden><span id="edge-selection-text"></span><button class="text-button" id="clear-edge-selection" aria-label="取消连线选择">取消选择</button></div>
             </div>
-            <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击节点在 Atlas 中阅读，右键节点选择「跳转 Source」可在编辑器定位。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
+            <div id="graph-archive-summary" class="graph-archive-summary" role="status" hidden></div>
+            <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击节点在 Atlas 中阅读；双击聚焦，最大化时双击打开详情。右键节点可聚焦、查看上下游、保留、隐藏、打开阅读向导或跳转 Source。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
               <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-candidate" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-candidate)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
               <div class="graph-empty" id="graph-empty"><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>
               <div class="graph-legend" role="group" aria-label="关系图例 · 点击突出相应连线">
@@ -123,7 +124,7 @@
                 <button class="text-button needs-node" id="downstream" disabled>下游</button>
                 <button class="text-button needs-node" id="pin-node" disabled>保留节点</button>
                 <button class="text-button needs-node" id="hide-node" disabled>隐藏</button>
-                <button class="text-button needs-node" id="add-path" disabled>阅读向导</button>
+                <button class="text-button needs-node" id="add-path" aria-controls="path-panel" aria-expanded="false" disabled>阅读向导</button>
               </div>
               <div class="graph-zoom" aria-label="地图缩放"><button aria-label="缩小地图" id="zoom-out">−</button><span id="zoom-label">100%</span><button aria-label="放大地图" id="zoom-in">＋</button><button id="zoom-fit" aria-label="适应地图大小" title="适应地图 · 0"></button></div>
             </div>
@@ -268,19 +269,19 @@
           <summary>分析范围与预算</summary>
           <label class="check"><input type="checkbox" id="config-metadata"><span>显式启用 Cargo metadata</span></label>
           <p class="help-text">启用后，宿主可在项目内运行离线、锁定依赖的 Cargo metadata。缺少工具链或权限时保留清单模式。</p>
-          <div class="analysis-budget-header"><p class="help-text">以下为手动分析全项目的预算。已知旧默认会升级，自定义值保留；默认按需读取，保存后更新目录。</p><button type="button" class="text-button" id="restore-analysis-budgets">恢复推荐预算</button></div>
+          <div class="analysis-budget-header"><p class="help-text">以下为目录与全项目分析预算。已知旧默认会升级，自定义值保留；默认按需读取，保存后更新目录。</p><button type="button" class="text-button" id="restore-analysis-budgets">恢复推荐预算</button></div>
           <p id="analysis-budget-settings-status" class="help-text" role="status"></p>
           <div class="analysis-budget-fields" aria-describedby="analysis-budget-help">
-            <label class="field"><span>最多读取文件</span><input id="config-max-files" data-analysis-budget="maxFiles" type="number" min="1" max="50000" step="1"><small>1–50,000 个文件</small></label>
+            <label class="field"><span>最多读取文件</span><input id="config-max-files" data-analysis-budget="maxFiles" type="number" min="1" max="100000" step="1"><small>1–100,000 个文件</small></label>
             <label class="field"><span>单文件大小（KiB）</span><input id="config-max-file-kib" data-analysis-budget="maxFileBytes" type="number" min="1" max="8192" step="any"><small>1–8,192 KiB</small></label>
-            <label class="field"><span>源码总量（MiB）</span><input id="config-max-total-mib" data-analysis-budget="maxTotalBytes" type="number" min="1" max="256" step="any"><small>1–256 MiB</small></label>
-            <label class="field"><span>最多图节点</span><input id="config-max-nodes" data-analysis-budget="maxNodes" type="number" min="10" max="100000" step="1"><small>10–100,000 个节点</small></label>
-            <label class="field"><span>最多关系</span><input id="config-max-edges" data-analysis-budget="maxEdges" type="number" min="1" max="1000000" step="1"><small>1–1,000,000 条关系</small></label>
-            <label class="field"><span>节点数据（MiB）</span><input id="config-max-node-mib" data-analysis-budget="maxNodeBytes" type="number" min="0.5" max="48" step="any"><small>0.5–48 MiB</small></label>
-            <label class="field"><span>关系数据（MiB）</span><input id="config-max-edge-mib" data-analysis-budget="maxEdgeBytes" type="number" min="0.25" max="32" step="any"><small>0.25–32 MiB</small></label>
-            <label class="field"><span>关系图总量（MiB）</span><input id="config-max-graph-mib" data-analysis-budget="maxGraphBytes" type="number" min="1" max="64" step="any"><small>1–64 MiB</small></label>
+            <label class="field"><span>源码总量（MiB）</span><input id="config-max-total-mib" data-analysis-budget="maxTotalBytes" type="number" min="1" max="1024" step="any"><small>1–1,024 MiB</small></label>
+            <label class="field"><span>最多图节点</span><input id="config-max-nodes" data-analysis-budget="maxNodes" type="number" min="10" max="500000" step="1"><small>10–500,000 个节点</small></label>
+            <label class="field"><span>最多关系</span><input id="config-max-edges" data-analysis-budget="maxEdges" type="number" min="1" max="2000000" step="1"><small>1–2,000,000 条关系</small></label>
+            <label class="field"><span>节点数据（MiB）</span><input id="config-max-node-mib" data-analysis-budget="maxNodeBytes" type="number" min="0.5" max="600" step="any"><small>0.5–600 MiB</small></label>
+            <label class="field"><span>关系数据（MiB）</span><input id="config-max-edge-mib" data-analysis-budget="maxEdgeBytes" type="number" min="0.25" max="500" step="any"><small>0.25–500 MiB</small></label>
+            <label class="field"><span>关系图总量（MiB）</span><input id="config-max-graph-mib" data-analysis-budget="maxGraphBytes" type="number" min="1" max="1536" step="any"><small>1–1,536 MiB</small></label>
           </div>
-          <p class="help-text analysis-budget-note" id="analysis-budget-help">提高预算会增加分析耗时与内存占用。节点数据与关系数据的预算之和不能超过关系图总量；保存前会检查这项约束。</p>
+          <p class="help-text analysis-budget-note" id="analysis-budget-help">源码和关系图按任务累计，分批保存；画布按当前阅读范围加载。实际用量与触限原因见预算详情。节点数据与关系数据的预算之和不能超过关系图总量；保存前会检查这项约束。</p>
         </details>
       </div>
       <div class="form-actions"><span class="help-text" id="settings-status">不会自动调用模型</span><button type="submit" class="button primary" id="save-config">保存配置</button></div>
@@ -315,6 +316,13 @@
   <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="节点操作" tabindex="-1" hidden>
     <button id="node-context-analyze" type="button" role="menuitem" tabindex="-1" title="只解析当前文件，或当前目录及其直接子级支持的源码；其它目录保持待解析">解析当前</button>
     <button id="node-context-source" type="button" role="menuitem" tabindex="-1">跳转 Source</button>
+    <div role="separator"></div>
+    <button id="node-context-focus" data-node-action="focus-node" type="button" role="menuitem" tabindex="-1">聚焦</button>
+    <button id="node-context-upstream" data-node-action="upstream" type="button" role="menuitemcheckbox" aria-checked="false" tabindex="-1">上游</button>
+    <button id="node-context-downstream" data-node-action="downstream" type="button" role="menuitemcheckbox" aria-checked="false" tabindex="-1">下游</button>
+    <button id="node-context-pin" data-node-action="pin-node" type="button" role="menuitemcheckbox" aria-checked="false" tabindex="-1"><span>保留节点</span></button>
+    <button id="node-context-hide" data-node-action="hide-node" type="button" role="menuitem" tabindex="-1">隐藏</button>
+    <button id="node-context-guide" data-node-action="add-path" type="button" role="menuitem" tabindex="-1">阅读向导</button>
   </div>
 
   <section id="source-comment-tooltip" class="source-comment-tooltip" role="tooltip" hidden>

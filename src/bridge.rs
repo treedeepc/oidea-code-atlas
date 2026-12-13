@@ -23,14 +23,26 @@ fn refresh_timer(project_id: &str) -> String {
 }
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_EXTERNAL_LINK_BYTES: usize = 8192;
+// OpenIDEA 0.1.59 bounds every project.find_files query independently of its requested limit.
+const HOST_FIND_FILES_LIMIT: usize = 10_000;
+
+fn discovery_query_saturated(found: usize, configured_limit: usize) -> bool {
+    found
+        >= configured_limit
+            .saturating_add(1)
+            .min(HOST_FIND_FILES_LIMIT)
+}
+
 mod agent_results;
 mod analysis_notes;
 mod api_authorization;
+mod archive;
 mod demand;
 mod global_ai;
 mod incremental;
 mod overview;
 mod scope;
+mod small_record;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +167,7 @@ struct Session {
     analysis_mode: String,
     demand: demand::DemandState,
     scope_analysis: Option<scope::ScopeRun>,
+    archive: Option<archive::State>,
 }
 
 // 范围是阅读意图，源码节点仍使用原有包、目标和模块身份，不能伪造目录节点。
@@ -328,8 +341,11 @@ impl AtlasBridge {
                 warnings.push(format!("中断状态尚未保存：{error}"));
             }
         }
-        let mut analysis_task =
-            incremental::load_task(&files, &workspace.config.project_id).unwrap_or(None);
+        let mut analysis_task = incremental::load_task(&files, &workspace.config.project_id)
+            .unwrap_or_else(|error| {
+                warnings.push(format!("上次任务记录暂不可用：{}", error.message));
+                None
+            });
         if let Some(task) = &mut analysis_task
             && task.status == "running"
         {
@@ -340,11 +356,15 @@ impl AtlasBridge {
             );
         }
         // 只读小检查点，不读取阶段图。休眠/崩溃后的宿主 ready 仍然是按需目录清单。
-        if let Ok(Some(progress)) = incremental::resumable_checkpoint(
+        let checkpoint = incremental::resumable_checkpoint(
             &files,
             &workspace.config.project_id,
             &workspace.config.analysis,
-        ) {
+        );
+        if let Err(error) = &checkpoint {
+            warnings.push(error.message.clone());
+        }
+        if let Ok(Some(progress)) = checkpoint {
             if analysis_task
                 .as_ref()
                 .is_some_and(|task| task.mode.as_deref() == Some("full") || task.mode.is_none())
@@ -366,6 +386,11 @@ impl AtlasBridge {
                 task.result = None;
             }
         }
+        let archived =
+            archive::load_current(project, &root, &workspace.config).unwrap_or_else(|error| {
+                warnings.push(format!("归档索引暂不可用：{}", error.message));
+                None
+            });
         let dirty = true;
         let status = "empty".into();
         self.sessions.insert(
@@ -384,6 +409,7 @@ impl AtlasBridge {
                 analysis_mode: "on-demand".into(),
                 demand: demand::DemandState::default(),
                 scope_analysis: None,
+                archive: archived,
             },
         );
         Ok(root)
@@ -421,6 +447,7 @@ impl AtlasBridge {
             "analysisTask":session.analysis_task,"analysisMode":session.analysis_mode,
             "analysisResume":incremental::resume_notice(session.analysis_task.as_ref()),
             "analysisUsage":analysis_usage,
+            "analysisArchive":archive::payload(session),
             "demandScope":scope_state,
             "activeAnalysisConfig":(session.analysis_mode == "on-demand")
                 .then(|| demand::effective_config(&session.workspace.config.analysis)),
@@ -3054,6 +3081,8 @@ fn validate_analysis_config(config: &AnalysisConfig) -> Result<()> {
 struct FilePage {
     total: usize,
     signature: String,
+    next_cursor: usize,
+    targets: Vec<String>,
 }
 
 fn collect_project(
@@ -3065,6 +3094,7 @@ fn collect_project(
     slice: Option<(usize, usize)>,
 ) -> Result<(ProjectInput, Vec<String>, usize, FilePage)> {
     validate_analysis_config(&config.analysis)?;
+    let working = demand::effective_config(&config.analysis);
     let limit = config.analysis.max_files;
     let mut paths = BTreeSet::new();
     let mut warnings = Vec::new();
@@ -3081,9 +3111,9 @@ fn collect_project(
         .collect();
     for glob in &discovery_globs {
         let found = project.find_files(glob, (limit + 1) as u32)?;
-        if found.len() > limit {
+        if discovery_query_saturated(found.len(), limit) {
             warnings.push(format!(
-                "discovery-page-limit: {glob} 原始查询达到分页上限；排除规则过滤后的文件总量未知"
+                "discovery-page-limit: {glob} 原始查询达到配置或宿主枚举上限；排除规则过滤后的文件总量未知"
             ));
         }
         for path in found {
@@ -3125,8 +3155,8 @@ fn collect_project(
             };
             for suffix in &discovery_globs {
                 let found = project.find_files(&format!("{prefix}{suffix}"), (limit + 1) as u32)?;
-                if found.len() > limit {
-                    warnings.push(format!("discovery-page-limit: 当前范围 {} 的原始查询达到分页上限；排除规则过滤后的文件总量未知", focus.label));
+                if discovery_query_saturated(found.len(), limit) {
+                    warnings.push(format!("discovery-page-limit: 当前范围 {} 的原始查询达到配置或宿主枚举上限；排除规则过滤后的文件总量未知", focus.label));
                 }
                 for path in found {
                     if let Some(relative) = relative_path(root, &path)
@@ -3265,48 +3295,23 @@ fn collect_project(
         .filter(|path| is_source_path(path))
         .cloned()
         .collect();
-    let page = FilePage {
+    let mut page = FilePage {
         total: source_listing.len(),
         signature: stable_id("analysis-listing", &ordered.join("\0")),
+        next_cursor: source_listing.len(),
+        targets: source_listing.clone(),
     };
     if let Some((cursor, count)) = slice {
-        let mut batch: Vec<String> = ordered
-            .iter()
-            .filter(|path| is_manifest_path(path))
-            .take(24)
-            .cloned()
-            .collect();
-        // 每批重用有界的模块入口文件，保持后续源码的真实模块路径和包身份；
-        // 若只给孤立 .rs 文件而不给 mod.rs/lib.rs，会被标成 <unlinked>，
-        // 直接导致跨批上下游关系全部断裂。
-        batch.extend(
-            ordered
-                .iter()
-                .filter(|path| analysis::schedule::is_entry(path))
-                .take(32)
-                .cloned(),
-        );
-        let targets: Vec<_> = source_listing
+        let candidates: Vec<_> = source_listing
             .into_iter()
             .skip(cursor)
             .take(count)
             .collect();
-        if targets.iter().any(|path| !path.ends_with(".rs")) {
-            let known = ordered.iter().cloned().collect();
-            let (neighbors, manifests, clipped) =
-                demand::context_paths(project, &config.analysis, &targets, &known)?;
-            batch.extend(manifests);
-            batch.extend(neighbors);
-            if clipped {
-                warnings.push(
-                    "language-context-limit: 当前批次仅保留有限静态依赖与配置上下文。".into(),
-                );
-            }
-        }
-        batch.extend(targets);
-        let mut seen = BTreeSet::new();
-        batch.retain(|path| seen.insert(path.clone()));
-        ordered = batch;
+        let known = ordered.iter().cloned().collect();
+        let (targets, paths) = scope::planned_inputs(project, &working, &candidates, &known)?;
+        page.next_cursor = (cursor + targets.len()).min(page.total);
+        page.targets = targets;
+        ordered = paths;
     }
     let mut files = Vec::new();
     let mut total = 0;
@@ -3346,10 +3351,14 @@ fn collect_project(
             ));
             continue;
         }
-        if total + text.len() > config.analysis.max_total_bytes {
+        if total + text.len() > working.max_total_bytes {
             warnings.push(budget_warning(
-                "maxTotalBytes",
-                config.analysis.max_total_bytes,
+                if working.max_total_bytes == config.analysis.max_total_bytes {
+                    "maxTotalBytes"
+                } else {
+                    "batchMaxTotalBytes"
+                },
+                working.max_total_bytes,
                 total + text.len(),
                 &format!("源码总量达到上限，跳过 {path}"),
             ));
@@ -3404,7 +3413,7 @@ fn collect_project(
             files,
             cargo_metadata,
             git_commit,
-            config: config.analysis.clone(),
+            config: working,
             initial_coverage: collection_coverage(&warnings, discovered),
         },
         warnings,
@@ -3559,6 +3568,10 @@ fn collect_external(
     config: &AtlasConfig,
     task: &host::Task,
 ) -> Result<(ProjectInput, Vec<String>)> {
+    let config = AtlasConfig {
+        analysis: demand::effective_config(&config.analysis),
+        ..config.clone()
+    };
     let mut pending = std::collections::VecDeque::from([(root.to_string(), 0usize)]);
     let mut files = Vec::new();
     let mut warnings = Vec::new();
@@ -3971,6 +3984,7 @@ mod host_boundary_tests {
                 analysis_mode: "on-demand".into(),
                 demand: demand::DemandState::default(),
                 scope_analysis: None,
+                archive: None,
             },
         );
         let denied = reply(
@@ -4128,6 +4142,7 @@ mod host_boundary_tests {
                 analysis_mode: "on-demand".into(),
                 demand: demand::DemandState::default(),
                 scope_analysis: None,
+                archive: None,
             },
         );
         let failed = reply(
@@ -4389,6 +4404,7 @@ mod host_boundary_tests {
                     analysis_mode: "on-demand".into(),
                     demand: demand::DemandState::default(),
                     scope_analysis: None,
+                    archive: None,
                 },
             );
             bridge

@@ -89,11 +89,11 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
     let default = AnalysisConfig::default();
     assert_eq!(
         (default.max_files, default.max_nodes, default.max_edges),
-        (10_000, 50_000, 250_000)
+        (100_000, 500_000, 2_000_000)
     );
     assert_eq!(
         (default.max_file_bytes, default.max_total_bytes),
-        (2 * 1024 * 1024, 128 * 1024 * 1024)
+        (4 * 1024 * 1024, 512 * 1024 * 1024)
     );
     assert_eq!(
         (
@@ -101,9 +101,19 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
             default.max_edge_bytes,
             default.max_graph_bytes
         ),
-        (44 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024)
+        (256 * 1024 * 1024, 256 * 1024 * 1024, 768 * 1024 * 1024)
     );
     default.validate_budgets().unwrap();
+    for field in ["maxFiles", "maxNodes", "maxEdges"] {
+        let mut over = default.clone();
+        match field {
+            "maxFiles" => over.max_files += 1,
+            "maxNodes" => over.max_nodes += 1,
+            "maxEdges" => over.max_edges += 1,
+            _ => unreachable!(),
+        }
+        assert!(over.validate_budgets().unwrap_err().contains(field));
+    }
     let old: AnalysisConfig = serde_json::from_value(json!({"maxFiles":317,"maxFileBytes":65536,"maxNodes":4321,"exclude":["generated"],"features":["custom"]})).unwrap();
     assert_eq!(
         (old.max_files, old.max_file_bytes, old.max_nodes),
@@ -119,12 +129,47 @@ fn budget_defaults_preserve_explicit_legacy_settings_and_fill_new_fields() {
     invalid.max_graph_bytes = 1024 * 1024;
     assert!(invalid.validate_budgets().unwrap_err().contains("之和"));
     invalid = default;
-    invalid.max_total_bytes = 256 * 1024 * 1024 + 1;
+    invalid.max_total_bytes = 1024 * 1024 * 1024 + 1;
     assert!(
         invalid
             .validate_budgets()
             .unwrap_err()
             .contains("maxTotalBytes")
+    );
+}
+
+#[test]
+fn cumulative_capacity_limits_accept_a_consistent_profile_and_reject_overflow() {
+    const MIB: usize = 1024 * 1024;
+    let upper = AnalysisConfig {
+        max_file_bytes: 8 * MIB,
+        max_total_bytes: 1024 * MIB,
+        max_node_bytes: 600 * MIB,
+        max_edge_bytes: 500 * MIB,
+        max_graph_bytes: 1536 * MIB,
+        ..Default::default()
+    };
+    upper.validate_budgets().unwrap();
+    let stored = serde_json::to_value(&upper).unwrap();
+    for field in [
+        "maxFileBytes",
+        "maxTotalBytes",
+        "maxNodeBytes",
+        "maxEdgeBytes",
+        "maxGraphBytes",
+    ] {
+        let mut changed = stored.clone();
+        changed[field] = (changed[field].as_u64().unwrap() + 1).into();
+        let config: AnalysisConfig = serde_json::from_value(changed).unwrap();
+        assert!(config.validate_budgets().unwrap_err().contains(field));
+    }
+    let mut inconsistent = upper;
+    inconsistent.max_graph_bytes = 800 * MIB;
+    assert!(
+        inconsistent
+            .validate_budgets()
+            .unwrap_err()
+            .contains("之和")
     );
 }
 

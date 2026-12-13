@@ -1,13 +1,13 @@
 /** 分析预算的设置与结果提示；只处理数字和已报告的预算，不读取密钥或自动发起分析。 */
 export const ANALYSIS_BUDGET_FIELDS = Object.freeze([
-  { key: "maxFiles", id: "config-max-files", label: "最多读取文件", unit: "files", suffix: "个文件", scale: 1, min: 1, max: 50000, recommended: 10000 },
-  { key: "maxFileBytes", id: "config-max-file-kib", label: "单文件大小", unit: "bytes", suffix: "KiB", scale: 1024, min: 1024, max: 8388608, recommended: 2097152 },
-  { key: "maxTotalBytes", id: "config-max-total-mib", label: "源码总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 268435456, recommended: 134217728 },
-  { key: "maxNodes", id: "config-max-nodes", label: "最多图节点", unit: "nodes", suffix: "个节点", scale: 1, min: 10, max: 100000, recommended: 50000 },
-  { key: "maxEdges", id: "config-max-edges", label: "最多关系", unit: "edges", suffix: "条关系", scale: 1, min: 1, max: 1000000, recommended: 250000 },
-  { key: "maxNodeBytes", id: "config-max-node-mib", label: "节点数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 524288, max: 50331648, recommended: 46137344 },
-  { key: "maxEdgeBytes", id: "config-max-edge-mib", label: "关系数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 262144, max: 33554432, recommended: 16777216 },
-  { key: "maxGraphBytes", id: "config-max-graph-mib", label: "关系图总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 67108864, recommended: 67108864 }
+  { key: "maxFiles", id: "config-max-files", label: "最多读取文件", unit: "files", suffix: "个文件", scale: 1, min: 1, max: 100000, recommended: 100000 },
+  { key: "maxFileBytes", id: "config-max-file-kib", label: "单文件大小", unit: "bytes", suffix: "KiB", scale: 1024, min: 1024, max: 8388608, recommended: 4194304 },
+  { key: "maxTotalBytes", id: "config-max-total-mib", label: "源码总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 1073741824, recommended: 536870912 },
+  { key: "maxNodes", id: "config-max-nodes", label: "最多图节点", unit: "nodes", suffix: "个节点", scale: 1, min: 10, max: 500000, recommended: 500000 },
+  { key: "maxEdges", id: "config-max-edges", label: "最多关系", unit: "edges", suffix: "条关系", scale: 1, min: 1, max: 2000000, recommended: 2000000 },
+  { key: "maxNodeBytes", id: "config-max-node-mib", label: "节点数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 524288, max: 629145600, recommended: 268435456 },
+  { key: "maxEdgeBytes", id: "config-max-edge-mib", label: "关系数据", unit: "bytes", suffix: "MiB", scale: 1048576, min: 262144, max: 524288000, recommended: 268435456 },
+  { key: "maxGraphBytes", id: "config-max-graph-mib", label: "关系图总量", unit: "bytes", suffix: "MiB", scale: 1048576, min: 1048576, max: 1610612736, recommended: 805306368 }
 ].map(field => Object.freeze(field)));
 
 export const ANALYSIS_BUDGET_DEFAULTS = Object.freeze(Object.fromEntries(
@@ -149,8 +149,38 @@ function savedAnalysisBudgetLimits(state) {
       positiveInteger(analysis[field.key]) ? analysis[field.key] : null : defaults[field.key] : null]));
 }
 
+const normalizedRoot = value => {
+  const root = string(value).replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^[A-Za-z]:\//.test(root) ? root.toLowerCase() : root;
+};
+
+/** 累计归档与工作图分别绑定；迟到的任务或其它项目摘要不能充当当前用量。 */
+export function analysisArchiveBudget(state) {
+  const archive = state?.analysisArchive, graph = state?.graph, task = state?.analysisTask;
+  const projectId = string(state?.workspace?.config?.projectId || state?.projectId || graph?.project?.id);
+  const root = normalizedRoot(state?.projectRoot || graph?.project?.root);
+  if (!archive || !projectId || archive.projectId !== projectId || graph?.project?.id !== projectId ||
+      !root || normalizedRoot(archive.projectRoot) !== root ||
+      !string(graph?.snapshotId) || archive.workingSnapshotId !== graph.snapshotId ||
+      !string(archive.runId) || !string(archive.snapshotId) || !positiveInteger(archive.generation) ||
+      !Number.isSafeInteger(archive.completed) || archive.completed < 0 ||
+      !Number.isSafeInteger(archive.total) || archive.total < archive.completed ||
+      (archive.retainedFiles !== undefined && (!Number.isSafeInteger(archive.retainedFiles) ||
+        archive.retainedFiles < 0 || archive.retainedFiles > archive.completed))) return null;
+  const boundTask = string(task?.id) && archive.taskId === task.id;
+  const activeTask = ["queued", "running", "cancelling"].includes(task?.status);
+  if (!boundTask && (archive.loadedForReading !== true || activeTask)) return null;
+  return { ...archive,
+    usage: Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field => [field.key,
+      Number.isSafeInteger(archive.usage?.[field.key]) && archive.usage[field.key] >= 0 ? archive.usage[field.key] : null])),
+    limits: Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field => [field.key,
+      positiveInteger(archive.limits?.[field.key]) ? archive.limits[field.key] : null])) };
+}
+
 /** 用量只接受宿主随当前快照记录的实际值，不从上限、尝试下界或附加目录节点推算。 */
-export function analysisBudgetUsage(state) {
+export function analysisBudgetUsage(state, useArchive = true) {
+  const archive = useArchive ? analysisArchiveBudget(state) : null;
+  if (archive) return archive.usage;
   const unknown = Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field => [field.key, null]));
   const projectId = string(state?.workspace?.config?.projectId || state?.projectId || state?.graph?.project?.id);
   const snapshotId = string(state?.graph?.snapshotId), usage = state?.analysisUsage;
@@ -165,12 +195,17 @@ export function analysisBudgetNotice(state) {
   const projectId = string(state?.workspace?.config?.projectId || state?.projectId || state?.graph?.project?.id);
   if (!projectId) return null;
   const graph = state?.graph, error = state?.fileAnalysisError || state?.error, task = state?.analysisTask;
+  const archive = analysisArchiveBudget(state);
   const scope = state?.analysisMode === "scope", taskLimits = Array.isArray(task?.result?.budgetExceeded) ? task.result.budgetExceeded : [];
   const scopeStopped = scope && task?.mode === "scope" && task.status === "cancelled" && task.reason === "budget-limit" && taskLimits.length > 0;
-  const unknownEntries = scopeStopped ? taskLimits.filter(entry => entry && typeof entry.code === "string" && !FIELDS.has(entry.code)) : [];
-  const scopeDetails = scopeStopped ? { entries: structuredBudgetEntries(taskLimits), structured: true,
+  const fullStopped = task?.mode === "full" && task.status === "cancelled" && task.reason === "budget-limit" && taskLimits.length > 0;
+  const archiveStopped = Boolean(archive && archive.taskId === task?.id && task?.status === "cancelled" && task.reason === "budget-limit" && taskLimits.length > 0);
+  const taskStopped = scopeStopped || fullStopped || archiveStopped;
+  const cumulativeArchive = taskStopped && archive?.taskId === task.id ? archive : null;
+  const unknownEntries = taskStopped ? taskLimits.filter(entry => entry && typeof entry.code === "string" && !FIELDS.has(entry.code)) : [];
+  const scopeDetails = taskStopped ? { entries: structuredBudgetEntries(taskLimits), structured: true,
     generic: unknownEntries.map(entry => entry.code), reasons: [
-      "目录任务因预算停止；被拒批次未纳入，下面的实际使用量只对应已保留的累计结果。",
+      (scopeStopped ? "目录任务" : "项目归档任务") + "因预算停止；被拒批次未纳入，下面的实际使用量只对应已保留的累计结果。",
       JSON.stringify({ taskId: task.id, scope: task.scope, result: task.result }, null, 2)] } : null;
   const errorMessage = string(error?.message);
   const errorEntries = structuredBudgetEntries(error?.budgetExceeded);
@@ -185,14 +220,14 @@ export function analysisBudgetNotice(state) {
     else if (/(?:file-focus-limit|scope-focus-limit):.*(?:exceed|budget|预算|上限)/i.test(errorMessage))
       failure = { entries: [], reasons: [errorMessage], generic: ["scope-budget"] };
   }
-  if (state?.status === "loading" || !failure && state?.analysisProgress) return null;
+  if (state?.status === "loading" || !failure && state?.analysisProgress && !taskStopped) return null;
   if (!failure && (["stale", "error", "empty", "disconnected"].includes(state?.status) ||
       graph?.project?.id && graph.project.id !== projectId)) return null;
   const details = failure || scopeDetails || budgetDetails(graph?.coverage);
   if (!details.entries.length && !details.reasons.length && !details.generic.length) return null;
   // 失败回包可能晚于设置修改；未随错误记录的预算不能用当前配置冒充本次实际值。
   const source = failure ? error?.analysisConfig || error?.config :
-    scopeStopped && !task.result.completed ? null : graph?.config;
+    taskStopped && !task.result.completed ? null : fullStopped ? cumulativeArchive?.limits : cumulativeArchive?.limits || graph?.config;
   const limits = Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field => [field.key,
     (details.structured || LEGACY_SAVED_FIELDS.has(field.key)) && positiveInteger(source?.[field.key]) ? source[field.key] : null]));
   // 旧诊断明确记载的历史预算可显示；同时提到多个预算不能证明它们都触发了限制。
@@ -202,15 +237,16 @@ export function analysisBudgetNotice(state) {
   const entries = details.entries.map(entry => ({ ...entry,
     ...(positiveInteger(entry.limit) ? {} : positiveInteger(limits[entry.code]) ? { limit: limits[entry.code] } : {}) }));
   const identity = [projectId, string(state?.projectRoot || graph?.project?.root), string(graph?.snapshotId),
-    failure ? "failure" : scopeStopped ? "scope-stop:" + task.id : "graph", ANALYSIS_BUDGET_FIELDS.map(field => limits[field.key]),
+    failure ? "failure" : taskStopped ? "task-stop:" + task.id : "graph", archive?.snapshotId || "", ANALYSIS_BUDGET_FIELDS.map(field => limits[field.key]),
     [...new Set(entries.map(entry => entry.code + ":" + (entry.limit || "")))].sort(), details.generic.slice().sort(),
     failure ? errorMessage : ""];
   const onDemand = ["on-demand", "scope"].includes(state?.analysisMode), demandBudget = state?.activeAnalysisConfig;
   // 按需有效上限未知时仍显示未知，不能把较高的全项目设置填入按需上限。
-  const savedLimits = onDemand && !scope ? Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field =>
+  const savedLimits = onDemand && !scope && !taskStopped ? Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field =>
     [field.key, positiveInteger(demandBudget?.[field.key]) ? demandBudget[field.key] : null])) : savedAnalysisBudgetLimits(state);
   // 失败可能保留此前图；其 usage 不能冒充本次失败范围的实际使用量。
-  const usage = failure || scopeStopped && !task.result.completed ? analysisBudgetUsage(null) : analysisBudgetUsage(state);
+  const usage = failure || taskStopped && (!task.result.completed || fullStopped && !cumulativeArchive) ?
+    analysisBudgetUsage(null) : analysisBudgetUsage(state, Boolean(cumulativeArchive));
   const changedFields = ANALYSIS_BUDGET_FIELDS.filter(field =>
     positiveInteger(limits[field.key]) && positiveInteger(savedLimits[field.key]) &&
     limits[field.key] !== savedLimits[field.key]).map(field => field.key);
@@ -221,7 +257,7 @@ export function analysisBudgetNotice(state) {
       savedLimits[entry.code] > entry.limit);
   return { key: JSON.stringify(identity), projectId, projectRoot: string(state?.projectRoot || graph?.project?.root), snapshotId: string(graph?.snapshotId),
     entries, usage, limits, savedLimits, changedFields, settingsChanged: changedFields.length > 0, superseded,
-    onDemand, scope, scopeStopped, unknownEntries,
+    onDemand, scope, scopeStopped, taskStopped, archived: Boolean(cumulativeArchive), unknownEntries,
     reasons: details.reasons, generic: details.generic, failed: Boolean(failure),
     hasGraph: Boolean(graph?.nodes?.length) };
 }
@@ -273,11 +309,12 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
     if (dialog.open) dialog.close();
   };
   const render = notice => {
-    const summary = notice.scopeStopped ?
-      "目录任务尝试后续批次时达到限制，该批次未纳入。实际使用量仅对应已经保留的累计结果，触发时的尝试下界不等于使用量。" : notice.failed ?
+    const summary = notice.taskStopped ?
+      "分析任务尝试后续批次时达到限制，该批次未纳入。实际使用量仅对应已经保留的累计结果，触发时的尝试下界不等于使用量。" : notice.failed ?
       "本次分析在已报告的限制处停止。上限是配置值，实际使用量仅显示宿主记录，缺少记录时显示“未记录”。" :
       "本次达到下列已报告的上限，当前结果为部分覆盖。未显示的内容不代表不存在。实际使用量仅显示已记录值。";
-    byId("analysis-budget-summary").textContent = summary + (notice.scope ?
+    byId("analysis-budget-summary").textContent = summary + (notice.archived ?
+      " 用量按已提交的分片归档累计，当前画布只加载其中的阅读范围。" : notice.scope ?
       " 当前为显式目录任务：使用已保存的累计预算，图用量不含附加目录清单。" : notice.onDemand ?
       " 当前为按需范围分析：用量对应本次有效输入和解析片段，图数据不含附加目录清单。" : "") + (notice.settingsChanged ?
       notice.superseded ? " 此前触发项的预算已提高；当前仍是旧图，重新分析后才使用当前的新预算。" :
@@ -308,7 +345,7 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
       for (const [label, amount, className] of [
         ["实际使用量", notice.usage[field.key], "analysis-budget-usage"],
         ["本次上限", notice.limits[field.key], "analysis-budget-limit analysis-budget-used"],
-        [notice.scope ? "当前目录设置" : notice.onDemand ? "当前按需上限" : "当前设置（下次分析使用）", notice.savedLimits[field.key], "analysis-budget-saved"]
+        [notice.archived ? "当前累计设置" : notice.scope ? "当前目录设置" : notice.onDemand ? "当前按需上限" : "当前设置（下次分析使用）", notice.savedLimits[field.key], "analysis-budget-saved"]
       ]) {
         const value = appendText(doc, row, "dd", className, "");
         appendText(doc, value, "span", "analysis-budget-value-label", label);
@@ -344,7 +381,7 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
         "正在按当前预算重新分析，完成前仍可查看此前结果。" :
       currentNotice?.settingsChanged ?
         "当前预算与这张图使用的预算不同；后续按需读取或手动全项目分析时生效。" :
-        "这些数值是目录与全项目任务的累计预算。保存配置仅更新目录；“恢复推荐预算”只填入草稿，分析任务需要明确启动。";
+        "源码和关系图按任务累计，分批保存；画布按当前阅读范围加载。实际用量与触限原因见预算详情。";
   };
   const renderPending = () => {
     const pending = byId("analysis-budget-pending");

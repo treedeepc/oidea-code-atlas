@@ -2,8 +2,8 @@
 import { makeFixture } from "./ui-fixture.js";
 
 const MiB = 1024 * 1024;
-const defaults = { maxFiles: 10000, maxFileBytes: 2 * MiB, maxTotalBytes: 128 * MiB, maxNodes: 50000,
-  maxEdges: 250000, maxNodeBytes: 44 * MiB, maxEdgeBytes: 16 * MiB, maxGraphBytes: 64 * MiB };
+const defaults = { maxFiles: 100000, maxFileBytes: 4 * MiB, maxTotalBytes: 512 * MiB, maxNodes: 500000,
+  maxEdges: 2000000, maxNodeBytes: 256 * MiB, maxEdgeBytes: 256 * MiB, maxGraphBytes: 768 * MiB };
 export function makeAnalysisBudgetFixture() {
   const state = makeFixture();
   state.analysisBudgetDefaults = { ...defaults };
@@ -28,8 +28,8 @@ export async function verifyAnalysisBudgets(page, { check, includes, screenshots
     "设置提供八项实际预算，数值输入与单位齐全");
   check(await value("config-max-files") === "800" && await value("config-max-nodes") === "6000" &&
     await value("config-max-file-kib") === "512", "已保存的旧预算保持原值，不被新默认值覆盖");
-  check(await value("config-max-total-mib") === "128" && await value("config-max-node-mib") === "44" &&
-    await value("config-max-edge-mib") === "16" && await value("config-max-graph-mib") === "64",
+  check(await value("config-max-total-mib") === "512" && await value("config-max-node-mib") === "256" &&
+    await value("config-max-edge-mib") === "256" && await value("config-max-graph-mib") === "768",
     "旧配置缺少的新字段采用宿主提供的最新推荐预算");
   await page.locator("#config-provider").fill("keep-provider");
   await page.locator("#config-metadata").check();
@@ -39,13 +39,14 @@ export async function verifyAnalysisBudgets(page, { check, includes, screenshots
     window.__ATLAS_TEST__.state.workspace.config.analysis.maxFiles === 800, beforeRestore),
     "恢复推荐只修改设置草稿，不保存、不启动分析");
   await includes(page, "analysis-budget-settings-status", "保存后更新目录");
-  check(await value("config-max-files") === "10000" && await value("config-max-nodes") === "50000" &&
-    await value("config-max-file-kib") === "2048" && await value("config-max-node-mib") === "44" &&
-    await value("config-max-edge-mib") === "16" && await value("config-max-graph-mib") === "64" &&
+  check(await value("config-max-files") === "100000" && await value("config-max-nodes") === "500000" &&
+    await value("config-max-edges") === "2000000" &&
+    await value("config-max-file-kib") === "4096" && await value("config-max-node-mib") === "256" &&
+    await value("config-max-edge-mib") === "256" && await value("config-max-graph-mib") === "768" &&
     await value("config-provider") === "keep-provider" &&
     await page.locator("#config-metadata").isChecked(), "恢复推荐预算只更新八项数字，保留其它设置草稿");
-  await page.locator("#config-max-node-mib").fill("48");
-  await page.locator("#config-max-edge-mib").fill("32");
+  await page.locator("#config-max-node-mib").fill("600");
+  await page.locator("#config-max-edge-mib").fill("500");
   const beforeInvalid = await saveCount();
   await page.locator("#save-config").click();
   await includes(page, "settings-status", "预算之和不能超过");

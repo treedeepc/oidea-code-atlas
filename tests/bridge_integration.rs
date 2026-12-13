@@ -3572,13 +3572,76 @@ fn analysis_note_save_conflicts_preserve_existing_records_and_retry_creates_new_
     );
 }
 
+fn assert_committed_budget_stop(state: &Value, host: &MockHost, code: &str, limit: u64) {
+    assert_eq!(
+        state["analysisTask"]["status"], "cancelled",
+        "{}",
+        state["analysisTask"]
+    );
+    assert_eq!(
+        state["analysisTask"]["reason"], "budget-limit",
+        "{}",
+        state["analysisTask"]
+    );
+    let evidence = state["analysisTask"]["result"]["budgetExceeded"]
+        .as_array()
+        .expect("task budget evidence");
+    let exceeded = evidence
+        .iter()
+        .find(|entry| entry["code"] == code)
+        .expect("requested budget evidence");
+    assert_eq!(exceeded["limit"], limit);
+    assert!(exceeded["observed"].as_u64().unwrap() > limit);
+    let project = host.invocation().project().unwrap();
+    let stored: Value = serde_json::from_str(
+        &project
+            .read_file(".atlas/cache/analysis-task.json")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored["task"]["result"]["budgetExceeded"],
+        state["analysisTask"]["result"]["budgetExceeded"],
+        "the exact terminal evidence must survive reload"
+    );
+    let completed = state["analysisTask"]["result"]["completed"]
+        .as_u64()
+        .unwrap();
+    if state["analysisArchive"].is_object() {
+        assert_eq!(state["analysisArchive"]["completed"], completed);
+        assert!(
+            state["analysisArchive"]["usage"][code].as_u64().unwrap() <= limit,
+            "rejected work must not enter the committed archive"
+        );
+    } else {
+        assert_eq!(
+            completed, 0,
+            "no accepted batch may be claimed without an archive"
+        );
+    }
+    let checkpoint: Value = serde_json::from_str(
+        &project
+            .read_file(".atlas/cache/analysis-progress.json")
+            .unwrap(),
+    )
+    .unwrap();
+    if checkpoint.is_object() {
+        assert_eq!(
+            checkpoint["cursor"], completed,
+            "a failed candidate must not advance its saved cursor"
+        );
+    }
+}
+
 #[test]
 fn budget_failures_replay_identical_structured_evidence() {
     for (field, limit, code) in [
         ("maxFileBytes", 1024, "maxFileBytes"),
         ("maxNodes", 10, "maxNodes"),
+        ("maxEdges", 10, "maxEdges"),
     ] {
         let (host, mut plugin, state) = setup();
+        host.add_dir("src");
         host.add_file("src/lib.rs", "pub mod large;");
         host.add_file(
             "src/large.rs",
@@ -3611,13 +3674,7 @@ fn budget_failures_replay_identical_structured_evidence() {
             );
             // 对超过限制的文件，全量显式任务也必须保留超限证据。
             let analyzed = analyze_whole_project(&mut plugin, &host);
-            assert!(
-                analyzed["graph"]["coverage"]["budgetExceeded"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["code"] == code)
-            );
+            assert_committed_budget_stop(&analyzed, &host, code, limit);
             continue;
         }
         assert!(error.to_string().contains("file-focus-limit"), "{error}");
@@ -3637,18 +3694,44 @@ fn budget_failures_replay_identical_structured_evidence() {
             ready["fileAnalysisError"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("maxNodes=10")
+                .contains(&format!("{field}={limit}"))
         );
         // 从正式显式任务获取结构化预算证据，保留引擎限额的原回归校验。
         let analyzed = analyze_whole_project(&mut plugin, &host);
-        let evidence = analyzed["graph"]["coverage"]["budgetExceeded"]
+        assert_committed_budget_stop(&analyzed, &host, code, limit);
+        let replayed = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(
+            replayed["analysisTask"]["result"]["budgetExceeded"],
+            analyzed["analysisTask"]["result"]["budgetExceeded"]
+        );
+        // The directory scheduler must classify the same saved node/edge quota correctly.
+        let directory = replayed["graph"]["nodes"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["code"] == code)
-            .expect("engine must retain bounded maxNodes evidence");
-        assert_eq!(evidence["limit"], limit);
-        assert!(evidence["observed"].as_u64().unwrap() > limit);
+            .find(|node| {
+                node["pendingSource"]["kind"] == "directory"
+                    && node["pendingSource"]["path"] == "src"
+            })
+            .expect("src directory");
+        let mut scoped = success(
+            &mut plugin,
+            &host,
+            "analyze-scope",
+            json!({"nodeId":directory["id"],"directoryAnalysis":true}),
+        );
+        for _ in 0..8 {
+            if scoped["analysisTask"]["status"] != "running" {
+                break;
+            }
+            let timer = openidea_plugin_treedeep_atlas::model::stable_id(
+                "atlas-batch",
+                scoped["analysisTask"]["id"].as_str().unwrap(),
+            );
+            plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
+            scoped = success(&mut plugin, &host, "ready", json!({}));
+        }
+        assert_committed_budget_stop(&scoped, &host, code, limit);
         assert!(ready["pendingFileFocus"].is_null());
         let mut config = ready["workspace"]["config"].clone();
         config["analysis"][field] = ready["analysisBudgetDefaults"][field].clone();
@@ -3684,16 +3767,43 @@ fn budget_discovery_reserves_module_entries_beyond_first_file_page() {
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
     let graph = analyze_whole_project(&mut plugin, &host);
-    assert_eq!(graph["analysisBudgetDefaults"]["maxFiles"], 10_000);
+    assert_eq!(
+        graph["analysisBudgetDefaults"]["maxFiles"],
+        openidea_plugin_treedeep_atlas::model::MAX_ANALYSIS_FILES
+    );
+    assert_eq!(graph["analysisTask"]["status"], "completed");
+    assert_eq!(graph["analysisArchive"]["limits"]["maxFiles"], 8);
+    assert_eq!(graph["analysisArchive"]["usage"]["maxFiles"], 8);
+    assert_eq!(
+        graph["analysisArchive"]["completed"],
+        graph["analysisTask"]["result"]["completed"]
+    );
+    assert_eq!(
+        graph["analysisArchive"]["discoveryLimited"], true,
+        "completing the bounded discovered list must not claim the whole project was scanned"
+    );
     for path in ["src/alpha/mod.rs", "src/zulu/mod.rs"] {
-        let file = graph["graph"]["nodes"]
+        let loaded = reread_file(&mut plugin, &host, path);
+        assert_eq!(
+            loaded["analysisArchive"]["loadedForReading"], true,
+            "reserved entries must be available from the accepted archive"
+        );
+        assert!(
+            loaded["graph"]["coverage"]["budgetExceeded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["code"] == "maxFiles" && entry["limit"] == 8),
+            "the archived discovery evidence must remain readable"
+        );
+        let file = loaded["graph"]["nodes"]
             .as_array()
             .unwrap()
             .iter()
             .find(|node| node["kind"] == "file" && node["source"]["path"] == path)
             .unwrap();
         assert!(
-            graph["graph"]["edges"]
+            loaded["graph"]["edges"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -3707,13 +3817,6 @@ fn budget_discovery_reserves_module_entries_beyond_first_file_page() {
                 .any(|value| value == "module-linkage=unknown")
         );
     }
-    assert!(
-        graph["graph"]["coverage"]["budgetExceeded"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["code"] == "maxFiles" && item["limit"] == 8)
-    );
 }
 
 #[test]
@@ -3732,12 +3835,10 @@ fn budget_total_source_setting_reaches_collector_and_engine() {
         json!({"config":config,"expectedRevision":state["workspace"]["revision"]}),
     );
     let bounded = analyze_whole_project(&mut plugin, &host);
-    assert!(
-        bounded["graph"]["coverage"]["budgetExceeded"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["code"] == "maxTotalBytes")
+    assert_committed_budget_stop(&bounded, &host, "maxTotalBytes", 1024 * 1024);
+    assert_eq!(
+        bounded["analysisArchive"]["limits"]["maxTotalBytes"],
+        1024 * 1024
     );
     let mut config = saved["workspace"]["config"].clone();
     config["analysis"]["maxTotalBytes"] = json!(2 * 1024 * 1024);
@@ -3748,12 +3849,27 @@ fn budget_total_source_setting_reaches_collector_and_engine() {
         json!({"config":config,"expectedRevision":saved["workspace"]["revision"]}),
     );
     let expanded = analyze_whole_project(&mut plugin, &host);
+    assert_eq!(expanded["analysisTask"]["status"], "completed");
     assert!(
-        expanded["graph"]["coverage"]["budgetExceeded"]
+        expanded["analysisTask"]["result"]["budgetExceeded"]
             .as_array()
+            .is_none_or(|entries| entries.iter().all(|item| item["code"] != "maxTotalBytes"))
+    );
+    assert_eq!(
+        expanded["analysisArchive"]["limits"]["maxTotalBytes"],
+        2 * 1024 * 1024
+    );
+    assert!(
+        expanded["analysisArchive"]["usage"]["maxTotalBytes"]
+            .as_u64()
             .unwrap()
-            .iter()
-            .all(|item| item["code"] != "maxTotalBytes")
+            > 1024 * 1024
+    );
+    assert!(
+        expanded["graph"]["config"]["maxTotalBytes"]
+            .as_u64()
+            .unwrap()
+            <= 8 * 1024 * 1024
     );
     for name in ["a", "b"] {
         assert!(

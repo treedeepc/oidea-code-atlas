@@ -2,6 +2,8 @@
 //!
 //! 源码关系只提供语法候选；结构归属与 Cargo metadata 的依赖解析才标为已确认。
 mod cargo;
+#[cfg(test)]
+mod json_bytes_tests;
 mod rust;
 pub(crate) mod schedule;
 mod script;
@@ -685,8 +687,8 @@ impl Engine<'_> {
             }
         }
         let limit = self.input.config.max_node_bytes;
-        let bytes = serde_json::to_vec(&node)
-            .map_or(limit.saturating_add(1), |v| v.len())
+        let bytes = json_bytes(&node)
+            .unwrap_or(limit.saturating_add(1))
             .saturating_add(usize::from(!self.graph.nodes.is_empty()));
         if self.node_bytes.saturating_add(bytes) > limit {
             self.graph.coverage.record_budget(
@@ -753,8 +755,8 @@ impl Engine<'_> {
             return false;
         }
         let limit = self.input.config.max_edge_bytes;
-        let bytes = serde_json::to_vec(&edge)
-            .map_or(limit.saturating_add(1), |v| v.len())
+        let bytes = json_bytes(&edge)
+            .unwrap_or(limit.saturating_add(1))
             .saturating_add(usize::from(!self.graph.edges.is_empty()));
         if self.edge_bytes.saturating_add(bytes) > limit {
             self.graph.coverage.record_budget(
@@ -904,17 +906,37 @@ fn bound_graph(
     Ok(())
 }
 
+#[derive(Default)]
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("JSON byte count overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Count the same compact JSON bytes as serde_json::to_vec without retaining the encoded output.
+pub(crate) fn json_bytes<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> Result<usize, serde_json::Error> {
+    let mut counter = JsonByteCounter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
 fn graph_excess(graph: &Graph) -> Result<Vec<BudgetExceeded>, String> {
     // 节点与关系预算均按整个数组的实际JSON字节收口，包含括号与逗号。
-    let node_bytes = serde_json::to_vec(&graph.nodes)
-        .map_err(|error| error.to_string())?
-        .len();
-    let edge_bytes = serde_json::to_vec(&graph.edges)
-        .map_err(|error| error.to_string())?
-        .len();
-    let graph_bytes = serde_json::to_vec(graph)
-        .map_err(|error| error.to_string())?
-        .len();
+    let node_bytes = json_bytes(&graph.nodes).map_err(|error| error.to_string())?;
+    let edge_bytes = json_bytes(&graph.edges).map_err(|error| error.to_string())?;
+    let graph_bytes = json_bytes(graph).map_err(|error| error.to_string())?;
     Ok([
         (
             "maxNodes",

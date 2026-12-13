@@ -155,18 +155,37 @@ describe("分析预算设置", () => {
     expect(validateAnalysisBudgetFields(ANALYSIS_BUDGET_DEFAULTS)).toBe("");
     expect(Object.keys(analysisBudgetDefaults({ useCargoMetadata: true, exclude: ["keep"] })).length).toBe(8);
     expect(analysisBudgetDefaults()).toEqual({
-      maxFiles: 10000, maxFileBytes: 2 * MiB, maxTotalBytes: 128 * MiB,
-      maxNodes: 50000, maxEdges: 250000, maxNodeBytes: 44 * MiB,
-      maxEdgeBytes: 16 * MiB, maxGraphBytes: 64 * MiB
+      maxFiles: 100000, maxFileBytes: 4 * MiB, maxTotalBytes: 512 * MiB,
+      maxNodes: 500000, maxEdges: 2000000, maxNodeBytes: 256 * MiB,
+      maxEdgeBytes: 256 * MiB, maxGraphBytes: 768 * MiB
     });
+  });
+  test("三项数量默认值就是允许上限，表单与静态范围接受边界并拒绝加一", async () => {
+    const limits = { maxFiles: 100000, maxNodes: 500000, maxEdges: 2000000 };
+    const root = form(), html = await Bun.file(new URL("../web/index.html", import.meta.url)).text();
+    fillAnalysisBudgetFields({}, root);
+    for (const [key, limit] of Object.entries(limits)) {
+      const field = ANALYSIS_BUDGET_FIELDS.find(field => field.key === key), input = root.inputs.get(field.id);
+      expect(field.max).toBe(limit);
+      expect(field.recommended).toBe(limit);
+      expect(input.value).toBe(String(limit));
+      expect(input.max).toBe(String(limit));
+      expect(validateAnalysisBudgetFields({ ...ANALYSIS_BUDGET_DEFAULTS, [key]: limit })).toBe("");
+      expect(validateAnalysisBudgetFields({ ...ANALYSIS_BUDGET_DEFAULTS, [key]: limit + 1 })).toContain(field.label);
+      const tag = html.match(new RegExp('<input id="' + field.id + '"[^>]*>'))?.[0];
+      expect(tag).toContain('max="' + limit + '"');
+      expect(html).toContain("<small>" + field.min + "–" + limit.toLocaleString("zh-CN") + " " + field.suffix + "</small>");
+    }
+    expect(readAnalysisBudgetFields({}, root)).toEqual(ANALYSIS_BUDGET_DEFAULTS);
   });
   test("保留旧默认与已有自定义值，仅为缺失字段采用服务器推荐值", () => {
     const root = form();
-    fillAnalysisBudgetFields({ maxFiles: 800, maxNodes: 6000, maxFileBytes: 512 * 1024, maxNodeBytes: 32 * MiB }, root,
+    fillAnalysisBudgetFields({ maxFiles: 800, maxNodes: 6000, maxEdges: 70000, maxFileBytes: 512 * 1024, maxNodeBytes: 32 * MiB }, root,
       { ...ANALYSIS_BUDGET_DEFAULTS, maxTotalBytes: 48 * MiB });
     const actual = readAnalysisBudgetFields({ exclude: ["target"], target: "custom-target", useCargoMetadata: true }, root);
     expect(actual.maxFiles).toBe(800);
     expect(actual.maxNodes).toBe(6000);
+    expect(actual.maxEdges).toBe(70000);
     expect(actual.maxFileBytes).toBe(512 * 1024);
     expect(actual.maxTotalBytes).toBe(48 * MiB);
     expect(actual.maxNodeBytes).toBe(32 * MiB);
@@ -516,7 +535,7 @@ describe("旧图预算与当前设置分别呈现", () => {
     expect(notice.superseded).toBe(false);
     expect(notice.settingsChanged).toBe(false);
     expect(new AnalysisBudgetNoticeGate().update(input).onDemand).toBe(true);
-    expect(input.workspace.config.analysis.maxNodeBytes).toBe(44 * MiB);
+    expect(input.workspace.config.analysis.maxNodeBytes).toBe(256 * MiB);
   });
   test("截图中的历史运行预算与混合当前设置独立保留，未提高的实际触发项仍提示", () => {
     const input = state();
@@ -565,6 +584,7 @@ describe("旧图预算与当前设置分别呈现", () => {
     input.graph.coverage.limitations = ["graph-byte-limit: historical graph budget exceeded"];
     expect(analysisBudgetNotice(input).superseded).toBe(false);
     input.graph.coverage.limitations = [];
+    input.workspace.config.analysis.maxEdges = 250000;
     input.graph.coverage.budgetExceeded.push({ code: "maxEdges", limit: 250000, observed: 250001, unit: "edges" });
     expect(analysisBudgetNotice(input).superseded).toBe(false);
   });

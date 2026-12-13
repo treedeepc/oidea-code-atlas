@@ -196,6 +196,15 @@ pub struct ProjectInfo {
     pub name: String,
     pub language: String,
 }
+// 用户可配置的累计计数上限；单批字节与宿主内存保护独立约束。
+pub const MAX_ANALYSIS_FILES: usize = 100_000;
+pub const MAX_ANALYSIS_NODES: usize = 500_000;
+pub const MAX_ANALYSIS_EDGES: usize = 2_000_000;
+pub const MAX_ANALYSIS_SOURCE_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_ANALYSIS_NODE_BYTES: usize = 600 * 1024 * 1024;
+pub const MAX_ANALYSIS_EDGE_BYTES: usize = 500 * 1024 * 1024;
+pub const MAX_ANALYSIS_GRAPH_BYTES: usize = 1536 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AnalysisConfig {
@@ -215,15 +224,15 @@ pub struct AnalysisConfig {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
-            // 中大型项目推荐预算；实际图仍受独立数量/字节预算约束，画布按需呈现。
-            max_files: 10_000,
-            max_file_bytes: 2 * 1024 * 1024,
-            max_total_bytes: 128 * 1024 * 1024,
-            max_nodes: 50_000,
-            max_edges: 250_000,
-            max_node_bytes: 44 * 1024 * 1024,
-            max_edge_bytes: 16 * 1024 * 1024,
-            max_graph_bytes: 64 * 1024 * 1024,
+            // 累计分析和磁盘归档预算；运行时工作图必须另行限制，不能整图驻留 Wasm。
+            max_files: MAX_ANALYSIS_FILES,
+            max_file_bytes: 4 * 1024 * 1024,
+            max_total_bytes: 512 * 1024 * 1024,
+            max_nodes: MAX_ANALYSIS_NODES,
+            max_edges: MAX_ANALYSIS_EDGES,
+            max_node_bytes: 256 * 1024 * 1024,
+            max_edge_bytes: 256 * 1024 * 1024,
+            max_graph_bytes: 768 * 1024 * 1024,
             features: vec![],
             target: String::new(),
             exclude: vec![
@@ -269,7 +278,7 @@ impl AnalysisConfig {
                 6 * MIB,
                 24 * MIB,
             ],
-            // 正式发布过的两套完整默认值。
+            // 正式发布过的完整默认值，只迁移整组匹配的旧推荐。
             [
                 2000,
                 MIB,
@@ -289,6 +298,16 @@ impl AnalysisConfig {
                 12 * MIB,
                 6 * MIB,
                 24 * MIB,
+            ],
+            [
+                10_000,
+                2 * MIB,
+                128 * MIB,
+                50_000,
+                250_000,
+                44 * MIB,
+                16 * MIB,
+                64 * MIB,
             ],
         ];
         let filled_three_field_profile = [
@@ -333,33 +352,33 @@ impl AnalysisConfig {
     /// 数量与 UTF-8 字节预算共用一个契约；不修改旧配置的显式取值。
     pub fn validate_budgets(&self) -> Result<(), String> {
         for (name, value, min, max) in [
-            ("maxFiles", self.max_files, 1, 50_000),
+            ("maxFiles", self.max_files, 1, MAX_ANALYSIS_FILES),
             ("maxFileBytes", self.max_file_bytes, 1024, 8 * 1024 * 1024),
             (
                 "maxTotalBytes",
                 self.max_total_bytes,
                 1024 * 1024,
-                256 * 1024 * 1024,
+                MAX_ANALYSIS_SOURCE_BYTES,
             ),
-            ("maxNodes", self.max_nodes, 10, 100_000),
-            ("maxEdges", self.max_edges, 1, 1_000_000),
+            ("maxNodes", self.max_nodes, 10, MAX_ANALYSIS_NODES),
+            ("maxEdges", self.max_edges, 1, MAX_ANALYSIS_EDGES),
             (
                 "maxNodeBytes",
                 self.max_node_bytes,
                 512 * 1024,
-                48 * 1024 * 1024,
+                MAX_ANALYSIS_NODE_BYTES,
             ),
             (
                 "maxEdgeBytes",
                 self.max_edge_bytes,
                 256 * 1024,
-                32 * 1024 * 1024,
+                MAX_ANALYSIS_EDGE_BYTES,
             ),
             (
                 "maxGraphBytes",
                 self.max_graph_bytes,
                 1024 * 1024,
-                64 * 1024 * 1024,
+                MAX_ANALYSIS_GRAPH_BYTES,
             ),
         ] {
             if !(min..=max).contains(&value) {

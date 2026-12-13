@@ -13,6 +13,9 @@ import { verifyNoGraphRecovery } from "./ui-no-graph-smoke.mjs";
 import { verifyCoverageBoundary } from "./ui-coverage-boundary-smoke.mjs";
 import { verifyDirectoryTask } from "./ui-directory-task-smoke.mjs";
 import { makeLanguageScopeFixture, verifyLanguageScope } from "./ui-language-scope-smoke.mjs";
+import { verifyBannerNotices } from "./ui-banner-smoke.mjs";
+import { verifyNodeActions } from "./ui-node-actions-smoke.mjs";
+import { verifyArchiveStatus } from "./ui-archive-status-smoke.mjs";
 
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
@@ -410,7 +413,8 @@ async function verifySourceComments(page) {
 
   await card("alpha-auth").locator(".node-box").dblclick();
   check(!await dialog.isVisible() && await page.locator("#inspector").isVisible(),
-    "普通模式双击保持原阅读栏行为，不弹最大化详情");
+    "普通模式双击保留阅读栏且不弹最大化详情");
+  if (await page.locator("#focus-back").isEnabled()) await page.locator("#focus-back").click();
   // 普通模式首击展开侧栏会改变画布宽度，先明确选择本用例的笔记来源。
   await card("alpha-auth").locator(".node-box").click();
   await page.locator('[data-inspector="notes"]').click();
@@ -703,10 +707,12 @@ async function verifyNodeMenu(page) {
   await page.locator("#zoom-fit").click(); await box("center-work").click();
   await includes(page, "inspector-title", "center_work");
   await box("center-entry").dblclick(); await includes(page, "inspector-title", "center_entry");
+  check((await page.locator("#breadcrumbs").textContent()).includes("center_entry"), "普通图节点双击进入聚焦范围");
+  await page.locator("#focus-back").click(); await settle();
   await page.locator('.graph-node[data-node-id="center-work"]').focus(); await page.keyboard.press("Enter");
   await page.locator('.graph-node[data-node-id="center-entry"]').dispatchEvent("click", { detail: 0, bubbles: true });
   check((await selected()) === "center-entry" && (await opens()).length === 0,
-    "图节点单击、双击、Enter 和辅助技术 click 均只选中预览");
+    "图节点单击、双击聚焦、Enter 和辅助技术 click 都不发送源码跳转");
   await page.locator('[data-expand-node="center"]').click(); await settle();
   await page.locator('[data-expand-node="center"]').click(); await settle();
   check((await opens()).length === 0, "图节点展开与折叠不打开源码");
@@ -3761,7 +3767,7 @@ try {
     process.env.ATLAS_UI_ONLY === "module-expansion" ? makeModuleExpansionFixture() :
     process.env.ATLAS_UI_ONLY === "language-scope" ? makeLanguageScopeFixture() :
     process.env.ATLAS_UI_ONLY === "demand-catalog" ? makeDemandCatalogFixture() :
-    ["analysis-lifecycle", "no-graph-recovery", "directory-task"].includes(process.env.ATLAS_UI_ONLY) ? makeAnalysisLifecycleFixture() :
+    ["analysis-lifecycle", "no-graph-recovery", "directory-task", "banner-notices", "archive-status"].includes(process.env.ATLAS_UI_ONLY) ? makeAnalysisLifecycleFixture() :
     process.env.ATLAS_UI_ONLY === "analysis-budgets" ? makeAnalysisBudgetFixture() :
     process.env.ATLAS_UI_ONLY === "reading-guide" ? makeReadingGuideFixture() :
     process.env.ATLAS_UI_ONLY === "source-comments" ? makeSourceCommentsFixture() :
@@ -3777,7 +3783,7 @@ try {
     process.env.ATLAS_UI_ONLY === "path-focus" ? makePathFocusFixture() :
     ["focus-notes", "canvas-panel"].includes(process.env.ATLAS_UI_ONLY) ? makeFocusNotesFixture() :
     process.env.ATLAS_UI_ONLY === "file-command" ? makeFileCommandFixture() :
-    ["file-focus", "node-menu"].includes(process.env.ATLAS_UI_ONLY) ? makeFileFocusFixture() : makeFixture());
+    ["file-focus", "node-menu", "node-actions"].includes(process.env.ATLAS_UI_ONLY) ? makeFileFocusFixture() : makeFixture());
   await page.goto(origin);
   if (["real-entry", "demand-catalog"].includes(process.env.ATLAS_UI_ONLY)) {
     await page.waitForFunction(() => document.getElementById("project-name").textContent === window.__ATLAS_TEST__.state.graph.project.name);
@@ -3786,6 +3792,8 @@ try {
     await verifyRealEntry(page);
   } else if (process.env.ATLAS_UI_ONLY === "edge-alignment") {
     await verifyEdgeAlignment(page);
+  } else if (process.env.ATLAS_UI_ONLY === "node-actions") {
+    await verifyNodeActions(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "node-menu") {
     await verifyNodeMenu(page);
   } else if (process.env.ATLAS_UI_ONLY === "node-context") {
@@ -3808,6 +3816,10 @@ try {
     await verifyNoGraphRecovery(page, check);
   } else if (process.env.ATLAS_UI_ONLY === "directory-task") {
     await verifyDirectoryTask(page, check, screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "archive-status") {
+    await verifyArchiveStatus(page, check, screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "banner-notices") {
+    await verifyBannerNotices(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "analysis-lifecycle") {
     await verifyAnalysisLifecycle(page, check);
   } else if (process.env.ATLAS_UI_ONLY === "analysis-budgets") {

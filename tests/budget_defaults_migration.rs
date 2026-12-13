@@ -149,6 +149,16 @@ fn known_complete_defaults_upgrade_as_groups_without_writing_during_load() {
             6 * MIB,
             24 * MIB,
         ],
+        [
+            10_000,
+            2 * MIB,
+            128 * MIB,
+            50_000,
+            250_000,
+            44 * MIB,
+            16 * MIB,
+            64 * MIB,
+        ],
     ];
     for values in known {
         let files = MemoryFiles::default();
@@ -278,15 +288,27 @@ fn missing_toml_uses_original_field_presence_from_the_checked_manifest_record() 
 
 #[test]
 fn any_custom_budget_preserves_the_entire_saved_group() {
-    for field in 0..8 {
-        let mut values = budget_values(&hybrid());
-        values[field] += 1;
-        let files = MemoryFiles::default();
-        let store = AtlasStore::new(&files, "/custom-project");
-        save_config(&store, profile(values));
-        let (loaded, upgraded) = store.load_with_budget_upgrade().unwrap();
-        assert!(!upgraded, "custom field {field} was treated as default");
-        assert_eq!(budget_values(&loaded.config.analysis), values);
+    let previous = profile([
+        10_000,
+        2 * MIB,
+        128 * MIB,
+        50_000,
+        250_000,
+        44 * MIB,
+        16 * MIB,
+        64 * MIB,
+    ]);
+    for original in [hybrid(), previous] {
+        for field in 0..8 {
+            let mut values = budget_values(&original);
+            values[field] += 1;
+            let files = MemoryFiles::default();
+            let store = AtlasStore::new(&files, "/custom-project");
+            save_config(&store, profile(values));
+            let (loaded, upgraded) = store.load_with_budget_upgrade().unwrap();
+            assert!(!upgraded, "custom field {field} was treated as default");
+            assert_eq!(budget_values(&loaded.config.analysis), values);
+        }
     }
 }
 

@@ -1,4 +1,6 @@
 //! 当前项目 .atlas 的版本化存储；只通过宿主授权的文本文件接口访问。
+pub mod archive;
+
 use crate::model::*;
 use crate::notes::{validate_anchor, validate_note};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -38,7 +40,8 @@ fn has_original_three_budget_fields(config: &serde_json::Value) -> bool {
 }
 
 /// 路径始终相对当前绑定项目；NotFound 返回 None，权限/损坏等错误必须保留。
-/// 宿主负责单文件原子写；本层不假设存在跨文件事务或跨进程锁。
+/// 宿主覆盖既有文件时可能先截断后写；不能假设单文件覆盖原子性、跨文件事务或跨进程锁。
+/// archive 模块单独提供已提交 head 备份回退；既有记录存储不因此获得同等恢复保证。
 pub trait Files {
     fn read(&self, path: &str) -> Result<Option<String>, String>;
     fn write(&self, path: &str, text: &str) -> Result<(), String>;

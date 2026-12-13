@@ -100,6 +100,29 @@ describe("全项目任务完成与静态覆盖状态区分", () => {
     expect(fullAnalysisCompletion(completed({errors:["rust-parse: malformed input"]})).status)
       .toBe("limited");
   });
+  test("宿主发现页或分支触限时，处理完已发现清单仍显示结果受限", () => {
+    for (const reason of [
+      "discovery-page-limit: **/*.rs 原始查询达到配置或宿主枚举上限；排除规则过滤后的文件总量未知",
+      "discovery-branch-limit: 额外分支发现最多覆盖 256 个同层目录；其余入口仍保留"
+    ]) {
+      const result = fullAnalysisCompletion(completed({
+        filesAnalyzed: 10000, filesDiscovered: 10000, truncated: true, limitations: [reason]
+      }, { analysisTask: { mode: "full", status: "completed", result: { completed: 10000, total: 10000 } } }));
+      expect(result).toMatchObject({status: "limited", label: "分析完成·结果受限"});
+      expect(result.footer).toContain("10000 / 10000");
+      expect(result.footer).toContain("项目总量未知");
+      expect(result.tooltip).toContain("文件发现");
+    }
+  });
+  test("发现触限优先于内存摘要，不能被结构分析完成提示覆盖", () => {
+    for (const prefix of ["discovery-page-limit:", "discovery-branch-limit:"]) {
+      const result = fullAnalysisCompletion(completed({
+        limitations: ["full-scan-memory-summary: large graph", prefix + " discovery incomplete"]
+      }));
+      expect(result.status).toBe("limited");
+      expect(result.label).not.toBe("结构分析完成");
+    }
+  });
   test("重载后只展示目录、普通按需读取和仍在运行的任务不冒充已完成", () => {
     expect(fullAnalysisCompletion(completed({}, {analysisMode:"on-demand"}))).toBeNull();
     expect(fullAnalysisCompletion(completed({}, {analysisTask:{mode:"full",status:"running"}}))).toBeNull();

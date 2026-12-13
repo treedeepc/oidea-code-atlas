@@ -71,32 +71,18 @@ fn valid_task(task: &AnalysisTask) -> bool {
         && task.result.as_ref().is_none_or(|result| {
             result.completed <= result.attempted
                 && result.attempted <= result.total
-                && result.total <= 50_000
+                && result.total <= MAX_ANALYSIS_FILES
         })
 }
 
 pub(super) fn load_task(files: &HostFiles<'_>, project_id: &str) -> Result<Option<AnalysisTask>> {
-    let Some(raw) = files.read(TASK_PATH)? else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    if raw.len() > MAX_PROGRESS_BYTES {
-        return Err(BridgeError::new(
-            "ANALYSIS_CHECKPOINT",
-            "分析任务记录超过大小限制",
-        ));
-    }
-    let record: TaskRecord = serde_json::from_str(&raw)
-        .map_err(|_| BridgeError::new("ANALYSIS_CHECKPOINT", "分析任务记录格式损坏"))?;
-    if record.project_id != project_id || !valid_task(&record.task) {
-        return Err(BridgeError::new(
-            "ANALYSIS_CHECKPOINT",
-            "分析任务来源或状态无效",
-        ));
-    }
-    Ok(Some(record.task))
+    let record: Option<TaskRecord> = small_record::read(
+        files,
+        TASK_PATH,
+        MAX_PROGRESS_BYTES,
+        |record: &TaskRecord| record.project_id == project_id && valid_task(&record.task),
+    )?;
+    Ok(record.map(|record| record.task))
 }
 
 fn save_task(files: &HostFiles<'_>, project_id: &str, task: &AnalysisTask) -> Result<()> {
@@ -104,16 +90,13 @@ fn save_task(files: &HostFiles<'_>, project_id: &str, task: &AnalysisTask) -> Re
         project_id: project_id.into(),
         task: task.clone(),
     };
-    let raw = serde_json::to_string(&record)
-        .map_err(|_| BridgeError::new("ANALYSIS_CHECKPOINT", "无法保存分析任务记录"))?;
-    if raw.len() > MAX_PROGRESS_BYTES || !valid_task(task) {
-        return Err(BridgeError::new(
-            "ANALYSIS_CHECKPOINT",
-            "分析任务记录无效或过大",
-        ));
-    }
-    files.write(TASK_PATH, &raw)?;
-    Ok(())
+    small_record::write(
+        files,
+        TASK_PATH,
+        Some(&record),
+        MAX_PROGRESS_BYTES,
+        |record: &TaskRecord| !record.project_id.is_empty() && valid_task(&record.task),
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,6 +111,8 @@ pub(super) struct AnalysisProgress {
     pub scope: Option<AnalysisSelection>,
     #[serde(default)]
     pub task: Option<AnalysisTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<archive::Checkpoint>,
 }
 
 pub(super) fn config_hash(config: &AnalysisConfig) -> String {
@@ -140,34 +125,22 @@ pub(super) fn config_hash(config: &AnalysisConfig) -> String {
     )
 }
 
+fn valid_progress(progress: &AnalysisProgress) -> bool {
+    !progress.project_id.is_empty()
+        && !progress.config_hash.is_empty()
+        && progress.cursor <= progress.total
+        && (progress.cursor == 0 || !progress.snapshot_id.is_empty())
+        && progress.total <= MAX_ANALYSIS_FILES
+        && progress.task.as_ref().is_none_or(valid_task)
+        && progress.archive.as_ref().is_none_or(|archive| {
+            !archive.run_id.is_empty()
+                && archive.run_id.len() <= 128
+                && (archive.generation == 0 || !archive.snapshot_id.is_empty())
+        })
+}
+
 pub(super) fn load_progress(files: &HostFiles<'_>) -> Result<Option<AnalysisProgress>> {
-    let Some(raw) = files.read(PROGRESS_PATH)? else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    if raw.len() > MAX_PROGRESS_BYTES {
-        return Err(BridgeError::new(
-            "ANALYSIS_CHECKPOINT",
-            "分析恢复记录超出安全大小限制",
-        ));
-    }
-    let progress: AnalysisProgress = serde_json::from_str(&raw)
-        .map_err(|_| BridgeError::new("ANALYSIS_CHECKPOINT", "分析恢复记录格式损坏"))?;
-    if progress.project_id.is_empty()
-        || progress.config_hash.is_empty()
-        || progress.cursor > progress.total
-        || (progress.cursor > 0 && progress.snapshot_id.is_empty())
-        || progress.total > 50_000
-        || progress.task.as_ref().is_some_and(|task| !valid_task(task))
-    {
-        return Err(BridgeError::new(
-            "ANALYSIS_CHECKPOINT",
-            "分析恢复记录的范围或索引无效",
-        ));
-    }
-    Ok(Some(progress))
+    small_record::read(files, PROGRESS_PATH, MAX_PROGRESS_BYTES, valid_progress)
 }
 
 /// 只读取约 4 KiB 的恢复信息，打开目录不会载入庞大的阶段图。
@@ -177,16 +150,47 @@ pub(super) fn resumable_checkpoint(
     project_id: &str,
     config: &AnalysisConfig,
 ) -> Result<Option<AnalysisProgress>> {
-    let Some(progress) = load_progress(files)? else {
+    let Some(mut progress) = load_progress(files)? else {
         return Ok(None);
     };
     if progress.project_id != project_id
         || progress.config_hash != config_hash(config)
         || progress.scope.is_some()
-        || progress.listing_hash.is_empty()
-        || progress.cursor == 0
-        || progress.cursor >= progress.total
-        || !files.project.exists(".atlas/cache/staging.json")?
+    {
+        return Ok(None);
+    }
+    if let Some(checkpoint) = progress.archive.as_ref() {
+        let root = normalize_root(&files.project.root()?);
+        let Some(summary) = AtlasStore::new(files, &root)
+            .archive_summary(&checkpoint.run_id)
+            .map_err(archive::error)?
+        else {
+            return Ok(None);
+        };
+        if summary.project_id != project_id
+            || summary.root != root
+            || summary.config_hash != progress.config_hash
+            || summary.generation < checkpoint.generation
+            || summary.progress.completed < progress.cursor
+        {
+            return Err(BridgeError::new(
+                "ANALYSIS_CHECKPOINT",
+                "归档提交与任务来源不一致",
+            ));
+        }
+        // Immutable manifest is authoritative if a later preview/progress write failed.
+        progress.cursor = summary.progress.completed;
+        progress.total = summary.progress.total;
+        progress.listing_hash = summary.progress.listing_hash.clone();
+        progress.snapshot_id = summary.snapshot_id.clone();
+        progress.archive = Some((&summary).into());
+    } else {
+        return Err(BridgeError::new(
+            "ANALYSIS_CHECKPOINT",
+            "旧版分析断点缺少完整输入账本，请启动一次新的分析；已有缓存与阅读记录仍保留。",
+        ));
+    }
+    if progress.listing_hash.is_empty() || progress.cursor == 0 || progress.cursor >= progress.total
     {
         return Ok(None);
     }
@@ -210,17 +214,13 @@ pub(super) fn resume_notice(task: Option<&AnalysisTask>) -> Option<Value> {
 }
 
 fn save_progress(files: &HostFiles<'_>, progress: Option<&AnalysisProgress>) -> Result<()> {
-    let text = progress
-        .map(|p| serde_json::to_string(p).unwrap_or_default())
-        .unwrap_or_default();
-    if text.len() > MAX_PROGRESS_BYTES {
-        return Err(BridgeError::new(
-            "ANALYSIS_CHECKPOINT",
-            "分析恢复记录超出安全大小限制",
-        ));
-    }
-    files.write(PROGRESS_PATH, &text)?;
-    Ok(())
+    small_record::write(
+        files,
+        PROGRESS_PATH,
+        progress,
+        MAX_PROGRESS_BYTES,
+        valid_progress,
+    )
 }
 
 /// Conservative cross-batch static calls: only fully parsed function bodies and uniquely
@@ -449,6 +449,118 @@ fn compact_full_graph(graph: &mut Graph) -> Result<()> {
     Ok(())
 }
 
+fn source_parse_error(message: &str) -> bool {
+    [
+        "rust-parse:",
+        "cargo-parse:",
+        "script-parse:",
+        "package-parse:",
+        "script-config-parse:",
+        "markup-parse:",
+        "style-parse:",
+        "web-parse:",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
+// A smaller saved quota can also be the effective per-batch limit. Keep those
+// failures distinct from the independent resident safety window.
+fn saved_budget_evidence(
+    config: &AnalysisConfig,
+    evidence: &[BudgetExceeded],
+) -> Vec<BudgetExceeded> {
+    evidence
+        .iter()
+        .filter(|entry| {
+            let saved = match entry.code.as_str() {
+                "maxFiles" => config.max_files,
+                "maxFileBytes" => config.max_file_bytes,
+                "maxTotalBytes" => config.max_total_bytes,
+                "maxNodes" => config.max_nodes,
+                "maxEdges" => config.max_edges,
+                "maxNodeBytes" => config.max_node_bytes,
+                "maxEdgeBytes" => config.max_edge_bytes,
+                "maxGraphBytes" => config.max_graph_bytes,
+                _ => return false,
+            };
+            entry.limit == saved && entry.observed > entry.limit
+        })
+        .cloned()
+        .collect()
+}
+
+fn working_preview(previous: Option<Graph>, part: Graph, progress: &AnalysisProgress) -> Graph {
+    let historical_errors = previous
+        .as_ref()
+        .map(|graph| graph.coverage.errors.clone())
+        .unwrap_or_default();
+    let historical_limits = previous
+        .as_ref()
+        .map(|graph| graph.coverage.limitations.clone())
+        .unwrap_or_default();
+    let fallback = part.clone();
+    let mut graph = add_fragment(
+        previous,
+        part,
+        progress.cursor,
+        progress.total,
+        &progress.listing_hash,
+    )
+    .unwrap_or(fallback);
+    graph.coverage.errors.extend(historical_errors);
+    graph.coverage.errors.sort();
+    graph.coverage.errors.dedup();
+    graph.coverage.errors.truncate(256);
+    graph.coverage.limitations.extend(historical_limits);
+    graph.coverage.limitations.sort();
+    graph.coverage.limitations.dedup();
+    graph
+        .coverage
+        .limitations
+        .retain(|line| !line.starts_with("incremental-source-batches:"));
+    graph.coverage.limitations.push(format!(
+        "incremental-source-batches: 已归档 {} / {} 个发现目标；当前地图只保留有界工作集",
+        progress.cursor, progress.total
+    ));
+    graph.coverage.limitations.truncate(256);
+    // These limits bound the displayed projection, not the committed archive.
+    graph.coverage.budget_exceeded.clear();
+    graph.coverage.files_analyzed = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "file" && !node.external)
+        .filter_map(|node| node.source.as_ref().map(|source| source.path.as_str()))
+        .collect::<BTreeSet<_>>()
+        .len();
+    graph.coverage.truncated = true;
+    graph
+        .coverage
+        .limitations
+        .retain(|line| !line.starts_with("archive-working-set:"));
+    graph.coverage.limitations.push(
+        "archive-working-set: 当前地图是有界工作预览；已提交批次完整保存在分片归档中，文件详情按需加载；cross-batch 跨分片关系未声称完整。".into());
+    graph
+}
+
+fn preserve_archive_diagnostics(
+    graph: &mut Graph,
+    summary: &crate::store::archive::ArchiveSummary,
+) {
+    graph.coverage.errors.extend(summary.errors.iter().cloned());
+    graph.coverage.errors.sort();
+    graph.coverage.errors.dedup();
+    graph.coverage.errors.truncate(256);
+    if summary.error_count > 0 && graph.coverage.errors.is_empty() {
+        graph.coverage.errors.push(format!(
+            "archive-errors: {} source diagnostics are retained in the archive",
+            summary.error_count
+        ));
+    }
+    let _ = analysis::enforce_graph_budget(graph);
+    graph.coverage.budget_exceeded.clear();
+}
+
 fn add_fragment(
     previous: Option<Graph>,
     mut piece: Graph,
@@ -625,39 +737,6 @@ impl ScopeUsage {
             graph_bytes: scope_json_bytes(graph),
         }
     }
-    fn exceeded(self, config: &AnalysisConfig) -> Vec<BudgetExceeded> {
-        [
-            ("maxNodes", config.max_nodes, self.nodes, "nodes"),
-            ("maxEdges", config.max_edges, self.edges, "edges"),
-            (
-                "maxNodeBytes",
-                config.max_node_bytes,
-                self.node_bytes,
-                "bytes",
-            ),
-            (
-                "maxEdgeBytes",
-                config.max_edge_bytes,
-                self.edge_bytes,
-                "bytes",
-            ),
-            (
-                "maxGraphBytes",
-                config.max_graph_bytes,
-                self.graph_bytes,
-                "bytes",
-            ),
-        ]
-        .into_iter()
-        .filter(|(_, limit, observed, _)| observed > limit)
-        .map(|(code, limit, observed, unit)| BudgetExceeded {
-            code: code.into(),
-            limit,
-            observed,
-            unit: unit.into(),
-        })
-        .collect()
-    }
     fn value(self, input: Value, project_id: &str, snapshot_id: &str) -> Value {
         let mut values = input;
         for (key, value) in [
@@ -728,144 +807,6 @@ impl ScopeDeltaBase {
     }
 }
 
-/// 合并先测完整候选；超限时用所有权搬回原前缀，不通过裁剪旧节点/边来容纳后续批次。
-/// 只暂存本批覆盖的重复记录，既不 clone 整图，也不丢失原快照来源。
-fn merge_scope_fragment(
-    previous: Option<Graph>,
-    mut piece: Graph,
-    snapshot_id: &str,
-    completed: usize,
-    total: usize,
-    input_files: usize,
-) -> (Option<Graph>, Option<ScopeUsage>, Vec<BudgetExceeded>) {
-    let mut old = previous;
-    let old_node_ids: BTreeSet<_> = old
-        .as_ref()
-        .map(|g| g.nodes.iter().map(|n| n.id.clone()).collect())
-        .unwrap_or_default();
-    let old_edge_ids: BTreeSet<_> = old
-        .as_ref()
-        .map(|g| g.edges.iter().map(|e| e.id.clone()).collect())
-        .unwrap_or_default();
-    let piece_node_ids: BTreeSet<_> = piece.nodes.iter().map(|n| n.id.clone()).collect();
-    let piece_edge_ids: BTreeSet<_> = piece.edges.iter().map(|e| e.id.clone()).collect();
-    let fresh: BTreeSet<_> = piece_node_ids.difference(&old_node_ids).cloned().collect();
-    let mut replaced_nodes = Vec::new();
-    let mut replaced_edges = Vec::new();
-    if let Some(prefix) = old.as_mut() {
-        for node in std::mem::take(&mut prefix.nodes) {
-            if piece_node_ids.contains(&node.id) {
-                replaced_nodes.push(node);
-            } else {
-                piece.nodes.push(node);
-            }
-        }
-        for edge in std::mem::take(&mut prefix.edges) {
-            if piece_edge_ids.contains(&edge.id) {
-                replaced_edges.push(edge);
-            } else {
-                piece.edges.push(edge);
-            }
-        }
-        let packages: BTreeSet<_> = piece
-            .packages
-            .iter()
-            .map(|package| package.id.clone())
-            .collect();
-        piece.packages.extend(
-            prefix
-                .packages
-                .iter()
-                .filter(|p| !packages.contains(&p.id))
-                .cloned(),
-        );
-        piece.coverage.files_discovered = piece
-            .coverage
-            .files_discovered
-            .max(prefix.coverage.files_discovered);
-        piece
-            .coverage
-            .errors
-            .extend(prefix.coverage.errors.iter().cloned());
-        piece
-            .coverage
-            .limitations
-            .extend(prefix.coverage.limitations.iter().cloned());
-    }
-    piece.project.language = language::project_language(
-        piece
-            .nodes
-            .iter()
-            .filter_map(|node| node.source.as_ref())
-            .map(|source| source.path.as_str()),
-    )
-    .into();
-    // 全局覆盖与实际输入预算共用已提交 ledger；源码目标进度另存于任务 result。
-    // Cargo.toml / Cargo.lock 即使不产生 file 节点，也是真实读取并参与解析的输入。
-    piece.coverage.files_analyzed = input_files;
-    piece.coverage.truncated = true;
-    piece
-        .coverage
-        .limitations
-        .retain(|line| !line.starts_with("directory-source-batches:"));
-    piece.coverage.limitations.push(format!(
-        "directory-source-batches: retained {completed}/{total} selected source files; only the explicitly selected directory and necessary ancestor context were read; cross-batch relations remain conservative candidates"
-    ));
-    piece.coverage.errors.sort();
-    piece.coverage.errors.dedup();
-    piece.coverage.limitations.sort();
-    piece.coverage.limitations.dedup();
-    piece.nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    piece.edges.sort_by(|a, b| a.id.cmp(&b.id));
-    piece.packages.sort_by(|a, b| a.id.cmp(&b.id));
-    stitch_cross_batch_calls(&mut piece, &fresh);
-    piece.snapshot_id = snapshot_id.into();
-    for node in &mut piece.nodes {
-        if let Some(source) = &mut node.source {
-            source.snapshot_id.clone_from(&piece.snapshot_id);
-        }
-    }
-    for edge in &mut piece.edges {
-        if let Some(source) = &mut edge.source {
-            source.snapshot_id.clone_from(&piece.snapshot_id);
-        }
-    }
-    let usage = ScopeUsage::measure(&piece);
-    let exceeded = usage.exceeded(&piece.config);
-    if exceeded.is_empty() {
-        return (Some(piece), Some(usage), Vec::new());
-    }
-    if let Some(mut prefix) = old {
-        prefix.nodes = piece
-            .nodes
-            .into_iter()
-            .filter(|node| old_node_ids.contains(&node.id) && !piece_node_ids.contains(&node.id))
-            .collect();
-        prefix.nodes.extend(replaced_nodes);
-        prefix.edges = piece
-            .edges
-            .into_iter()
-            .filter(|edge| old_edge_ids.contains(&edge.id) && !piece_edge_ids.contains(&edge.id))
-            .collect();
-        prefix.edges.extend(replaced_edges);
-        prefix.nodes.sort_by(|a, b| a.id.cmp(&b.id));
-        prefix.edges.sort_by(|a, b| a.id.cmp(&b.id));
-        for node in &mut prefix.nodes {
-            if let Some(source) = &mut node.source {
-                source.snapshot_id.clone_from(&prefix.snapshot_id);
-            }
-        }
-        for edge in &mut prefix.edges {
-            if let Some(source) = &mut edge.source {
-                source.snapshot_id.clone_from(&prefix.snapshot_id);
-            }
-        }
-        (Some(prefix), None, exceeded)
-    } else {
-        (None, None, exceeded)
-    }
-}
-
 impl AtlasBridge {
     /// 小回执与进度补丁不复制工作区或已展示的整张图。
     pub(super) fn analysis_ack(&self, session: &Session) -> Value {
@@ -890,6 +831,10 @@ impl AtlasBridge {
                 "resumable":progress.scope.is_none()
             })),
             "analysisUsage":session.demand.analysis_usage.as_ref().filter(|_| session.analysis_mode == "scope"),
+            "analysisArchive":archive::payload(session).map(|mut value| {
+                if let Some(object) = value.as_object_mut() { object.remove("errors"); }
+                value
+            }),
             "analysisCounts":counts.map(|graph| json!({
                 "nodes":graph.nodes.len(),"edges":graph.edges.len(),
                 "filesAnalyzed":graph.coverage.files_analyzed,
@@ -898,7 +843,7 @@ impl AtlasBridge {
         })
     }
 
-    /// 显式继续以前的全量分析。只在此入口读 staging，绝不在 ready 中自动恢复。
+    /// 显式继续以前的归档任务；按小页核验来源，绝不在 ready 中自动恢复。
     pub(super) fn resume_bounded_refresh(
         &mut self,
         session: &mut Session,
@@ -934,122 +879,55 @@ impl AtlasBridge {
                 "当前没有可继续的全项目断点，或分析配置已经变化；请选择重新分析",
             )
         })?;
-        let staging = AtlasStore::new(&files, &session.root)
-            .load_staging_graph()
-            .map_err(|error| BridgeError::new("ANALYSIS_CHECKPOINT", error))?
-            .ok_or_else(|| {
-                BridgeError::new("ANALYSIS_CHECKPOINT", "阶段图缓存已丢失，请重新分析")
-            })?;
-        if staging.project.id != progress.project_id
-            || staging.project.root != session.root
-            || staging.snapshot_id != progress.snapshot_id
-        {
-            return Err(BridgeError::new(
-                "ANALYSIS_CHECKPOINT",
-                "阶段图与已保存游标的项目或快照不匹配，不能继续旧结果",
-            ));
+        if let Some(checkpoint) = progress.archive.as_ref() {
+            let summary = AtlasStore::new(&files, &session.root)
+                .archive_summary(&checkpoint.run_id)
+                .map_err(archive::error)?
+                .ok_or_else(|| BridgeError::new("ANALYSIS_CHECKPOINT", "归档清单已丢失"))?;
+            let task = AnalysisTask {
+                id: stable_id(
+                    "atlas-analysis-task",
+                    &format!("{}:{request_id}", progress.project_id),
+                ),
+                request_id: request_id.into(),
+                status: "running".into(),
+                mode: Some("full".into()),
+                scope: None,
+                reason: None,
+                result: Some(ScopeResult {
+                    completed: progress.cursor,
+                    attempted: progress.cursor,
+                    total: progress.total,
+                    retained_files: summary.progress.retained,
+                    unread: progress.total.saturating_sub(progress.cursor),
+                    budget_exceeded: Vec::new(),
+                }),
+            };
+            progress.task = Some(task.clone());
+            save_progress(&files, Some(&progress))?;
+            save_task(&files, &progress.project_id, &task)?;
+            host::schedule(&analysis_timer(&task.id), 250)?;
+            session.archive = Some(archive::State {
+                summary,
+                limits: (&session.workspace.config.analysis).into(),
+                task_id: task.id.clone(),
+                loaded_for_reading: false,
+                validating: true,
+                validation_cursor: None,
+            });
+            session.analysis_task = Some(task);
+            session.scope_analysis = None;
+            session.analysis_mode = "full".into();
+            session.progress = Some(progress);
+            session.staging_graph = None;
+            session.status = "loading".into();
+            session.dirty = false;
+            return Ok(self.analysis_ack(session));
         }
-        // 崩溃或进程回收期间文件可能变化。只在用户明确续扫时核验已提交前缀的
-        // 文件内容哈希；丢弃旧图会破坏笔记锚点，静默继续会拼接两个不同版本的源码。
-        // 逐个读取+哈希，不把历史源码一并装入 256 MiB 的 Wasm 内存。
-        if staging
-            .coverage
-            .limitations
-            .iter()
-            .any(|line| line.starts_with("configuration-anchor-limit:"))
-        {
-            return Err(BridgeError::new(
-                "ANALYSIS_CHECKPOINT",
-                "阶段图未保留完整配置来源凭据，请重新分析",
-            ));
-        }
-        let open: BTreeSet<_> = host::open_editors()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|editor| relative_path(&session.root, &editor.path))
-            .collect();
-        let mut checked = BTreeMap::<String, (String, bool)>::new();
-        // 配置/包清单同样改变符号身份与依赖解析，恢复时与源码一起逐文件核验。
-        for source in staging
-            .nodes
-            .iter()
-            .filter(|node| !node.external)
-            .filter_map(|node| node.source.as_ref())
-            .chain(staging.edges.iter().filter_map(|edge| edge.source.as_ref()))
-        {
-            if source.project_id != progress.project_id
-                || !source_file(&source.path)
-                || excluded(&source.path, &session.workspace.config.analysis)
-            {
-                return Err(BridgeError::new(
-                    "ANALYSIS_CHECKPOINT",
-                    "阶段图包含不匹配的来源身份或已排除文件，请重新分析",
-                ));
-            }
-            if let Some((hash, unsaved)) = checked.get(&source.path) {
-                if hash != &source.content_hash || *unsaved != source.unsaved {
-                    return Err(BridgeError::new(
-                        "ANALYSIS_CHECKPOINT",
-                        "同一文件的阶段来源哈希不一致，请重新分析",
-                    ));
-                }
-                continue;
-            }
-            let text = project.read_file(&source.path).map_err(|_| {
-                BridgeError::new(
-                    "ANALYSIS_CHECKPOINT",
-                    "之前分析过的文件已无法读取，请重新分析",
-                )
-            })?;
-            let unsaved = open.contains(&source.path)
-                && project.read_bytes(&source.path).map_or(true, |bytes| {
-                    String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}') != text
-                });
-            if text.len() > session.workspace.config.analysis.max_file_bytes
-                || content_hash(&text) != source.content_hash
-                || unsaved != source.unsaved
-            {
-                return Err(BridgeError::new(
-                    "ANALYSIS_CHECKPOINT",
-                    "已读取源码在暂停期间发生变化，不能把旧结果并入新批次；请选择重新分析",
-                ));
-            }
-            checked.insert(
-                source.path.clone(),
-                (source.content_hash.clone(), source.unsaved),
-            );
-        }
-        let task = AnalysisTask {
-            id: stable_id(
-                "atlas-analysis-task",
-                &format!("{}:{request_id}", progress.project_id),
-            ),
-            request_id: request_id.into(),
-            status: "running".into(),
-            mode: Some("full".into()),
-            scope: None,
-            reason: None,
-            result: Some(ScopeResult {
-                completed: progress.cursor,
-                attempted: progress.cursor,
-                total: progress.total,
-                retained_files: staging.coverage.files_analyzed,
-                unread: progress.total.saturating_sub(progress.cursor),
-                budget_exceeded: vec![],
-            }),
-        };
-        progress.task = Some(task.clone());
-        save_progress(&files, Some(&progress))?;
-        save_task(&files, &progress.project_id, &task)?;
-        host::schedule(&analysis_timer(&task.id), 250)?;
-        session.analysis_task = Some(task);
-        session.scope_analysis = None;
-        session.analysis_mode = "full".into();
-        session.progress = Some(progress);
-        session.staging_graph = Some(staging);
-        session.status = "loading".into();
-        session.dirty = false;
-        Ok(self.analysis_ack(session))
+        Err(BridgeError::new(
+            "ANALYSIS_CHECKPOINT",
+            "旧版分析断点缺少完整输入账本，请启动一次新的分析；已有缓存与阅读记录仍保留。",
+        ))
     }
 
     /// 全量任务只由显式请求开始；所有项目先小回执，再由定时器解析首批。
@@ -1099,12 +977,18 @@ impl AtlasBridge {
             total: 0,
             scope: None,
             task: Some(task.clone()),
+            archive: Some(archive::Checkpoint {
+                run_id: task.id.clone(),
+                generation: 0,
+                snapshot_id: String::new(),
+            }),
         };
         let files = HostFiles { project };
         save_progress(&files, Some(&progress))?;
         save_task(&files, &progress.project_id, &task)?;
         // 任务 ID 隔离迟到定时器；旧任务的事件不能推进新任务。
         host::schedule(&analysis_timer(&task.id), 250)?;
+        session.archive = None;
         session.analysis_task = Some(task);
         session.scope_analysis = None;
         session.analysis_mode = "full".into();
@@ -1258,6 +1142,93 @@ impl AtlasBridge {
         Ok(())
     }
 
+    fn stop_full_limit(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+        reason: &str,
+        exceeded: Vec<BudgetExceeded>,
+        message: &str,
+    ) -> Result<()> {
+        if let Some(task) = session.analysis_task.as_mut() {
+            host::cancel_schedule(&analysis_timer(&task.id));
+            task.status = "cancelled".into();
+            task.reason = Some(reason.into());
+            if let Some(result) = task.result.as_mut() {
+                result.budget_exceeded = exceeded;
+            }
+            if let Err(error) = save_task(
+                &HostFiles { project },
+                &session.workspace.config.project_id,
+                task,
+            ) {
+                session
+                    .warnings
+                    .push(format!("任务终态暂未保存：{}", error.message));
+            }
+        }
+        session.progress = None;
+        session.staging_graph = None;
+        session.status = "paused".into();
+        session.warnings.push(message.into());
+        let mut update = self.analysis_ack(session);
+        update["message"] = json!(message);
+        self.post(None, "analysis-progress", update)?;
+        Ok(())
+    }
+
+    fn advance_archive_validation(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+    ) -> Result<bool> {
+        let Some(active) = session
+            .archive
+            .as_ref()
+            .filter(|archive| archive.validating)
+        else {
+            return Ok(false);
+        };
+        let files = HostFiles { project };
+        let page = AtlasStore::new(&files, &session.root)
+            .archive_inputs(
+                &active.summary.run_id,
+                active.validation_cursor.as_deref(),
+                BATCH_FILES,
+            )
+            .map_err(archive::error)?;
+        if let Some(page) = page.as_ref() {
+            if page.generation != active.summary.generation {
+                return Err(BridgeError::new(
+                    "ANALYSIS_CHECKPOINT",
+                    "归档核验期间提交代际发生变化",
+                ));
+            }
+            archive::verify_inputs(
+                project,
+                &session.root,
+                &session.workspace.config.analysis,
+                &page.inputs,
+            )?;
+        }
+        let active = session.archive.as_mut().expect("checked archive");
+        active.validation_cursor = page.and_then(|page| page.next_cursor);
+        active.validating = active.validation_cursor.is_some();
+        let validating = active.validating;
+        let mut update = self.analysis_ack(session);
+        update["message"] = json!(if validating {
+            "正在逐页核验已保存源码，未加载整张归档图。"
+        } else {
+            "已保存输入核验完成，将从已提交批次继续。"
+        });
+        self.post(None, "analysis-progress", update)?;
+        host::schedule(
+            &analysis_timer(&session.analysis_task.as_ref().expect("active task").id),
+            250,
+        )?;
+        Ok(true)
+    }
+
     pub(super) fn advance_bounded_refresh(
         &mut self,
         session: &mut Session,
@@ -1290,119 +1261,271 @@ impl AtlasBridge {
                 "分析配置已变化，不能继续旧任务",
             ));
         }
-        let task = host::begin_task("Atlas：分析项目源码", true);
-        let (input, warnings, discovered, page) = collect_project(
-            project,
-            &session.root,
-            &session.workspace.config,
-            &task,
-            progress.scope.as_ref(),
-            Some((progress.cursor, BATCH_FILES)),
-        )?;
-        if !progress.listing_hash.is_empty() && progress.listing_hash != page.signature {
-            return Err(BridgeError::new(
-                "ANALYSIS_CHECKPOINT",
-                "源码文件列表已变化；原阶段成果保留，请重新分析",
-            ));
+        if self.advance_archive_validation(session, project)? {
+            return Ok(());
         }
-        if page.total == 0 || progress.cursor >= page.total {
-            return Err(BridgeError::new(
-                "ANALYSIS_EMPTY",
-                "本次扫描没有可分析的源码文件",
-            ));
-        }
-        progress.listing_hash = page.signature;
-        progress.total = page.total;
-        let part = match progress.scope.as_ref() {
-            Some(scope) if scope.is_file() && progress.cursor == 0 => {
-                analysis::analyze_file(&input, &scope.path)
+        let task = host::begin_task("Atlas：分批归档项目源码", true);
+        let mut requested = BATCH_FILES;
+        let (part, warnings, page, archived) = loop {
+            let (input, warnings, discovered, page) = collect_project(
+                project,
+                &session.root,
+                &session.workspace.config,
+                &task,
+                progress.scope.as_ref(),
+                Some((progress.cursor, requested)),
+            )?;
+            if !progress.listing_hash.is_empty() && progress.listing_hash != page.signature {
+                return Err(BridgeError::new(
+                    "ANALYSIS_CHECKPOINT",
+                    "源码文件列表已变化；已提交归档保留，请重新分析",
+                ));
             }
-            Some(scope) if !scope.is_file() => analysis::analyze_directory(&input, &scope.path),
-            _ => analysis::analyze(&input),
+            if page.total == 0
+                || progress.cursor >= page.total
+                || page.next_cursor <= progress.cursor
+            {
+                return Err(BridgeError::new(
+                    "ANALYSIS_EMPTY",
+                    "本次扫描没有可分析的源码文件",
+                ));
+            }
+            let selected_count = page.targets.len();
+            let analyzed = analysis::analyze(&input);
+            proc_macro2::extra::invalidate_current_thread_spans();
+            let mut part = match analyzed {
+                Ok(graph) => graph,
+                Err(error)
+                    if selected_count > 1
+                        && (error.contains("budget") || error.contains("limit")) =>
+                {
+                    requested = selected_count.div_ceil(2);
+                    continue;
+                }
+                Err(error) => {
+                    let evidence = budget_evidence(std::slice::from_ref(&error));
+                    let saved =
+                        saved_budget_evidence(&session.workspace.config.analysis, &evidence);
+                    let user_limited = !saved.is_empty();
+                    return self.stop_full_limit(
+                        session,
+                        project,
+                        if user_limited {
+                            "budget-limit"
+                        } else {
+                            "working-set-limit"
+                        },
+                        if user_limited { saved } else { evidence },
+                        &format!("单个目标未完整分析，本批未提交且此前归档保留：{error}"),
+                    );
+                }
+            };
+            part.coverage.files_discovered = part.coverage.files_discovered.max(discovered);
+            apply_budget_evidence(&mut part.coverage, &warnings);
+            let input_limits: Vec<_> = budget_evidence(&warnings)
+                .into_iter()
+                .filter(|entry| entry.code != "maxFiles")
+                .collect();
+            let working_limited = warnings
+                .iter()
+                .any(|line| line.contains("batchMaxTotalBytes"))
+                || part.coverage.budget_exceeded.iter().any(|entry| {
+                    matches!(
+                        entry.code.as_str(),
+                        "maxNodes"
+                            | "maxEdges"
+                            | "maxNodeBytes"
+                            | "maxEdgeBytes"
+                            | "maxGraphBytes"
+                            | "maxTotalBytes"
+                    )
+                })
+                || part
+                    .coverage
+                    .limitations
+                    .iter()
+                    .any(|line| line.starts_with("pending-relation-byte-limit:"));
+            let retained: BTreeSet<_> = part
+                .nodes
+                .iter()
+                .filter(|node| node.kind == "file" && !node.external)
+                .filter_map(|node| node.source.as_ref().map(|source| source.path.as_str()))
+                .collect();
+            let has_parse_error = part
+                .coverage
+                .errors
+                .iter()
+                .any(|line| source_parse_error(line));
+            let retained_count = page
+                .targets
+                .iter()
+                .filter(|path| retained.contains(path.as_str()))
+                .count();
+            let missing = !has_parse_error && retained_count != page.targets.len();
+            if working_limited || !input_limits.is_empty() || missing {
+                if selected_count > 1 {
+                    requested = selected_count.div_ceil(2);
+                    continue;
+                }
+                if !input_limits.is_empty() {
+                    return self.stop_full_limit(
+                        session,
+                        project,
+                        "budget-limit",
+                        input_limits,
+                        "单个目标达到已保存的输入预算；此前已提交结果保留，未继续读取后续文件。",
+                    );
+                }
+                let saved = saved_budget_evidence(
+                    &session.workspace.config.analysis,
+                    &part.coverage.budget_exceeded,
+                );
+                if !saved.is_empty() {
+                    return self.stop_full_limit(
+                        session,
+                        project,
+                        "budget-limit",
+                        saved,
+                        "单个目标达到已保存的图预算，本批未提交；此前已归档结果仍可读取。",
+                    );
+                }
+                return self.stop_full_limit(session, project, "working-set-limit", part.coverage.budget_exceeded.clone(),
+                    "单个目标或其必要上下文超过本批工作集，累计归档容量尚未用尽；此前结果保留，可读取较小范围。");
+            }
+            let archive_progress = crate::store::archive::ArchiveProgress {
+                completed: page.next_cursor,
+                total: page.total,
+                listing_hash: page.signature.clone(),
+                retained: session
+                    .archive
+                    .as_ref()
+                    .filter(|archive| {
+                        session
+                            .analysis_task
+                            .as_ref()
+                            .is_some_and(|task| task.id == archive.task_id)
+                    })
+                    .map_or(0, |archive| archive.summary.progress.retained)
+                    + retained_count,
+                discovery_limited: warnings.iter().any(|line| truncation_warning(line)),
+            };
+            let archived = match archive::append(session, project, &input, &part, archive_progress)
+            {
+                Ok(archive) => archive,
+                Err(error) if error.code == "ARCHIVE_BUDGET" && selected_count > 1 => {
+                    requested = selected_count.div_ceil(2);
+                    continue;
+                }
+                Err(error) if error.code == "ARCHIVE_BUDGET" => {
+                    return self.stop_full_limit(
+                        session,
+                        project,
+                        "budget-limit",
+                        error.budget_exceeded,
+                        &error.message,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
+            break (part, warnings, page, archived);
         };
-        proc_macro2::extra::invalidate_current_thread_spans();
-        let mut part = part.map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
-        part.coverage.files_discovered = part.coverage.files_discovered.max(discovered);
-        apply_budget_evidence(&mut part.coverage, &warnings);
-        // 只发送本批已形成真实文件锚点的路径（几百字节），不传输累计图副本。
-        // 前端可立即将对应节点标记为“本批已解析·关系待整合”，不冒充已交付的源码图。
-        let staged_paths: Vec<String> = part
-            .nodes
-            .iter()
-            .filter(|node| node.kind == "file" && !node.external)
-            .filter_map(|node| node.source.as_ref().map(|source| source.path.clone()))
-            .collect();
-        let next_cursor = (progress.cursor + BATCH_FILES).min(page.total);
-        let previous = if progress.cursor == 0 {
+        // Archive manifest is the commit point. Later preview/checkpoint writes cannot roll it back.
+        progress.cursor = page.next_cursor;
+        progress.total = page.total;
+        progress.listing_hash = page.signature;
+        progress
+            .snapshot_id
+            .clone_from(&archived.summary.snapshot_id);
+        progress.archive = Some((&archived.summary).into());
+        session.archive = Some(archived);
+        session.warnings = warnings;
+        let initial_preview = session.graph.is_none();
+        let mut graph = working_preview(session.staging_graph.take(), part, &progress);
+        preserve_archive_diagnostics(
+            &mut graph,
+            &session.archive.as_ref().expect("committed archive").summary,
+        );
+        let complete = progress.cursor == progress.total;
+        if let Some(active) = session.analysis_task.as_mut() {
+            active.result = Some(ScopeResult {
+                completed: progress.cursor,
+                attempted: progress.cursor,
+                total: progress.total,
+                retained_files: session
+                    .archive
+                    .as_ref()
+                    .map_or(0, |archive| archive.summary.progress.retained),
+                unread: progress.total.saturating_sub(progress.cursor),
+                budget_exceeded: Vec::new(),
+            });
+            if complete {
+                active.status = "completed".into();
+            }
+            progress.task = Some(active.clone());
+        }
+        session.progress = if complete {
             None
         } else {
-            session.staging_graph.take()
+            Some(progress.clone())
         };
-        let graph = add_fragment(
-            previous,
-            part,
-            next_cursor,
-            page.total,
-            &progress.listing_hash,
-        )?;
-        progress.cursor = next_cursor;
-        progress.snapshot_id.clone_from(&graph.snapshot_id);
-        if let Some(task) = &mut session.analysis_task {
-            task.result = Some(ScopeResult {
-                completed: next_cursor,
-                attempted: next_cursor,
-                total: page.total,
-                retained_files: graph.coverage.files_analyzed,
-                unread: page.total.saturating_sub(next_cursor),
-                budget_exceeded: vec![],
-            });
-            progress.task = Some(task.clone());
-        }
-        let files = HostFiles { project };
-        let storage = AtlasStore::new(&files, &session.root);
-        let complete = next_cursor == page.total;
-        let first_preview = !complete && session.graph.is_none();
         if complete {
-            storage.cache_graph(&graph)?;
-            save_progress(&files, None)?;
-            let mut finished = session.analysis_task.as_ref().expect("active task").clone();
-            finished.status = "completed".into();
-            save_task(&files, &session.workspace.config.project_id, &finished)?;
-            session.analysis_task = Some(finished);
-            session.graph = Some(graph);
+            session.graph = Some(demand::attach_catalog(graph, session));
             session.staging_graph = None;
-            session.progress = None;
         } else {
-            storage.cache_staging_graph(&graph)?;
-            save_progress(&files, Some(&progress))?;
-            if let Some(task) = &session.analysis_task {
-                save_task(&files, &session.workspace.config.project_id, task)?;
-            }
-            if first_preview {
-                // 仅首次无图保留一个小批预览；其后阶段图以所有权移动，避免每批克隆整图。
+            if session.graph.is_none() {
                 session.graph = Some(graph.clone());
             }
             session.staging_graph = Some(graph);
-            session.progress = Some(progress);
         }
         session.dirty = false;
-        session.warnings = warnings;
         session.status = if complete { "partial" } else { "loading" }.into();
-        task.report(
-            next_cursor as u32,
-            Some(page.total as u32),
-            Some("分析已保存"),
-        );
+        let files = HostFiles { project };
+        let storage = AtlasStore::new(&files, &session.root);
+        let pointer_saved = match archive::save_current(
+            project,
+            session.archive.as_ref().expect("committed archive"),
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                session
+                    .warnings
+                    .push(format!("归档已提交，当前索引待同步：{}", error.message));
+                false
+            }
+        };
+        let cached = if complete {
+            storage.cache_graph(session.graph.as_ref().expect("working graph"))
+        } else {
+            storage.cache_staging_graph(session.staging_graph.as_ref().expect("working staging"))
+        };
+        if let Err(error) = cached {
+            session
+                .warnings
+                .push(format!("归档已提交，工作预览缓存未保存：{error}"));
+        }
+        if let Err(error) =
+            save_progress(&files, (!complete || !pointer_saved).then_some(&progress))
+        {
+            session
+                .warnings
+                .push(format!("归档已提交，进度记录待同步：{}", error.message));
+        }
+        if let Some(active) = session.analysis_task.as_ref()
+            && let Err(error) = save_task(&files, &session.workspace.config.project_id, active)
+        {
+            session
+                .warnings
+                .push(format!("归档已提交，任务记录待同步：{}", error.message));
+        }
         if complete {
-            // 完成任务与最终图同时交付，避免先显示完成却仍停留在旧图。
             self.post(None, "state", self.state(session))?;
         } else {
             let mut update = self.analysis_ack(session);
-            update["analyzedPaths"] = json!(staged_paths);
-            if first_preview {
-                update["graph"] = serde_json::to_value(&session.graph)
-                    .map_err(|error| BridgeError::new("ANALYSIS_ERROR", error.to_string()))?;
+            update["stagedPaths"] = json!(page.targets);
+            if initial_preview {
+                update["graph"] = json!(session.graph);
             }
+            update["warnings"] = json!(session.warnings);
             self.post(None, "analysis-progress", update)?;
             host::schedule(
                 &analysis_timer(&session.analysis_task.as_ref().expect("active task").id),
@@ -1411,10 +1534,7 @@ impl AtlasBridge {
         }
         Ok(())
     }
-}
 
-impl AtlasBridge {
-    /// 一次明确目录授权创建任务；目录清单与源码读取全部留到下一次有界 timer。
     pub(super) fn begin_bounded_scope(
         &mut self,
         session: &mut Session,
@@ -1519,6 +1639,11 @@ impl AtlasBridge {
             total: 0,
             scope: Some(selection),
             task: Some(task.clone()),
+            archive: Some(archive::Checkpoint {
+                run_id: task.id.clone(),
+                generation: 0,
+                snapshot_id: String::new(),
+            }),
         };
         let files = HostFiles { project };
         if progress
@@ -1536,6 +1661,7 @@ impl AtlasBridge {
         save_progress(&files, Some(&progress))?;
         save_task(&files, &progress.project_id, &task)?;
         host::schedule(&analysis_timer(&task.id), 250)?;
+        session.archive = None;
         session.analysis_task = Some(task);
         session.progress = Some(progress);
         session.scope_analysis = None;
@@ -1601,10 +1727,25 @@ impl AtlasBridge {
                 .warnings
                 .push(format!("目录结果缓存未保存：{error}"));
         }
-        if let Err(error) = save_progress(&files, None) {
-            session
-                .warnings
-                .push(format!("目录任务状态未保存：{}", error.message));
+        // Keep a run lookup checkpoint until the current pointer is durably recoverable.
+        // A completed archive is still readable even when the last pointer write failed.
+        let pointer_saved = session
+            .archive
+            .as_ref()
+            .map(|archive| archive::save_current(project, archive))
+            .transpose();
+        match pointer_saved {
+            Ok(_) => {
+                if let Err(error) = save_progress(&files, None) {
+                    session
+                        .warnings
+                        .push(format!("目录任务状态未保存：{}", error.message));
+                }
+            }
+            Err(error) => session.warnings.push(format!(
+                "归档已提交，保留恢复记录等待当前索引同步：{}",
+                error.message
+            )),
         }
         if let Err(error) = save_task(
             &files,
@@ -1688,197 +1829,266 @@ impl AtlasBridge {
                 known,
             )?);
         }
-        let task = host::begin_task("Atlas：分析所选目录", true);
-        let batch = session
-            .scope_analysis
-            .as_ref()
-            .expect("scope run")
-            .next_batch(project, &task)?;
-        progress.total = batch.total;
-        progress.listing_hash.clone_from(&batch.listing_hash);
-        if let Some(result) = session
-            .analysis_task
-            .as_mut()
-            .and_then(|task| task.result.as_mut())
-        {
-            result.total = batch.total;
-            result.attempted = batch.attempted;
-            result.unread = result.total.saturating_sub(result.completed);
-        }
-        session.progress = Some(progress.clone());
-        session.warnings = batch.warnings.clone();
-        if !batch.budget_exceeded.is_empty() {
-            return self.stop_scope_budget(session, project, batch.budget_exceeded.clone());
-        }
-        if batch.total == 0 {
-            return self.finish_bounded_scope(
-                session,
-                project,
-                "completed",
-                Some("empty-directory"),
-                Some("所选目录没有符合当前配置的源码文件。"),
-            );
-        }
-        if batch.targets.is_empty() {
-            return Err(BridgeError::new(
-                "SOURCE_UNAVAILABLE",
-                "本批没有可读取的目录目标，已保留此前结果",
-            ));
-        }
-        let mut next_run = session.scope_analysis.as_ref().expect("scope run").clone();
-        next_run.commit(&batch)?;
-        let input_usage = next_run.input_usage();
-        let input_files = input_usage
-            .get("maxFiles")
-            .and_then(Value::as_u64)
-            .and_then(|count| usize::try_from(count).ok())
-            .ok_or_else(|| {
-                BridgeError::new("ANALYSIS_CHECKPOINT", "目录输入账本缺少有效文件计数")
-            })?;
-        let part = analysis::analyze_demand_directory(&batch.input, &selection.path);
-        proc_macro2::extra::invalidate_current_thread_spans();
-        let part = part.map_err(|error| BridgeError::new("ANALYSIS_ERROR", error))?;
-        if task.is_cancelled() {
-            return Err(Error::Cancelled.into());
-        }
-        let parse_errors: Vec<_> = part
-            .coverage
-            .errors
-            .iter()
-            .filter(|message| {
-                message.starts_with("rust-parse:")
-                    || message.starts_with("cargo-parse:")
-                    || message.starts_with("script-parse:")
-                    || message.starts_with("package-parse:")
-                    || message.starts_with("script-config-parse:")
-                    || message.starts_with("markup-parse:")
-                    || message.starts_with("style-parse:")
-                    || message.starts_with("web-parse:")
-            })
-            .take(3)
-            .cloned()
-            .collect();
-        if !parse_errors.is_empty() {
-            return Err(BridgeError::new(
-                "ANALYSIS_ERROR",
-                format!(
-                    "本批源码解析失败，未纳入目录累计结果：{}",
-                    parse_errors.join("；")
-                ),
-            ));
-        }
-        if !part.coverage.budget_exceeded.is_empty() {
-            return self.stop_scope_budget(session, project, part.coverage.budget_exceeded.clone());
-        }
-        if part
-            .coverage
-            .limitations
-            .iter()
-            .any(|line| line.starts_with("pending-relation-byte-limit:"))
-        {
-            return self.finish_bounded_scope(session, project, "cancelled", Some("relation-buffer-limit"), Some(
-                "本批静态关系候选缓冲达到上限；已保留此前累计结果，本批未纳入，后续文件未继续读取。可选择更小的目录范围。"
-            ));
-        }
-        let retained_targets: BTreeSet<_> = part
-            .nodes
-            .iter()
-            .filter(|node| node.kind == "file" && !node.external)
-            .filter_map(|node| node.source.as_ref().map(|source| source.path.as_str()))
-            .collect();
-        if batch
-            .targets
-            .iter()
-            .any(|path| !retained_targets.contains(path.as_str()))
-        {
-            return Err(BridgeError::new(
-                "ANALYSIS_INCOMPLETE",
-                "本批未完整保留所选文件，已停止且保留此前前缀",
-            ));
-        }
+        let task = host::begin_task("Atlas：分批归档所选目录", true);
+        let mut requested = scope::SCOPE_BATCH_FILES;
         let old_completed = session
             .analysis_task
             .as_ref()
             .and_then(|task| task.result.as_ref())
             .map_or(0, |result| result.completed);
-        let completed = old_completed + batch.targets.len();
+        let (_batch, part, next_run, archived) = loop {
+            let batch = match session
+                .scope_analysis
+                .as_ref()
+                .expect("scope run")
+                .next_batch_bounded(project, &task, requested)
+            {
+                Ok(batch) => batch,
+                Err(error) if error.code == "WORKING_SET_LIMIT" => {
+                    return self.finish_bounded_scope(
+                        session,
+                        project,
+                        "cancelled",
+                        Some("working-set-limit"),
+                        Some(&error.message),
+                    );
+                }
+                Err(error) => return Err(error),
+            };
+            progress.total = batch.total;
+            progress.listing_hash.clone_from(&batch.listing_hash);
+            if let Some(result) = session
+                .analysis_task
+                .as_mut()
+                .and_then(|task| task.result.as_mut())
+            {
+                result.total = batch.total;
+                result.attempted = batch.attempted;
+                result.unread = result.total.saturating_sub(result.completed);
+            }
+            session.progress = Some(progress.clone());
+            session.warnings = batch.warnings.clone();
+            if !batch.budget_exceeded.is_empty() {
+                if requested > 1 {
+                    requested = requested.div_ceil(2);
+                    continue;
+                }
+                if batch
+                    .budget_exceeded
+                    .iter()
+                    .any(|entry| entry.code == "batchMaxTotalBytes")
+                {
+                    return self.finish_bounded_scope(session, project, "cancelled", Some("working-set-limit"),
+                        Some("单个目标及其上下文超过本批工作集；累计归档容量尚未用尽，已提交结果仍可读取。"));
+                }
+                return self.stop_scope_budget(session, project, batch.budget_exceeded.clone());
+            }
+            if batch.targets.is_empty() {
+                return Err(BridgeError::new(
+                    "SOURCE_UNAVAILABLE",
+                    "本批没有可读取的目录目标，已保留此前结果",
+                ));
+            }
+            let analyzed = analysis::analyze_demand_directory(&batch.input, &selection.path);
+            proc_macro2::extra::invalidate_current_thread_spans();
+            let part = match analyzed {
+                Ok(graph) => graph,
+                Err(error)
+                    if batch.targets.len() > 1
+                        && (error.contains("budget") || error.contains("limit")) =>
+                {
+                    requested = batch.targets.len().div_ceil(2);
+                    continue;
+                }
+                Err(error) => {
+                    let evidence = budget_evidence(std::slice::from_ref(&error));
+                    let saved =
+                        saved_budget_evidence(&session.workspace.config.analysis, &evidence);
+                    if !saved.is_empty() {
+                        return self.stop_scope_budget(session, project, saved);
+                    }
+                    if !evidence.is_empty() {
+                        if let Some(result) = session
+                            .analysis_task
+                            .as_mut()
+                            .and_then(|task| task.result.as_mut())
+                        {
+                            result.budget_exceeded = evidence;
+                        }
+                        return self.finish_bounded_scope(
+                            session,
+                            project,
+                            "cancelled",
+                            Some("working-set-limit"),
+                            Some(&error),
+                        );
+                    }
+                    return Err(BridgeError::new("ANALYSIS_ERROR", error));
+                }
+            };
+            if task.is_cancelled() {
+                return Err(Error::Cancelled.into());
+            }
+            let output_limited = !part.coverage.budget_exceeded.is_empty()
+                || part
+                    .coverage
+                    .limitations
+                    .iter()
+                    .any(|line| line.starts_with("pending-relation-byte-limit:"));
+            let retained: BTreeSet<_> = part
+                .nodes
+                .iter()
+                .filter(|node| node.kind == "file" && !node.external)
+                .filter_map(|node| node.source.as_ref().map(|source| source.path.as_str()))
+                .collect();
+            let missing = batch
+                .targets
+                .iter()
+                .any(|path| !retained.contains(path.as_str()));
+            let has_parse_error = part
+                .coverage
+                .errors
+                .iter()
+                .any(|line| source_parse_error(line));
+            if output_limited || (!has_parse_error && missing) {
+                if batch.targets.len() > 1 {
+                    requested = batch.targets.len().div_ceil(2);
+                    continue;
+                }
+                let saved = saved_budget_evidence(
+                    &session.workspace.config.analysis,
+                    &part.coverage.budget_exceeded,
+                );
+                if !saved.is_empty() {
+                    return self.stop_scope_budget(session, project, saved);
+                }
+                if let Some(result) = session
+                    .analysis_task
+                    .as_mut()
+                    .and_then(|task| task.result.as_mut())
+                {
+                    result.budget_exceeded = part.coverage.budget_exceeded.clone();
+                }
+                return self.finish_bounded_scope(
+                    session,
+                    project,
+                    "cancelled",
+                    Some("working-set-limit"),
+                    Some(
+                        "单个目标超过本批图工作集，当前批次未提交；已提交分片与累计容量保持可用。",
+                    ),
+                );
+            }
+            if let Some(error) = part
+                .coverage
+                .errors
+                .iter()
+                .find(|line| source_parse_error(line))
+            {
+                if batch.targets.len() > 1 {
+                    requested = batch.targets.len().div_ceil(2);
+                    continue;
+                }
+                return Err(BridgeError::new(
+                    "ANALYSIS_ERROR",
+                    format!("本批源码解析失败，未纳入目录累计结果：{error}"),
+                ));
+            }
+            let mut next_run = session.scope_analysis.as_ref().expect("scope run").clone();
+            next_run.commit(&batch)?;
+            let completed = old_completed + batch.targets.len();
+            let archive_progress = crate::store::archive::ArchiveProgress {
+                completed,
+                retained: completed,
+                total: batch.total,
+                listing_hash: batch.listing_hash.clone(),
+                discovery_limited: next_run.listing_truncated,
+            };
+            let archived =
+                match archive::append(session, project, &batch.input, &part, archive_progress) {
+                    Ok(archive) => archive,
+                    Err(error) if error.code == "ARCHIVE_BUDGET" && batch.targets.len() > 1 => {
+                        requested = batch.targets.len().div_ceil(2);
+                        continue;
+                    }
+                    Err(error) if error.code == "ARCHIVE_BUDGET" => {
+                        return self.stop_scope_budget(session, project, error.budget_exceeded);
+                    }
+                    Err(error) => return Err(error),
+                };
+            break (batch, part, next_run, archived);
+        };
+        let completed = archived.summary.progress.completed;
+        progress.cursor = next_run.cursor;
+        progress.total = next_run.total;
+        progress
+            .snapshot_id
+            .clone_from(&archived.summary.snapshot_id);
+        progress.archive = Some((&archived.summary).into());
         let base = ScopeDeltaBase::from_graph(session.graph.as_ref());
         let touched_nodes = part.nodes.iter().map(|node| node.id.clone()).collect();
         let touched_edges = part.edges.iter().map(|edge| edge.id.clone()).collect();
-        let old_display = session.graph.take();
-        let previous_known_files: BTreeSet<_> = old_display
-            .as_ref()
-            .into_iter()
-            .flat_map(|graph| &graph.nodes)
-            .filter(|node| node.kind == "file" && !node.external)
-            .filter_map(|node| node.source.as_ref().map(|s| s.path.as_str()))
-            .collect();
-        let cumulative_files = if selection.kind == "layer" {
-            old_display
+        let restored = (old_completed == 0
+            && selection.kind == "layer"
+            && session
+                .graph
                 .as_ref()
-                .map_or(0, |g| g.coverage.files_analyzed)
-                + batch
-                    .targets
-                    .iter()
-                    .filter(|path| !previous_known_files.contains(path.as_str()))
-                    .count()
+                .is_none_or(|graph| graph.nodes.iter().all(|node| node.source.is_none())))
+        .then(|| demand::reusable_cache(project, session))
+        .flatten();
+        let old_display = restored.or_else(|| session.graph.take());
+        let previous = if old_completed == 0 && selection.kind != "layer" {
+            None
         } else {
-            input_files
+            old_display.map(demand::detach_catalog)
         };
-        let (previous, fallback) = if old_completed == 0 && selection.kind != "layer" {
-            (None, old_display)
-        } else {
-            (old_display.map(demand::detach_catalog), None)
-        };
-        let (merged, usage, exceeded) = merge_scope_fragment(
-            previous,
-            part,
-            &batch.aggregate_snapshot_id,
-            completed,
-            batch.total,
-            cumulative_files,
-        );
-        if !exceeded.is_empty() {
-            session.graph = merged
-                .map(|graph| demand::attach_catalog(graph, session))
-                .or(fallback);
-            return self.stop_scope_budget(session, project, exceeded);
-        }
-        drop(fallback);
-        let core = merged.expect("accepted scope graph");
-        let usage = usage.expect("accepted scope graph bytes");
+        let mut core = working_preview(previous, part, &progress);
+        preserve_archive_diagnostics(&mut core, &archived.summary);
+        let usage = ScopeUsage::measure(&core);
         session.demand.analysis_usage =
-            Some(usage.value(input_usage, &core.project.id, &core.snapshot_id));
+            Some(usage.value(next_run.input_usage(), &core.project.id, &core.snapshot_id));
+        session.archive = Some(archived);
         let graph = demand::attach_catalog(core, session);
         let delta = base.delta(&graph, &touched_nodes, &touched_edges);
-        let retained_files = graph
-            .nodes
-            .iter()
-            .filter(|node| node.kind == "file" && !node.external)
-            .filter_map(|node| node.source.as_ref())
-            .filter(|source| selection.contains_path(&source.path))
-            .map(|source| source.path.as_str())
-            .collect::<BTreeSet<_>>()
-            .len();
-        progress.cursor = next_run.cursor;
-        progress.snapshot_id.clone_from(&graph.snapshot_id);
-        progress.total = next_run.total;
         let complete = next_run.cursor >= next_run.total;
         let listing_truncated = next_run.listing_truncated;
         session.graph = Some(graph);
         session.scope_analysis = Some(next_run);
-        session.progress = Some(progress.clone());
         session.analysis_mode = "scope".into();
         session.dirty = false;
         session.status = "loading".into();
-        if let Some(result) = session
-            .analysis_task
-            .as_mut()
-            .and_then(|task| task.result.as_mut())
-        {
-            result.completed = completed;
-            result.retained_files = retained_files;
-            result.unread = result.total.saturating_sub(completed);
+        if let Some(task) = session.analysis_task.as_mut() {
+            if let Some(result) = task.result.as_mut() {
+                result.completed = completed;
+                result.attempted = completed;
+                result.retained_files = completed;
+                result.unread = result.total.saturating_sub(completed);
+            }
+            progress.task = Some(task.clone());
+        }
+        session.progress = Some(progress.clone());
+        let files = HostFiles { project };
+        if let Err(error) = archive::save_current(
+            project,
+            session.archive.as_ref().expect("committed archive"),
+        ) {
+            session
+                .warnings
+                .push(format!("归档已提交，当前索引待同步：{}", error.message));
+        }
+        if let Err(error) = save_progress(&files, Some(&progress)) {
+            session
+                .warnings
+                .push(format!("归档已提交，目录进度待同步：{}", error.message));
+        }
+        if let Err(error) = save_task(
+            &files,
+            &session.workspace.config.project_id,
+            session.analysis_task.as_ref().expect("scope task"),
+        ) {
+            session
+                .warnings
+                .push(format!("归档已提交，目录任务待同步：{}", error.message));
         }
         if complete {
             return self.finish_bounded_scope(
@@ -1890,25 +2100,10 @@ impl AtlasBridge {
                     "completed"
                 },
                 listing_truncated.then_some("listing-limit"),
-                listing_truncated
-                    .then_some("目录清单达到有界枚举上限；已保留已纳入结果，未枚举部分仍未知。"),
+                listing_truncated.then_some(
+                    "目录清单达到宿主或配置枚举边界；已归档当前已发现目标，未发现部分仍未知。",
+                ),
             );
-        }
-        let files = HostFiles { project };
-        // 记录小任务状态，运行时整图仅驻留一份；不承诺未实现的自动恢复。
-        if let Err(error) = save_progress(&files, Some(&progress)) {
-            session
-                .warnings
-                .push(format!("目录进度未保存：{}", error.message));
-        }
-        if let Err(error) = save_task(
-            &files,
-            &session.workspace.config.project_id,
-            session.analysis_task.as_ref().expect("scope task"),
-        ) {
-            session
-                .warnings
-                .push(format!("目录任务未保存：{}", error.message));
         }
         let mut update = self.analysis_ack(session);
         update["graphDelta"] = delta;
@@ -1920,5 +2115,136 @@ impl AtlasBridge {
             250,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod count_budget_tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    fn task(total: usize, mode: &str) -> AnalysisTask {
+        let completed = total.saturating_sub(BATCH_FILES);
+        AnalysisTask {
+            id: "count-budget-task".into(),
+            request_id: "count-budget-request".into(),
+            status: "cancelled".into(),
+            mode: Some(mode.into()),
+            scope: (mode == "scope").then(|| AnalysisSelection {
+                path: "src".into(),
+                kind: "directory".into(),
+                label: "src".into(),
+            }),
+            reason: Some("user-cancelled".into()),
+            result: Some(ScopeResult {
+                completed,
+                attempted: completed,
+                total,
+                retained_files: completed,
+                unread: total - completed,
+                budget_exceeded: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn task_records_accept_expanded_file_counts_and_reject_overflow() {
+        let host = MockHost::install().with_capabilities(&["project.read", "project.write"]);
+        host.set_project_root(Some("/count-budget"));
+        let project = host.invocation().project().unwrap();
+        let files = HostFiles { project: &project };
+        for total in [50_001, MAX_ANALYSIS_FILES] {
+            for mode in ["full", "scope"] {
+                save_task(&files, "count-budget", &task(total, mode)).unwrap();
+                let restored = load_task(&files, "count-budget").unwrap().unwrap();
+                assert_eq!(restored.mode.as_deref(), Some(mode));
+                assert_eq!(restored.result.unwrap().total, total);
+            }
+        }
+        let oversized = task(MAX_ANALYSIS_FILES + 1, "full");
+        assert_eq!(
+            save_task(&files, "count-budget", &oversized)
+                .unwrap_err()
+                .code,
+            "ANALYSIS_CHECKPOINT"
+        );
+        let record = TaskRecord {
+            project_id: "count-budget".into(),
+            task: oversized,
+        };
+        files
+            .write(TASK_PATH, &serde_json::to_string(&record).unwrap())
+            .unwrap();
+        // A malformed primary recovers the last verified record.
+        assert!(load_task(&files, "count-budget").unwrap().is_some());
+        files.write(&format!("{TASK_PATH}.previous"), "{}").unwrap();
+        assert_eq!(
+            load_task(&files, "count-budget").unwrap_err().code,
+            "ANALYSIS_CHECKPOINT"
+        );
+    }
+
+    #[test]
+    fn checkpoints_restore_expanded_file_counts_without_loading_sources() {
+        let host = MockHost::install().with_capabilities(&["project.read", "project.write"]);
+        host.set_project_root(Some("/count-budget"));
+        let project = host.invocation().project().unwrap();
+        let files = HostFiles { project: &project };
+        let config = AnalysisConfig::default();
+        // Small-record validation accepts the count boundary without loading source or graph.
+        for total in [50_001, MAX_ANALYSIS_FILES] {
+            let progress = AnalysisProgress {
+                project_id: "count-budget".into(),
+                config_hash: config_hash(&config),
+                listing_hash: "listing".into(),
+                snapshot_id: "snapshot".into(),
+                cursor: total - BATCH_FILES,
+                total,
+                scope: None,
+                task: Some(task(total, "full")),
+                archive: None,
+            };
+            save_progress(&files, Some(&progress)).unwrap();
+            let restored = load_progress(&files).unwrap().unwrap();
+            assert_eq!(restored.cursor, total - BATCH_FILES);
+            assert_eq!(restored.total, total);
+        }
+        let mut invalid = load_progress(&files).unwrap().unwrap();
+        invalid.task = None;
+        invalid.total = MAX_ANALYSIS_FILES + 1;
+        assert_eq!(
+            save_progress(&files, Some(&invalid)).unwrap_err().code,
+            "ANALYSIS_CHECKPOINT"
+        );
+        invalid.total = MAX_ANALYSIS_FILES;
+        invalid.cursor = invalid.total + 1;
+        assert_eq!(
+            save_progress(&files, Some(&invalid)).unwrap_err().code,
+            "ANALYSIS_CHECKPOINT"
+        );
+        assert_eq!(
+            load_progress(&files).unwrap().unwrap().total,
+            MAX_ANALYSIS_FILES
+        );
+    }
+
+    #[test]
+    fn host_query_cap_remains_visible_with_the_expanded_file_budget() {
+        assert!(!discovery_query_saturated(
+            HOST_FIND_FILES_LIMIT - 1,
+            MAX_ANALYSIS_FILES
+        ));
+        assert!(discovery_query_saturated(
+            HOST_FIND_FILES_LIMIT,
+            MAX_ANALYSIS_FILES
+        ));
+        assert!(!discovery_query_saturated(20, 20));
+        assert!(discovery_query_saturated(21, 20));
+        let coverage = collection_coverage(
+            &["discovery-page-limit: source listing may be incomplete".into()],
+            HOST_FIND_FILES_LIMIT,
+        );
+        assert!(coverage.truncated);
+        assert!(coverage.budget_exceeded.is_empty());
     }
 }
