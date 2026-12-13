@@ -24,9 +24,9 @@
         <button class="icon-button" id="settings-open" title="分析与 AI 设置" aria-label="分析与 AI 设置">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg>
         </button>
-        <button class="button primary compact" id="refresh" title="更新目录和已选择的源码范围"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg><span>更新目录</span></button>
+        <button class="button primary compact" id="refresh" title="更新目录和已选择的源码范围"><svg class="refresh-directory-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 11a9 9 0 0 1 15.36-6.36L21 7"/><path d="M21 3v4h-4"/><path d="M21 13a9 9 0 0 1-15.36 6.36L3 17"/><path d="M3 21v-4h4"/></svg><span>更新目录</span></button>
         <div class="analysis-action">
-          <button class="button compact" id="analyze-project" type="button" aria-haspopup="menu" aria-controls="analysis-project-menu" aria-expanded="false" title="选择继续上次进度或从头重新分析">分析全项目 <span aria-hidden="true">⌄</span></button>
+          <button class="button compact" id="analyze-project" type="button" aria-haspopup="menu" aria-controls="analysis-project-menu" aria-expanded="false" title="选择继续上次进度或从头重新分析">分析全项目 <svg class="analysis-toggle-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <div class="analysis-project-menu" id="analysis-project-menu" role="menu" aria-label="全项目分析操作" hidden>
             <button id="analysis-resume" role="menuitem" type="button">继续分析 <small id="analysis-resume-hint">从已保存进度继续</small></button>
             <button id="analysis-restart" role="menuitem" type="button">重新分析 <small>清空本次断点，从头分析</small></button>

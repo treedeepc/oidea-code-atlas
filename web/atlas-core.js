@@ -232,6 +232,35 @@ export function prettyTime(value) {
   return Number.isNaN(d.valueOf()) ? text(value) || "时间未记录" :
     d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
+// 任务成功完成与项目覆盖率是两种不同语义。全项目已处理全部目标后
+// 不应因后端历史 `status=partial` 显示“部分覆盖”；受限证据明确写明原因。
+export function fullAnalysisCompletion(state) {
+  if (state?.analysisMode !== "full" || state?.analysisTask?.mode !== "full" ||
+      state.analysisTask.status !== "completed" || !state?.graph?.coverage) return null;
+  const coverage = state.graph.coverage;
+  const result = state.analysisTask.result;
+  const summary = Array.isArray(coverage.limitations) &&
+    coverage.limitations.some(item => typeof item === "string" && item.startsWith("full-scan-memory-"));
+  // 增量扫描的覆盖记录始终设置 truncated=true：这只是静态证据边界，
+  // 不代表目标文件未处理。filesDiscovered 还包含 Cargo/上下文输入，
+  // 不可直接和 Rust 目标完成数比较并宣告“部分覆盖”。
+  const incomplete = Number.isInteger(result?.total) && result.total > 0 &&
+    Number(result?.completed) !== result.total;
+  const missingTargets = Number.isInteger(result?.completed) &&
+    Number.isInteger(coverage.filesAnalyzed) && coverage.filesAnalyzed < result.completed;
+  const restricted = incomplete || missingTargets ||
+    (Array.isArray(coverage.budgetExceeded) && coverage.budgetExceeded.length > 0) ||
+    (Array.isArray(coverage.errors) && coverage.errors.length > 0);
+  const count = Number.isInteger(result?.completed) && Number.isInteger(result?.total) && result.total >= result.completed ?
+    `${result.completed} / ${result.total} 个目标文件` : "已完成当前清单";
+  if (restricted) return {status:"limited", label:"分析完成·结果受限", footer:`已处理 ${count} · 有未纳入的目标或解析错误`,
+    tooltip:"扫描任务已经结束，但存在明确的目标缺失、解析错误或预算上限，无法将结果标记为完整；请检查预算和错误详情。"};
+  if (summary) return {status:"ready", label:"结构分析完成", footer:`已处理 ${count} · 部分符号细节按需解析`,
+    tooltip:"已处理全项目目标清单。受 Wasm 内存限制，部分函数或调用细节被简化，右键“解析当前”可查看具体源码。"};
+  return {status:"ready", label:"全项目分析完成", footer:`已处理 ${count} · 静态源码关系已生成`,
+    tooltip:"本次全项目扫描的目标文件已全部处理；静态代码地图不代表所有动态调用或运行时行为都可识别。"};
+}
+
 export function currentProject(state) {
   return text(state?.workspace?.config?.projectId || state?.graph?.project?.id);
 }

@@ -2606,7 +2606,7 @@ impl AtlasBridge {
                         this.mark_task_failed(
                             session,
                             project,
-                            "分批期间源码变化，分析已暂停；已完成的结果已保留。",
+                            "分析期间源码变化，分析已暂停；已完成的结果已保留。",
                         )?;
                         // 目录任务已发送包含累计前缀的终态；此处不重复传输整图。
                         if session

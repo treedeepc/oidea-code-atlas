@@ -1,6 +1,6 @@
 import {
   NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
-  text, array, clamp, shortHash, label, lines, prettyTime, currentProject, snapshot,
+  text, array, clamp, shortHash, label, lines, prettyTime, currentProject, fullAnalysisCompletion, snapshot,
   normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily,
   visibleGraph, layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
@@ -77,7 +77,7 @@ const catalogPending = () => state.analysisMode === "on-demand" && state.status 
   !array(state.graph?.coverage?.errors).length && !array(state.warnings).length &&
   !state.fileAnalysisError && !state.error && !analysisBudgetNotice(state);
 const onDemandCoverageText = coverage => state.analysisMode === "scope" && state.analysisTask?.status === "running" ?
-  "目录范围 · 后台分批读取" : ["on-demand", "scope"].includes(state.analysisMode) && ["partial", "paused"].includes(state.status) ?
+  "目录范围 · 后台读取" : ["on-demand", "scope"].includes(state.analysisMode) && ["partial", "paused"].includes(state.status) ?
     coverage?.filesAnalyzed < coverage?.filesDiscovered ? "按需范围 · 其余源码尚未解析" : "按需范围 · 仅覆盖本次解析范围" : "";
 const scopeTask = () => state.analysisTask?.mode === "scope" && ["directory", "layer"].includes(state.analysisTask.scope?.kind) ? state.analysisTask : null;
 function scopeProgressText(task = scopeTask()) {
@@ -1068,10 +1068,11 @@ function renderStatus() {
   $("brand-language").textContent = languages.caption;
   $("brand-language").title = languages.tooltip;
   const busy = analysisBusy();
-  const status = !connected ? "disconnected" : busy ? "loading" : state.status || "empty";
+  const fullCompletion = fullAnalysisCompletion(state);
+  const status = !connected ? "disconnected" : busy ? "loading" : fullCompletion?.status || state.status || "empty";
   const progress = state.analysisProgress;
   const labels = { disconnected: "未连接宿主", loading: "正在分析", ready: "已就绪", catalog: "目录已就绪", empty: "等待分析",
-    partial: "部分覆盖", stale: "快照待更新", cached: "缓存快照", paused: "分析待续", error: "需要重试" };
+    partial: "部分覆盖", limited: "覆盖受限", stale: "快照待更新", cached: "缓存快照", paused: "分析待续", error: "需要重试" };
   const progressLabel = progress?.total > 0 ? ` · ${progress.completed} / ${progress.total} 文件` : " · 准备范围";
   $("connection-status").className = "status-pill " + status;
   const directoryTask = scopeTask();
@@ -1079,7 +1080,8 @@ function renderStatus() {
     "目录分析中" + progressLabel : directoryTask.reason === "budget-limit" ? "目录预算停止" :
       directoryTask.reason === "relation-buffer-limit" ? "关系缓冲停止" : directoryTask.reason === "listing-limit" ? "目录清单受限" :
       directoryTask.status === "completed" ? "所选目录已分析" : directoryTask.status === "failed" ? "目录分析失败" : "目录分析已停止" :
-    status === "loading" && progress ? labels.loading + progressLabel : labels[status] || status;
+    status === "loading" && progress ? labels.loading + progressLabel : fullCompletion?.label || labels[status] || status;
+  $("connection-status").title = fullCompletion?.tooltip || "";
   $("project-name").textContent = state.graph?.project?.name || (state.projectRoot ? state.projectRoot.split("/").filter(Boolean).at(-1) : "源码阅读工作区");
   $("project-path").textContent = state.projectRoot || "等待项目上下文";
   $("refresh").disabled = !connected || busy;
@@ -1117,7 +1119,8 @@ function renderStatus() {
     currentProject(state) ? (state.graph?.project?.name || "当前项目") : "等待宿主"));
   const coverage = state.graph?.coverage, budgetNotice = analysisBudgetNotice(state);
   $("footer-coverage").textContent = directoryTask ? scopeProgressText(directoryTask) + (directoryTask.status === "running" ? " · 后台自动推进，可停止" : directoryTask.reason === "budget-limit" ? " · 目录预算停止" : " · 仅所选目录范围") : progress ?
-    (progress.total > 0 ? `分批分析 ${progress.completed} / ${progress.total} 文件 · 已保存阶段结果` : "正在准备分批分析 · 现有源码图仍可阅读") :
+    (progress.total > 0 ? `分析 ${progress.completed} / ${progress.total} 文件 · 已保存阶段结果` : "正在准备分析 · 现有源码图仍可阅读") :
+    fullCompletion ? fullCompletion.footer :
     coverage ? coverage.filesAnalyzed + " / " + coverage.filesDiscovered + " 个输入文件 · " +
     (catalogPending() ? "尚未解析 · 按需读取" : budgetNotice ?
       "达到预算上限 · " + (budgetNotice.failed ? "本次范围未完成" : "已截断") :
@@ -1923,7 +1926,7 @@ function renderSource() {
   });
   let notice = ui.sourceError || (node.pendingSource ? demandPending ? "正在分析所选" + pendingLabel + "，已有地图与草稿保持可读…" :
     node.pendingSource.kind === "file" && ui.stagedFullPaths.has(node.pendingSource.path) ?
-      "此文件已完成分批源码解析，静态关系将在全项目任务结束时合并展示。已保存进度可继续。" :
+      "此文件已完成源码解析，静态关系将在全项目任务结束时合并展示。已保存进度可继续。" :
     "此" + pendingLabel + "来自项目目录，尚未解析源码。点击分析此" + pendingLabel + "后显示真实符号与关系。" :
     ui.sourceLoading ? "正在读取已验证来源的源码…" : "");
   if (!notice && source?.historical) notice = "当前展示分析时的历史快照。项目源码状态更新后需重新核验，旧内容不会标记为当前源码。";

@@ -133,7 +133,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .status-pill { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
 .status-pill.ready .status-dot { background: var(--success); }
-.status-pill.partial .status-dot, .status-pill.stale .status-dot { background: var(--warning); }
+.status-pill.partial .status-dot, .status-pill.limited .status-dot, .status-pill.stale .status-dot { background: var(--warning); }
 .status-pill.error .status-dot { background: var(--danger); }
 .status-pill.loading .status-dot { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
@@ -755,7 +755,13 @@ dialog .field { margin: 15px 0; }
 .note-analysis-context summary { cursor: pointer; }
 
 /* 全项目分析是明确的二级操作，不把展开下拉误当成重新扫描。 */
+/* 和下拉箭头统一：端点圆润、路径闭合感自然，图标大小随宿主按钮一致。 */
+#refresh .refresh-directory-icon { stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .analysis-action { position: relative; display: inline-flex; align-items: center; }
+#analyze-project { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+#analyze-project .analysis-toggle-icon { flex: none; width: 13px; height: 13px; color: var(--muted); transition: transform 120ms ease; }
+#analyze-project[aria-expanded="true"] .analysis-toggle-icon { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { #analyze-project .analysis-toggle-icon { transition: none; } }
 .analysis-project-menu[hidden] { display: none; }
 .analysis-project-menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 230px;
   z-index: 40; padding: 6px; border: 1px solid var(--border, #d6dce3); border-radius: 9px;

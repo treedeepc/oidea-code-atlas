@@ -3,7 +3,7 @@ import {
   normalizeGraph, indexGraph, initialExpanded, visibleGraph, ancestors, descendants, relations,
   shortestPath, findNode, layoutGraph, graphNodeContext, sourceCommentPreview, sameAnchor, sameNoteSource, sameSourceFamily, matchingBinding,
   relatedNote, noteBody, sourceLines, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate, label, canUpdateRequest,
-  boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent,
+  boundPayload, SOURCE_BOUND_REQUESTS, recordsForSource, analysisIsCurrent, wheelIntent, fullAnalysisCompletion,
   sanitizeNodePositions, positionLayout, graphPoint, draggedNodePosition, canOpenSource, viewForSave, MAX_NODE_POSITIONS, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths
 } from "../web/atlas-core.js";
 import { ChunkAssembler, encodeTransport } from "../web/atlas-transport.js";
@@ -14,6 +14,41 @@ const baseView = graph => ({ expanded: initialExpanded(graph), hidden: [], pinne
   selectedNode: null, focusedNode: null });
 const ids = nodes => nodes.map(node => node.id);
 const anchor = () => makeFixture().graph.nodes.find(n => n.id === "build").source;
+
+describe("全项目任务完成与静态覆盖状态区分", () => {
+  const completed = (coverage, override = {}) => ({
+    analysisMode: "full", analysisTask: {mode:"full",status:"completed",result:{completed:120,total:120}},
+    graph: {coverage: {filesAnalyzed:120,filesDiscovered:120,truncated:false,limitations:[],errors:[],budgetExceeded:[], ...coverage}},
+    ...override
+  });
+  test("全部目标完成时显示已完成，而非历史 partial", () => {
+    const result = fullAnalysisCompletion(completed({}));
+    expect(result).toMatchObject({status:"ready",label:"全项目分析完成"});
+    expect(result.footer).toContain("120 / 120");
+  });
+  test("内存保护结构摘要明确说明细节按需解析", () => {
+    const result = fullAnalysisCompletion(completed({limitations:["full-scan-memory-summary: large graph"]}));
+    expect(result).toMatchObject({status:"ready",label:"结构分析完成"});
+    expect(result.footer).toContain("按需解析");
+  });
+  test("按批处理的 truncated 标志与 Cargo 上下文数不应让已完成任务显示部分覆盖", () => {
+    const done = fullAnalysisCompletion(completed({truncated:true, filesAnalyzed:120, filesDiscovered:124,
+      limitations:["incremental-source-batches: analyzed 120/120 source files"]}));
+    expect(done).toMatchObject({status:"ready",label:"全项目分析完成"});
+  });
+  test("源文件、预算或解析错误真正受限时，不能伪装成完整结果", () => {
+    expect(fullAnalysisCompletion(completed({filesAnalyzed:100,filesDiscovered:120})))
+      .toMatchObject({status:"limited",label:"分析完成·结果受限"});
+    expect(fullAnalysisCompletion(completed({budgetExceeded:[{code:"maxNodes",limit:100,observed:150}]})).status)
+      .toBe("limited");
+    expect(fullAnalysisCompletion(completed({errors:["rust-parse: malformed input"]})).status)
+      .toBe("limited");
+  });
+  test("重载后只展示目录、普通按需读取和仍在运行的任务不冒充已完成", () => {
+    expect(fullAnalysisCompletion(completed({}, {analysisMode:"on-demand"}))).toBeNull();
+    expect(fullAnalysisCompletion(completed({}, {analysisTask:{mode:"full",status:"running"}}))).toBeNull();
+  });
+});
 
 describe("节点卡片的真实包与目录上下文", () => {
   const graph = { project: { root: "/repo" }, packages: [

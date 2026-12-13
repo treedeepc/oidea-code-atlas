@@ -1201,7 +1201,7 @@ impl AtlasBridge {
         .into();
         session
             .warnings
-            .push(format!("分批分析已停止，原图仍可阅读：{message}"));
+            .push(format!("分析已停止，原图仍可阅读：{message}"));
         if let Err(error) = save_task(
             &HostFiles { project },
             &session.workspace.config.project_id,
@@ -1249,7 +1249,7 @@ impl AtlasBridge {
                 "分析配置已变化，不能继续旧任务",
             ));
         }
-        let task = host::begin_task("Atlas：分批分析 Rust 源码", true);
+        let task = host::begin_task("Atlas：分析 Rust 源码", true);
         let (input, warnings, discovered, page) = collect_project(
             project,
             &session.root,
@@ -1350,7 +1350,7 @@ impl AtlasBridge {
         task.report(
             next_cursor as u32,
             Some(page.total as u32),
-            Some("分批分析已保存"),
+            Some("分析已保存"),
         );
         if complete {
             // 完成任务与最终图同时交付，避免先显示完成却仍停留在旧图。
