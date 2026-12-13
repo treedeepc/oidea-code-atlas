@@ -8,6 +8,7 @@ import {
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
 import { projectLanguages } from "./atlas-languages.js";
+import { createRuntimeView, matchingRuntimeView } from "./atlas-runtime-view.js";
 import { canExplainNode, scopeMatchesNode, recordsForAiNode, aiRecordIsCurrent, scopeCoverageText } from "./atlas-ai-scope.js";
 import { analysisWorkingSetNotice } from "./atlas-analysis-state.js";
 import { installArchiveFilePager, relationPageProgressText } from "./atlas-archive-pages.js";
@@ -35,7 +36,7 @@ const ui = {
   direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, nodeDetailOpen: false, detailDialogKind: null, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null, highlightEdgeKind: null,
   layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
-  requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), analysisBinding: null, retiredAnalysisTasks: new Set(), initialProject: null, commandSelection: null,
+  requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), analysisBinding: null, retiredAnalysisTasks: new Set(), initialProject: null, runtimeReady: false, commandSelection: null,
   viewDirty: false, settingsDirty: false, settingsEditVersion: 0, settingsForOverview: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
   bannerNotice: null, dismissedBanners: new Set(), bannerRequests: new Map(),
   sourceNavigationRequest: null, sourceNavigationRetry: null,
@@ -60,6 +61,29 @@ const analysisBudgets = installAnalysisBudgetUI({
 const archiveFilePager = installArchiveFilePager({ onRequest: payload => send("archive-file-page", payload) });
 const now = () => new Date().toISOString();
 const uid = prefix => prefix + "-" + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+const runtimeView = createRuntimeView({
+  clientId: uid("view"), send: payload => send("runtime-view-checkpoint", payload),
+  read: () => ({
+    projectId: currentProject(state), projectRoot: state.projectRoot, expectedSnapshotId: snapshot(state),
+    view: viewForSave(view, ui.tab), viewDirty: ui.viewDirty,
+    ui: { selectedEdgeId: ui.selectedEdgeId, highlightEdgeKind: ui.highlightEdgeKind,
+      inspector: ui.inspector, inspectorOpen: ui.inspectorOpen, canvasMaximized: ui.canvasMaximized,
+      graphSelection: [...ui.graphSelection] }
+  })
+});
+function assertWindowCanMove() {
+  const message = ui.settingsDirty ? "设置仍有未保存的修改，请先保存设置再切换窗口。" :
+    [...ui.noteDrafts.values()].some(draft => draft.dirty) ? "仍有未保存的笔记，请先保存笔记再切换窗口。" :
+    ui.reading?.dirty || [...ui.readingDrafts.values()].some(draft => draft.dirty) ?
+      "仍有未保存的阅读记录，请先保存记录再切换窗口。" :
+    [...ui.aiResultDrafts.values()].some(value => Boolean(value?.trim())) ?
+      "仍有未接收的解读结果，请先接收或清理结果再切换窗口。" : null;
+  if (message) throw new Error(message);
+}
+function requestWindowMode(mode) {
+  try { assertWindowCanMove(); send("set-window-mode", runtimeView.modePayload(mode)); }
+  catch (error) { showBanner(errorMessage(error), "error", "generic", uid("notice")); }
+}
 const selectedNode = () => graphIndex.nodes.get(view.selectedNode) || null;
 const revision = () => state.workspace.revision;
 const isBusy = type => [...ui.pending].some(id => gate.get(id)?.type === type);
@@ -416,6 +440,7 @@ function sourceNavigationNeedsRead(node) {
 }
 function send(type, payload = {}, meta = {}) {
   if (!connected) { showBanner("尚未连接宿主。请在 OpenIDEA 的 Atlas 工具窗口中打开此页面。", "warning"); return null; }
+  if (type === "ready") payload = { ...payload, runtimeClientId: runtimeView.clientId };
   const replaceDirectory = type === "analyze-scope" && payload.directoryAnalysis === true &&
     canReplaceDirectoryTask(graphIndex.nodes.get(payload.nodeId));
   if (["refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page"].includes(type) && analysisBusy() && !replaceDirectory) {
@@ -458,6 +483,10 @@ function send(type, payload = {}, meta = {}) {
         finishRequest(requestId); return;
       }
       ui.pending.delete(requestId); ui.timers.delete(requestId);
+      if (type === "runtime-view-checkpoint") {
+        runtimeView.settle(entry?.payload, { message: "宿主未确认临时视图，未切换窗口。" });
+        gate.finish(requestId); return;
+      }
       if ((entry?.graphRecoveryReady || entry?.graphRecoveryAttempt) && currentGraphRecovery(entry))
         failGraphRecovery("宿主尚未确认目录恢复或当前文件读取，请稍后重试。未保存内容已保留。");
       if (ANALYSIS_REQUESTS.has(type) && ui.staleRecovery?.requestId === requestId) {
@@ -474,7 +503,7 @@ function send(type, payload = {}, meta = {}) {
       const name = ({ ready: "载入目录", refresh: "更新目录", "analyze-project": "重新分析", "analysis-resume": "继续分析", "analyze-scope": "分析所选源码", "analyze-current": "解析当前", "archive-file-page": "读取关系分片", "analysis-cancel": "停止分析" })[type] || type;
       toast("尚未收到「" + name + "」的宿主回执。" +
         (analysisRunning() ? "当前分析状态与已保存进度仍保留。" : "输入已保留，可稍后重试。"), "error");
-    }, type === "ai-request" ? 120000 : 45000));
+    }, type === "runtime-view-checkpoint" ? 2500 : type === "ai-request" ? 120000 : 45000));
     renderStatus();
     return requestId;
   } catch (error) {
@@ -642,8 +671,20 @@ async function receive(raw) {
   // 冷重载可能先推送目录，使旧节点从视图消失；只允许原用户选择序号的 NO_GRAPH 继续恢复。
   const gateSelection = message.error?.code === "NO_GRAPH" && currentReadRecovery(entry) ? entry.payload.nodeId : view.selectedNode;
   if (!gate.accepts(checked, state, gateSelection)) {
+    if (entry?.type === "runtime-view-checkpoint")
+      runtimeView.settle(entry.payload, { message: "项目或源码快照已改变，未切换窗口。" });
     if (message?.requestId) finishRequest(message.requestId);
     renderStatus();
+    return;
+  }
+  if (entry?.type === "runtime-view-checkpoint") {
+    finishRequest(message.requestId);
+    const acknowledged = entry.snapshot === snapshot(state) && message.data?.status === "cached" &&
+      message.data.runtimeClientId === entry.payload.runtimeClientId &&
+      message.data.viewSequence === entry.payload.viewSequence;
+    runtimeView.settle(entry.payload, message.ok === false || message.error ?
+      message.error || { message: "临时视图缓存失败。" } :
+      acknowledged ? null : { message: "宿主未确认临时视图。" });
     return;
   }
   if (message.type === "progress") { receiveProgress(message.data || {}); return; }
@@ -880,6 +921,7 @@ function acceptState(data, entry) {
   if (!projectChanged && incoming.analysisTask?.status === "running" && !incoming.graph) incoming.graph = state.graph;
   if (projectChanged && !incoming.analysisTask) ui.analysisBinding = null;
   if (projectChanged) {
+    runtimeView.reset(); runtimeView.enable(false); ui.runtimeReady = false;
     ui.selectionVersion++; ui.graphRecovery = null;
     if (ui.bannerOwner === "no-graph") showBanner("");
   }
@@ -899,7 +941,13 @@ function acceptState(data, entry) {
   }
   graphIndex = indexGraph(state.graph);
   finishGraphRecovery(entry);
-  if (projectChanged || ui.initialProject === null) {
+  // Only the first ready in this document may consume a runtime handoff.
+  // An unsolicited graph state can arrive first; it must not prevent ready
+  // restoration, nor may a later ready overwrite new user edits.
+  const firstRuntimeReady = entry?.type === "ready" && !ui.runtimeReady;
+  const transient = firstRuntimeReady && (projectChanged || ui.initialProject === null || !ui.viewDirty) ?
+    matchingRuntimeView(state) : null;
+  if (projectChanged || ui.initialProject === null || transient) {
     readingGuide.reset();
     transport.clear();
     analysisBudgets.reset();
@@ -910,16 +958,26 @@ function acceptState(data, entry) {
     $("config-secret-value").value = "";
     closeNodeDetailDialog();
     for (const dialog of $$("dialog[open]")) dialog.close();
-    view = restoreView(state.workspace.view, state.graph);
+    view = restoreView(transient?.view || state.workspace.view, state.graph);
     ui.graphSelection = new Set(view.selectedNode ? [view.selectedNode] : []);
     ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "overview";
     readFiltersFromView();
     ui.inspectorOpen = ui.inspectorPinned || Boolean(view.selectedNode); ui.canvasMaximized = false;
     ui.detail = null; ui.focusHistory = []; ui.fileFocusCommands.clear(); ui.activeNoteId = null;
-    ui.reading = null; ui.viewDirty = false; ui.sourceError = "";
+    ui.reading = null; ui.viewDirty = transient?.viewDirty ?? false; ui.sourceError = "";
+    if (transient?.ui) {
+      const extra = transient.ui;
+      ui.selectedEdgeId = state.graph?.edges.some(edge => edge.id === extra.selectedEdgeId) ? extra.selectedEdgeId : null;
+      ui.highlightEdgeKind = typeof extra.highlightEdgeKind === "string" ? extra.highlightEdgeKind : null;
+      ui.inspector = ["source", "analysis", "notes"].includes(extra.inspector) ? extra.inspector : "source";
+      ui.inspectorOpen = Boolean(extra.inspectorOpen);
+      ui.canvasMaximized = Boolean(extra.canvasMaximized) && ui.tab === "map";
+      ui.graphSelection = new Set(array(extra.graphSelection).filter(id => graphIndex.nodes.has(id)));
+      renderLegendSelection();
+    }
     ui.requestStreams.clear();
     // 旧布局的坐标无法直接用于分区网格；首次恢复只适应画布，保留选择、路径和筛选。
-    ui.fitPending = !state.workspace.view?.zoom || !array(state.workspace.view?.filters).includes("layout:compact-v2");
+    ui.fitPending = !transient && (!state.workspace.view?.zoom || !array(state.workspace.view?.filters).includes("layout:compact-v2"));
     createReading(false);
     if (previousProject && projectChanged) showBanner("已切换项目。上一项目的未保存草稿仍保留在当前页面内存中。");
   } else if (previousSnapshot !== snapshot(state)) {
@@ -930,6 +988,10 @@ function acceptState(data, entry) {
       samePreviewSource(previousNode?.source, selectedNode()?.source) ? { ...previousDetail, node: selectedNode() } : null;
     ui.sourceError = ""; ui.selectedEdgeId = null;
     if (ui.viewDirty && state.analysisTask?.mode !== "scope") toast("源码快照已更新；阅读视角保留，笔记版本需要重新核对。");
+  }
+  if (firstRuntimeReady) {
+    ui.runtimeReady = true;
+    runtimeView.enable(state.capabilities.runtimeViewCheckpoint);
   }
   const binding = ui.analysisBinding;
   if (!projectChanged && binding?.mode === "scope" && binding.selectedNodeId === view.selectedNode &&
@@ -1062,6 +1124,7 @@ function acceptState(data, entry) {
   } else if (!graphResumed && recovered && graphIndex.nodes.has(view.selectedNode)) loadSelection({ staleRecoverySelection: true });
   else if (!graphResumed && view.selectedNode && !ui.detail && (commandApplied || projectChanged || previousSnapshot !== snapshot(state))) loadSelection();
   analysisBudgets.update(state);
+  runtimeView.schedule();
 }
 function applyCommandSelection() {
   const data = ui.commandSelection;
@@ -1145,6 +1208,7 @@ function updateFilters() {
 }
 // 固定是可保存的偏好；临时展开和最大化只属于当前页面，不写入项目视图。
 function updateMapChrome() {
+  runtimeView.schedule();
   const maximized = ui.canvasMaximized && ui.tab === "map";
   document.querySelector(".app-shell").classList.toggle("canvas-maximized", maximized);
   const inspectorVisible = !maximized && (ui.inspectorPinned || ui.inspectorOpen);
@@ -1223,7 +1287,7 @@ function setCanvasMaximized(maximized) {
   resizeMapDisplay(() => { ui.canvasMaximized = maximized; });
   $("maximize-map").focus({ preventScroll: true });
 }
-function markViewDirty() { ui.viewDirty = true; updateFilters(); renderStatus(); }
+function markViewDirty() { ui.viewDirty = true; updateFilters(); renderStatus(); runtimeView.schedule(); }
 function renderAll() { renderStatus(); renderTabs(); renderOverview(); renderMap(); renderInspector(); renderJournal(); }
 function renderTabs() {
   for (const tab of ["overview", "map", "records"]) $(tab + "-panel").hidden = ui.tab !== tab;
@@ -1599,6 +1663,7 @@ function selectEdge(id) {
   if (id && !ui.visible?.edges.some(edge => edge.id === id)) return;
   if (id && !ui.canvasMaximized) setInspectorOpen(true);
   ui.selectedEdgeId = id || null;
+  runtimeView.schedule();
   // 连线选择只改变临时关系阅读，不修改节点选择、笔记草稿或持久化视图。
   renderSvg(); renderEdgeSelection(); renderInspector();
   // 重绘会替换 SVG 元素，恢复焦点以保留键盘 Escape 与后续操作。
@@ -2095,6 +2160,7 @@ function setupNodeMenu() {
 }
 function updateGraphSelection(ids = ui.graphSelection) {
   ui.graphSelection = new Set([...ids].filter(id => ui.layout?.positions.has(id)));
+  runtimeView.schedule();
   for (const [id, group] of ui.graphNodes) {
     const selected = ui.graphSelection.has(id);
     group.classList.toggle("selected", selected);
@@ -2294,7 +2360,7 @@ function renderInspector() {
   }
   renderSource(); renderAnalysis(); renderNotes(); renderStatus();
 }
-function setInspector(tab) { ui.inspector = tab; renderInspector(); }
+function setInspector(tab) { ui.inspector = tab; renderInspector(); runtimeView.schedule(); }
 function renderSource() {
   const node = selectedNode(), source = ui.detail?.source;
   $("source-empty").hidden = Boolean(node);
@@ -3035,6 +3101,21 @@ function restoreSavedView() {
   toast("已恢复保存的视图；未保存的笔记与阅读草稿仍保留。");
 }
 function setupEvents() {
+  const checkpoint = () => { runtimeView.flush().catch(() => {}); };
+  window.addEventListener("blur", checkpoint);
+  window.addEventListener("pagehide", checkpoint);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) checkpoint(); });
+  if (typeof host?.onBeforeMove === "function") host.onBeforeMove(() => {
+    try {
+      assertWindowCanMove();
+      if (state.capabilities.runtimeViewCheckpoint && !ui.runtimeReady)
+        throw new Error("项目上下文仍在载入，请稍后再切换窗口。");
+      return runtimeView.prepareMove();
+    } catch (error) {
+      showBanner(errorMessage(error), "warning", "window-move");
+      return Promise.reject(error);
+    }
+  });
   for (const node of $$("[data-tab]")) node.addEventListener("click", () => setTab(node.dataset.tab));
   for (const node of $$("[data-go]")) node.addEventListener("click", () => setTab(node.dataset.go));
   for (const node of $$("[data-inspector]")) node.addEventListener("click", () => setInspector(node.dataset.inspector));
@@ -3083,9 +3164,9 @@ function setupEvents() {
   document.addEventListener("visibilitychange", () => document.hidden ? pauseBannerHide() : scheduleBannerHide());
   $("save-view").addEventListener("click", saveView);
   $("restore-view").addEventListener("click", restoreSavedView);
-  $("open-window").addEventListener("click", () => send("set-window-mode", { mode: "window" }));
-  $("float-window").addEventListener("click", () => send("set-window-mode", { mode: "float" }));
-  $("dock-window").addEventListener("click", () => send("set-window-mode", { mode: "dockPinned" }));
+  $("open-window").addEventListener("click", () => requestWindowMode("window"));
+  $("float-window").addEventListener("click", () => requestWindowMode("float"));
+  $("dock-window").addEventListener("click", () => requestWindowMode("dockPinned"));
   $("export").addEventListener("click", () => send("export"));
   $("import-open").addEventListener("click", () => $("import-dialog").showModal());
   $("import-file").addEventListener("click", chooseImportFile);
@@ -3122,6 +3203,7 @@ function setupEvents() {
       event.stopPropagation();
       const kind = choice.dataset.legendEdge;
       ui.highlightEdgeKind = ui.highlightEdgeKind === kind ? null : kind;
+      runtimeView.schedule();
       renderLegendSelection();
       if (ui.layout && ui.visible) renderSvgGeometry();
     });

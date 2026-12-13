@@ -4212,3 +4212,364 @@ fn budget_discovery_exclusions_and_empty_scope_do_not_invent_evidence() {
         "empty selected scope must not inherit unrelated project budget evidence"
     );
 }
+
+fn runtime_view_payload(state: &Value, client: &str, sequence: u64, selected: &str) -> Value {
+    let mut view = state["workspace"]["view"].clone();
+    view["selectedNode"] = node(state, selected)["id"].clone();
+    view["focusedNode"] = node(state, "greet")["id"].clone();
+    view["zoom"] = json!(0.75);
+    view["panX"] = json!(127.5);
+    view["panY"] = json!(-68.0);
+    view["tab"] = json!("map");
+    view["filters"] = json!([
+        "layout:compact-v2",
+        "kind:function",
+        "edge:calls",
+        "direction:out"
+    ]);
+    view["panelWidths"] = json!({"navigation":260.0,"inspector":380.0});
+    view["nodePositions"] =
+        json!({node(state, selected)["id"].as_str().unwrap():{"x":77.0,"y":91.0}});
+    json!({
+        "projectId":state["projectId"],"projectRoot":state["projectRoot"],
+        "expectedSnapshotId":state["graph"]["snapshotId"],
+        "runtimeClientId":client,"viewSequence":sequence,"view":view,"viewDirty":true,
+        "ui":{"selectedEdgeId":state["graph"]["edges"][0]["id"],"highlightEdgeKind":"calls",
+            "inspector":"analysis","inspectorOpen":true,"canvasMaximized":false,
+            "graphSelection":[node(state,selected)["id"]]}
+    })
+}
+
+#[test]
+fn runtime_view_roundtrip_preserves_unsaved_state_without_project_writes() {
+    let (host, mut plugin, state) = setup();
+    let saved_a = runtime_view_payload(&state, "initial", 1, "greet")["view"].clone();
+    let saved = success(
+        &mut plugin,
+        &host,
+        "save-view",
+        json!({"view":saved_a,"expectedRevision":state["workspace"]["revision"]}),
+    );
+    let project = host.invocation().project().unwrap();
+    let manifest_before = project.read_file(".atlas/manifest.json").unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_before).unwrap();
+    let saved_path = manifest["view"]["path"].as_str().unwrap();
+    let saved_bytes = project.read_file(saved_path).unwrap();
+    // No successful disk write is possible during the entire handoff loop.
+    // The existing manifest and saved-view bytes must also remain identical.
+    let capabilities = CAPS
+        .iter()
+        .copied()
+        .filter(|cap| *cap != "project.write")
+        .chain(std::iter::once("ide.commands"))
+        .collect::<Vec<_>>();
+    let host = host.with_capabilities(&capabilities);
+    for action in [
+        "toolwindow.viewMode.window",
+        "toolwindow.viewMode.float",
+        "toolwindow.viewMode.dockPinned",
+    ] {
+        host.on_command(action, |target| {
+            assert_eq!(target, Some("plugin.treedeep.atlas.atlas"));
+            Ok(None)
+        });
+    }
+    let mut client = "runtime-page-0".to_owned();
+    let mut current = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":client}),
+    );
+    assert_eq!(current["capabilities"]["runtimeViewCheckpoint"], true);
+    let checkpoint = runtime_view_payload(&current, &client, 1, "helper");
+    assert_eq!(
+        success(
+            &mut plugin,
+            &host,
+            "runtime-view-checkpoint",
+            checkpoint.clone()
+        )["status"],
+        "cached"
+    );
+    let expected_view = checkpoint["view"].clone();
+    for (index, mode) in [
+        "float",
+        "window",
+        "dockPinned",
+        "float",
+        "window",
+        "dockPinned",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut intent = runtime_view_payload(&current, &client, index as u64 + 2, "helper");
+        intent["mode"] = json!(mode);
+        let requested = success(&mut plugin, &host, "set-window-mode", intent);
+        assert_eq!(requested["status"], "requested");
+        assert!(requested.get("opened").is_none());
+        client = format!("runtime-page-{}", index + 1);
+        current = success(
+            &mut plugin,
+            &host,
+            "ready",
+            json!({"runtimeClientId":client}),
+        );
+        assert_eq!(current["runtimeView"]["view"], expected_view);
+        assert_eq!(current["runtimeView"]["viewDirty"], true);
+        assert_eq!(current["runtimeView"]["ui"], checkpoint["ui"]);
+        assert_eq!(current["workspace"]["view"], saved["workspace"]["view"]);
+        assert_eq!(
+            current["workspace"]["revision"],
+            saved["workspace"]["revision"]
+        );
+        assert_eq!(
+            project.read_file(".atlas/manifest.json").unwrap(),
+            manifest_before
+        );
+        assert_eq!(project.read_file(saved_path).unwrap(), saved_bytes);
+    }
+    // Restarting the plugin only restores explicitly saved A, never transient B.
+    let mut restarted = Main::default();
+    restarted.activate(&host.context("treedeep.atlas")).unwrap();
+    let cold = success(
+        &mut restarted,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"cold-page"}),
+    );
+    assert!(cold["runtimeView"].is_null());
+    assert_eq!(cold["workspace"]["view"], saved["workspace"]["view"]);
+}
+
+#[test]
+fn runtime_view_rejects_stale_clients_sequences_and_foreign_bindings() {
+    let (host, mut plugin, _) = setup();
+    let current = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"page-a"}),
+    );
+    let payload = runtime_view_payload(&current, "page-a", 2, "helper");
+    success(
+        &mut plugin,
+        &host,
+        "runtime-view-checkpoint",
+        payload.clone(),
+    );
+    for sequence in [1, 2] {
+        let mut old = payload.clone();
+        old["viewSequence"] = json!(sequence);
+        assert_eq!(
+            send(&mut plugin, &host, "runtime-view-checkpoint", old)["error"]["code"],
+            "RUNTIME_VIEW_STALE"
+        );
+    }
+    success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"page-b"}),
+    );
+    let mut old = payload.clone();
+    old["viewSequence"] = json!(3);
+    assert_eq!(
+        send(&mut plugin, &host, "runtime-view-checkpoint", old)["error"]["code"],
+        "RUNTIME_VIEW_STALE"
+    );
+    assert_eq!(
+        send(
+            &mut plugin,
+            &host,
+            "ready",
+            json!({"runtimeClientId":"page-a"})
+        )["error"]["code"],
+        "RUNTIME_VIEW_STALE"
+    );
+    for (field, value, code) in [
+        ("projectId", "other-project", "PROJECT_MISMATCH"),
+        ("projectRoot", "/other-project", "PROJECT_MISMATCH"),
+        ("expectedSnapshotId", "obsolete", "STALE_SOURCE"),
+    ] {
+        let mut invalid = runtime_view_payload(&current, "page-b", 1, "greet");
+        invalid[field] = json!(value);
+        assert_eq!(
+            send(&mut plugin, &host, "runtime-view-checkpoint", invalid)["error"]["code"],
+            code
+        );
+    }
+    let unchanged = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"page-b"}),
+    );
+    assert_eq!(unchanged["runtimeView"]["view"], payload["view"]);
+    host.add_file("src/lib.rs", &format!("{SOURCE}\nfn newer() {{}}\n"));
+    let newer = reread_file(&mut plugin, &host, "src/lib.rs");
+    assert_ne!(newer["graph"]["snapshotId"], current["graph"]["snapshotId"]);
+    assert!(
+        newer["runtimeView"].is_null(),
+        "different source snapshot must not restore a previous checkpoint"
+    );
+    let mut stale = payload;
+    stale["runtimeClientId"] = json!("page-b");
+    stale["viewSequence"] = json!(3);
+    assert_eq!(
+        send(&mut plugin, &host, "runtime-view-checkpoint", stale)["error"]["code"],
+        "STALE_SOURCE"
+    );
+    host.set_project_root(Some("/other-project"));
+    let other = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"other-page"}),
+    );
+    assert!(
+        other["runtimeView"].is_null(),
+        "a new project cannot inherit the previous project's UI"
+    );
+}
+
+#[test]
+fn runtime_view_mode_permission_and_command_failure_roll_back_checkpoint() {
+    let (host, mut plugin, _) = setup();
+    let state = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"rollback-page"}),
+    );
+    let previous = runtime_view_payload(&state, "rollback-page", 1, "greet");
+    success(
+        &mut plugin,
+        &host,
+        "runtime-view-checkpoint",
+        previous.clone(),
+    );
+    let mut next = runtime_view_payload(&state, "rollback-page", 2, "helper");
+    next["mode"] = json!("window");
+    assert_eq!(
+        send(&mut plugin, &host, "set-window-mode", next.clone())["error"]["code"],
+        "PERMISSION_DENIED"
+    );
+    let after = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"rollback-page"}),
+    );
+    assert_eq!(after["runtimeView"]["view"], previous["view"]);
+    let capabilities = CAPS
+        .iter()
+        .copied()
+        .chain(std::iter::once("ide.commands"))
+        .collect::<Vec<_>>();
+    let host = host.with_capabilities(&capabilities);
+    assert_eq!(
+        send(&mut plugin, &host, "set-window-mode", next.clone())["error"]["code"],
+        "WINDOW_MODE_UNAVAILABLE"
+    );
+    host.on_command("toolwindow.viewMode.window", |_| {
+        Err(openidea_plugin::Error::Invalid(
+            "test command failed".into(),
+        ))
+    });
+    assert_eq!(
+        send(&mut plugin, &host, "set-window-mode", next.clone())["ok"],
+        false
+    );
+    let after = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"rollback-page"}),
+    );
+    assert_eq!(after["runtimeView"]["view"], previous["view"]);
+    assert_eq!(
+        after["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    host.on_command("toolwindow.viewMode.window", |_| Ok(None));
+    success(&mut plugin, &host, "set-window-mode", next.clone());
+    let after = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"rollback-page"}),
+    );
+    assert_eq!(
+        after["runtimeView"]["view"], next["view"],
+        "rollback must not consume the sequence of a failed request"
+    );
+}
+
+#[test]
+fn runtime_view_bounds_payload_and_never_accepts_command_targets() {
+    let (host, mut plugin, _) = setup();
+    let state = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"bounded-page"}),
+    );
+    let valid = runtime_view_payload(&state, "bounded-page", 1, "helper");
+    for field in [
+        "command",
+        "commandId",
+        "windowId",
+        "viewId",
+        "target",
+        "secretValue",
+    ] {
+        let mut invalid = valid.clone();
+        invalid[field] = json!("forbidden");
+        assert_eq!(
+            send(&mut plugin, &host, "runtime-view-checkpoint", invalid)["error"]["code"],
+            "INVALID_REQUEST"
+        );
+    }
+    let mut too_big = valid.clone();
+    too_big["view"]["query"] = json!("x".repeat(512 * 1024));
+    assert_eq!(
+        send(&mut plugin, &host, "runtime-view-checkpoint", too_big)["error"]["code"],
+        "RUNTIME_VIEW_LIMIT"
+    );
+    for (field, value) in [
+        ("zoom", json!(4)),
+        ("panX", json!(1e12)),
+        ("tab", json!("settings")),
+        ("path", json!(vec!["id"; 1001])),
+        ("query", json!("x".repeat(4097))),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["view"][field] = value;
+        assert_eq!(
+            send(&mut plugin, &host, "runtime-view-checkpoint", invalid)["ok"],
+            false
+        );
+    }
+    let mut leaked = valid.clone();
+    leaked["ui"]["noteBody"] = json!("must not be retained");
+    assert_eq!(
+        send(&mut plugin, &host, "runtime-view-checkpoint", leaked)["ok"],
+        false
+    );
+    let mut fresh = valid.clone();
+    fresh["view"]["zoom"] = json!(0.000001);
+    success(&mut plugin, &host, "runtime-view-checkpoint", fresh.clone());
+    let restored = success(
+        &mut plugin,
+        &host,
+        "ready",
+        json!({"runtimeClientId":"next-bounded-page"}),
+    );
+    assert_eq!(restored["runtimeView"]["view"], fresh["view"]);
+    assert_eq!(
+        restored["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+}

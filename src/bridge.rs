@@ -44,6 +44,7 @@ mod global_ai;
 mod incremental;
 mod overview;
 mod relation_batches;
+mod runtime_view;
 mod scope;
 mod settings;
 mod small_record;
@@ -169,6 +170,8 @@ struct Session {
     dirty: bool,
     // 设置已提交但目录尚未按新分析参数刷新；与普通源码变动的 dirty 分开。
     settings_refresh_pending: bool,
+    // Latest in-memory document state; distinct from the manually saved workspace view.
+    runtime_view: runtime_view::Cache,
     progress: Option<incremental::AnalysisProgress>,
     // 后台新图与当前展示的完整地图隔离：未完成前不破坏现有上下游关系。
     staging_graph: Option<Graph>,
@@ -420,6 +423,7 @@ impl AtlasBridge {
                 // 首次 ready 只列出目录；旧大图留在磁盘，避免握手读取及重复序列化。
                 dirty,
                 settings_refresh_pending: false,
+                runtime_view: crate::bridge::runtime_view::Cache::default(),
                 progress: None,
                 staging_graph: None,
                 analysis_task,
@@ -537,6 +541,7 @@ impl AtlasBridge {
                 "hostAgentPrefill":true,"hostAgentExecution":false,"hostAgentLifecycle":false,
                 "hostAgentResultFile":true,"hostAgentResultImport":true,"compatibleApi":true,
                 "semantic":true,"externalSources":true,"cargoMetadata":true,"streaming":true,"cancel":true,
+                "runtimeViewCheckpoint":true,
                 "windowModeRequests":true,"windowModes":["window","float","dockPinned"],
                 "windowModeStatus":"host-command-required",
                 "backend":session.workspace.config.ai.mode,"granted":self.grants
@@ -1112,6 +1117,7 @@ impl AtlasBridge {
                         session.demand = demand::DemandState::default();
                         session.scope_analysis = None;
                         session.settings_refresh_pending = false;
+                        session.runtime_view = runtime_view::Cache::default();
                     }
                     session.workspace = latest;
                     session.dirty = true;
@@ -1128,7 +1134,18 @@ impl AtlasBridge {
                         error.message
                     ));
                 }
-                Ok(self.state(session))
+                if kind == "ready" {
+                    session.runtime_view.activate(payload)?;
+                }
+                let mut state = self.state(session);
+                if kind == "ready" {
+                    // Only a new document needs the transient handoff. Progress,
+                    // save and graph updates must not echo a potentially large
+                    // checkpoint or overwrite the user's newer local view.
+                    state["runtimeView"] = serde_json::to_value(session.runtime_view.payload(session))
+                        .map_err(|_| BridgeError::new("INVALID_VIEW", "临时视图无法编码"))?;
+                }
+                Ok(state)
             }
             "analyze-project" => {
                 // 兼容旧版显式全量命令；新界面必须明确选择“重新分析”。
@@ -1266,6 +1283,12 @@ impl AtlasBridge {
                     "projectId":session.workspace.config.project_id}))
             }
             "set-window-mode" => self.set_window_mode(session, payload),
+            "runtime-view-checkpoint" => {
+                session.runtime_view = session.runtime_view.stage(session, payload)?;
+                Ok(json!({"projectId":session.workspace.config.project_id,
+                    "runtimeClientId":payload["runtimeClientId"],"viewSequence":payload["viewSequence"],
+                    "status":"cached"}))
+            }
             "open-external-link" => {
                 let url = external_link_url(payload)?;
                 // Markdown 预览只在用户点击时发送此消息；公开宿主负责在浏览器打开，
@@ -2298,7 +2321,7 @@ impl AtlasBridge {
         }).map(|result| result.to_string()).map_err(Error::from)
     }
 
-    fn set_window_mode(&self, session: &Session, payload: &Value) -> Result<Value> {
+    fn set_window_mode(&self, session: &mut Session, payload: &Value) -> Result<Value> {
         if ["command", "commandId", "windowId", "viewId", "target"]
             .iter()
             .any(|field| payload.get(field).is_some())
@@ -2331,17 +2354,26 @@ impl AtlasBridge {
         };
         // 使用锁定 SDK 已有的公开命令接口；固定动作和原始字符串参数，不能变成任意命令执行桥。
         // 老宿主可能尚未注册 window；绝不偷偷改成 undock/放大，也不把接受请求当作原生窗口已创建。
-        host::execute_command(command, Some(TOOL_WINDOW_ID)).map_err(|error| match error {
-            Error::NotFound(_) => BridgeError::new(
-                "WINDOW_MODE_UNAVAILABLE",
-                "当前 OpenIDEA 不支持此工具窗口模式；独立窗口需要包含该功能的宿主构建。",
-            ),
-            Error::Denied(_) => BridgeError::new(
-                "PERMISSION_DENIED",
-                "窗口模式需要 Atlas 的可选 ide.commands 权限，请在插件权限中授权后重试。",
-            ),
-            other => BridgeError::from(other),
-        })?;
+        let previous_view = session.runtime_view.clone();
+        if payload.get("view").is_some() {
+            session.runtime_view = session.runtime_view.stage(session, payload)?;
+        }
+        let requested =
+            host::execute_command(command, Some(TOOL_WINDOW_ID)).map_err(|error| match error {
+                Error::NotFound(_) => BridgeError::new(
+                    "WINDOW_MODE_UNAVAILABLE",
+                    "当前 OpenIDEA 不支持此工具窗口模式；独立窗口需要包含该功能的宿主构建。",
+                ),
+                Error::Denied(_) => BridgeError::new(
+                    "PERMISSION_DENIED",
+                    "窗口模式需要 Atlas 的可选 ide.commands 权限，请在插件权限中授权后重试。",
+                ),
+                other => BridgeError::from(other),
+            });
+        if let Err(error) = requested {
+            session.runtime_view = previous_view;
+            return Err(error);
+        }
         Ok(json!({
             "projectId":session.workspace.config.project_id,"mode":mode,
             "status":"requested","message":message
@@ -4186,6 +4218,7 @@ mod host_boundary_tests {
                 status: "ready".into(),
                 dirty: false,
                 settings_refresh_pending: false,
+                runtime_view: crate::bridge::runtime_view::Cache::default(),
                 progress: None,
                 staging_graph: None,
                 analysis_task: None,
@@ -4345,6 +4378,7 @@ mod host_boundary_tests {
                 status: "ready".into(),
                 dirty: false,
                 settings_refresh_pending: false,
+                runtime_view: crate::bridge::runtime_view::Cache::default(),
                 progress: None,
                 staging_graph: None,
                 analysis_task: None,
@@ -4608,6 +4642,7 @@ mod host_boundary_tests {
                     status: "ready".into(),
                     dirty: false,
                     settings_refresh_pending: false,
+                    runtime_view: crate::bridge::runtime_view::Cache::default(),
                     progress: None,
                     staging_graph: None,
                     analysis_task: None,

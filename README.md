@@ -197,15 +197,17 @@ AI 结果保留项目、请求、图快照和来源引用。过期、取消、�
 
 ## 开发与验证
 
-依赖 Rust、wasm32-wasip2 构建目标及与 OpenIDEA 对应的 openidea-plugin CLI。当前 Cargo.lock 锁定 v0.1.59 SDK，插件要求公开 API 1.22 及以上的兼容宿主。
+依赖 Rust、wasm32-wasip2、Bun 及与 OpenIDEA 对应的 openidea-plugin CLI。当前 Cargo.lock 锁定 v0.1.60 SDK，插件要求公开 API 1.23 及以上的兼容宿主。开发页面为 web/index.html；发布入口 web/atlas.html 由构建脚本合并样式与模块生成，避免 Windows WebView2 弹出窗口中的跨源 iframe 无法加载子资源。修改前端后必须重新生成并检查发布页面。
 
 ~~~sh
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
-bun test tests
+bun test --cwd tests
+bun tools/build-web.mjs
+bun tools/build-web.mjs --check
 openidea-plugin build
 openidea-plugin check
-openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.30.oiplugin
+openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.33.oiplugin
 ~~~
 
 本地链接交付前端修改时，需同步递增 plugin.toml、Cargo.toml 及 Cargo.lock 中 Atlas 自身的版本，再构建和打包。OpenIDEA 0.1.59 使用插件版本生成链接页面及相对资源的地址；同版本重编译 Wasm 会保留已打开的旧页面，资源还可能命中长期缓存。版本更新让宿主切换到新的页面地址，使网页与后端协议一起更新。

@@ -3,6 +3,7 @@
  * 运行：ATLAS_PLAYWRIGHT_MODULE=<已有 playwright 入口> ATLAS_BROWSER_EXECUTABLE=<已有 Chrome> bun tests/ui-browser-smoke.mjs
  */
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { makeFixture } from "./ui-fixture.js";
@@ -24,13 +25,20 @@ import { makeAiScopeFixture, verifyAiScope } from "./ui-ai-scope-smoke.mjs";
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
   fileURLToPath(new URL("../web/", import.meta.url));
-const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-languages.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-reading.js", "atlas-reading-guide.js", "atlas-reading.css", "atlas-budgets.js", "atlas-analysis-state.js", "atlas-settings.js", "atlas-ai-scope.js", "atlas-budgets.css", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
-const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-  const name = new URL(request.url).pathname.slice(1) || "index.html";
-  if (!allowed.has(name)) return new Response("Not found", { status: 404 });
-  return new Response(Bun.file(root + name));
-}});
-const origin = server.url.toString();
+const allowed = new Set(["index.html", "atlas.html", "atlas.js", "atlas-core.js", "atlas-languages.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-reading.js", "atlas-reading-guide.js", "atlas-reading.css", "atlas-budgets.js", "atlas-analysis-state.js", "atlas-archive-pages.js", "atlas-runtime-view.js", "atlas-settings.js", "atlas-ai-scope.js", "atlas-budgets.css", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
+const server = createServer(async (request, response) => {
+  const name = new URL(request.url, "http://127.0.0.1").pathname.slice(1) || process.env.ATLAS_UI_ENTRY || "index.html";
+  if (!allowed.has(name)) { response.writeHead(404); response.end("Not found"); return; }
+  try {
+    const mime = name.endsWith(".html") ? "text/html" : name.endsWith(".css") ? "text/css" :
+      name.endsWith(".svg") ? "image/svg+xml" : "text/javascript";
+    const bytes = await readFile(root + name);
+    response.writeHead(200, { "Content-Type": mime + "; charset=utf-8" });
+    response.end(bytes);
+  } catch { response.writeHead(404); response.end("Not found"); }
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+const origin = "http://127.0.0.1:" + server.address().port + "/";
 const browser = await chromium.launch({ headless: true, ...(process.env.ATLAS_BROWSER_EXECUTABLE ?
   { executablePath: process.env.ATLAS_BROWSER_EXECUTABLE } : {}) });
 const errors = [], screenshots = process.env.ATLAS_UI_SCREENSHOTS || "/tmp/atlas-ui-qa";
@@ -4896,7 +4904,7 @@ try {
 
   // 可选的只读真实图视觉复核。仍使用隔离内存宿主，不打开IDE文件或运行项目源码。
   if (process.env.ATLAS_REAL_GRAPH) {
-    const actualGraph = await Bun.file(process.env.ATLAS_REAL_GRAPH).json();
+    const actualGraph = JSON.parse(await readFile(process.env.ATLAS_REAL_GRAPH, "utf8"));
     await page.setViewportSize({ width: 1600, height: 1000 });
     await page.evaluate(graph => {
       const memory = window.__ATLAS_TEST__;
@@ -4941,5 +4949,6 @@ try {
   console.log(JSON.stringify({ checks, errors, screenshots }, null, 2));
 } finally {
   await browser.close();
-  server.stop(true);
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
 }

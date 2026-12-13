@@ -1212,6 +1212,7 @@ mod tests {
             status: "empty".into(),
             dirty: true,
             settings_refresh_pending: false,
+            runtime_view: crate::bridge::runtime_view::Cache::default(),
             progress: None,
             staging_graph: None,
             analysis_task: None,
