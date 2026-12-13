@@ -188,10 +188,10 @@ AI 结果保留项目、请求、图快照和来源引用。过期、取消、�
 ~~~sh
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
-bun test tests/ui-core.test.js
+bun test tests
 openidea-plugin build
 openidea-plugin check
-openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.22.oiplugin
+openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.24.oiplugin
 ~~~
 
 本地链接交付前端修改时，需同步递增 plugin.toml、Cargo.toml 及 Cargo.lock 中 Atlas 自身的版本，再构建和打包。OpenIDEA 0.1.59 使用插件版本生成链接页面及相对资源的地址；同版本重编译 Wasm 会保留已打开的旧页面，资源还可能命中长期缓存。版本更新让宿主切换到新的页面地址，使网页与后端协议一起更新。
@@ -199,7 +199,7 @@ openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out 
 只读分析真实项目：
 
 ~~~sh
-cargo run --locked --example inspect -- /path/to/rust-project
+cargo run --locked --example inspect -- /path/to/source-project
 ~~~
 
 该入口不会写入被检查项目，也不会运行项目代码或调用模型。带 --graph 时向标准输出完整图 JSON，供开发期验收使用。
