@@ -293,6 +293,9 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .sidebar-footer { border-top: 1px solid var(--border); padding: 4px 8px; color: var(--muted); font-size: 11px; }
 .graph-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .graph-archive-summary { flex: 0 0 auto; min-width: 0; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.archive-file-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; flex: 0 0 auto; padding: 2px 8px; border-bottom: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 11px; }
+.archive-file-pages > span { margin-right: auto; font-variant-numeric: tabular-nums; }
+.archive-file-pages .text-button { font-size: 11px; }
 .graph-viewport { flex: 1; min-height: 180px; position: relative; background-color: var(--bg); overflow: hidden; touch-action: none; cursor: grab; background-image: radial-gradient(var(--border) .8px,transparent .8px); background-size: 18px 18px; }
 .graph-viewport.dragging { cursor: grabbing; }
 .graph-viewport.selecting { cursor: crosshair; }

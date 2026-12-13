@@ -38,10 +38,12 @@ mod ai_scope;
 mod analysis_notes;
 mod api_authorization;
 mod archive;
+mod batch_schedule;
 mod demand;
 mod global_ai;
 mod incremental;
 mod overview;
+mod relation_batches;
 mod scope;
 mod settings;
 mod small_record;
@@ -508,6 +510,7 @@ impl AtlasBridge {
                 "attempted":progress_result.map_or(p.cursor, |result| result.attempted),
                 "total":p.total,
                 "batchSize":p.batch_size(),
+                "relationPages":p.relation_pages(),
                 "resumable":scope_state.is_none(),
             })),
             "analysisBudgetDefaults":AnalysisConfig::default(),
@@ -1245,6 +1248,7 @@ impl AtlasBridge {
                 session.scope_analysis = None;
                 self.analyze_demand_scope(session, project, node_id)
             }
+            "archive-file-page" => self.read_archive_file_page(session, project, payload),
             "file-focus-applied" => {
                 let command_id = required(payload, "commandId")?;
                 // 旧页面的迟到确认不能清除后来发起的文件分析。
@@ -2775,6 +2779,7 @@ fn validate_ui_context(session: &Session, message: &Message) -> Result<()> {
     let sensitive = matches!(
         message.kind.as_str(),
         "select-node"
+            | "archive-file-page"
             | "analyze-scope"
             | "open-source"
             | "semantic"

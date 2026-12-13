@@ -172,10 +172,18 @@ fn full_analysis_ack_is_small_batches_only_send_progress_and_final_state_is_sent
         "ack must not parse sources synchronously"
     );
     let id = timer(ack);
-    for completed in (1..=8).map(|batch| batch * 8) {
+    let mut completed = 0u64;
+    let mut batch_limit = ack["analysisProgress"]["batchSize"].as_u64().unwrap();
+    let mut progress_updates = 0;
+    let mut final_state = Value::Null;
+    for _ in 0..128 {
         let messages = tick(&mut plugin, &host, &id);
         assert_eq!(messages.len(), 1);
         let update = &messages[0];
+        if update["type"] == "state" {
+            final_state = update["data"].clone();
+            break;
+        }
         assert_eq!(update["type"], "analysis-progress");
         assert_eq!(update["data"]["projectId"], ack["projectId"]);
         assert_eq!(update["data"]["projectRoot"], ROOT);
@@ -184,12 +192,24 @@ fn full_analysis_ack_is_small_batches_only_send_progress_and_final_state_is_sent
             ack["analysisTask"]["id"]
         );
         assert_eq!(update["data"]["analysisTask"]["status"], "running");
-        assert_eq!(
-            update["data"]["analysisTask"]["result"]["completed"],
-            completed
+        let next_completed = update["data"]["analysisTask"]["result"]["completed"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            next_completed > completed && next_completed - completed <= batch_limit,
+            "each committed prefix must respect the previously reported target limit"
         );
-        assert_eq!(update["data"]["analysisProgress"]["completed"], completed);
+        assert_eq!(
+            update["data"]["analysisProgress"]["completed"],
+            next_completed
+        );
         assert_eq!(update["data"]["analysisProgress"]["total"], 65);
+        batch_limit = update["data"]["analysisProgress"]["batchSize"]
+            .as_u64()
+            .unwrap();
+        assert!((1..=32).contains(&batch_limit));
+        completed = next_completed;
+        progress_updates += 1;
         assert!(update["data"].get("workspace").is_none());
         assert!(
             update["data"].get("graph").is_none(),
@@ -197,10 +217,10 @@ fn full_analysis_ack_is_small_batches_only_send_progress_and_final_state_is_sent
         );
         assert!(update.to_string().len() < 8192);
     }
-    let messages = tick(&mut plugin, &host, &id);
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["type"], "state");
-    let final_state = &messages[0]["data"];
+    assert!(
+        progress_updates > 0 && final_state.is_object(),
+        "bounded progress must end with one final state"
+    );
     assert_eq!(final_state["analysisTask"]["id"], ack["analysisTask"]["id"]);
     assert_eq!(final_state["analysisTask"]["status"], "completed");
     assert_eq!(final_state["analysisMode"], "full");
@@ -249,7 +269,10 @@ fn queued_refresh_timer_during_full_analysis_cannot_retransmit_the_old_map() {
     let progress = tick(&mut plugin, &host, &timer(&ack));
     assert_eq!(progress.len(), 1);
     assert_eq!(progress[0]["type"], "analysis-progress");
-    assert_eq!(progress[0]["data"]["analysisProgress"]["completed"], 8);
+    assert_eq!(
+        progress[0]["data"]["analysisProgress"]["completed"],
+        ack["analysisProgress"]["batchSize"]
+    );
     assert!(progress[0]["data"].get("graph").is_none());
 }
 
@@ -1098,17 +1121,27 @@ fn analyze_current_reads_one_level_only_and_merges_across_clicks_and_reloads() {
 
 #[test]
 fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
-    let (host, mut plugin) = fixture(27);
+    let (host, mut plugin) = fixture(64);
     let catalog = success(&mut plugin, &host, "ready", json!({}));
     let started = success(&mut plugin, &host, "analyze-project", json!({}));
     let old_timer = timer(&started);
-    for expected in [8, 16] {
+    let mut committed = 0u64;
+    let mut batch_limit = started["analysisProgress"]["batchSize"].as_u64().unwrap();
+    for _ in 0..2 {
         let update = tick(&mut plugin, &host, &old_timer);
-        assert_eq!(update[0]["data"]["analysisProgress"]["completed"], expected);
+        assert_eq!(update[0]["type"], "analysis-progress");
+        let next = update[0]["data"]["analysisProgress"]["completed"]
+            .as_u64()
+            .unwrap();
+        assert!(next > committed && next - committed <= batch_limit && next < 65);
+        committed = next;
+        batch_limit = update[0]["data"]["analysisProgress"]["batchSize"]
+            .as_u64()
+            .unwrap();
     }
     let checkpoint = cached_text(&host, PROGRESS);
     let stored: Value = serde_json::from_str(&checkpoint).unwrap();
-    assert_eq!(stored["cursor"], 16);
+    assert_eq!(stored["cursor"], committed);
     let cancelled = success(
         &mut plugin,
         &host,
@@ -1116,7 +1149,7 @@ fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
         json!({"taskId":started["analysisTask"]["id"]}),
     );
     assert_eq!(cancelled["analysisTask"]["status"], "cancelled");
-    assert_eq!(cancelled["analysisResume"]["completed"], 16);
+    assert_eq!(cancelled["analysisResume"]["completed"], committed);
     assert_eq!(cached_text(&host, PROGRESS), checkpoint);
 
     let mut resumed_plugin = Main::default();
@@ -1130,13 +1163,13 @@ fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
         "cold ready must not deserialize stage graph"
     );
     assert_eq!(ready["analysisTask"]["status"], "cancelled");
-    assert_eq!(ready["analysisResume"]["completed"], 16);
-    assert_eq!(ready["analysisResume"]["total"], 28);
+    assert_eq!(ready["analysisResume"]["completed"], committed);
+    assert_eq!(ready["analysisResume"]["total"], 65);
     let resumed = success(&mut resumed_plugin, &host, "analysis-resume", json!({}));
     assert_eq!(resumed["analysisTask"]["status"], "running");
     assert_ne!(resumed["analysisTask"]["id"], started["analysisTask"]["id"]);
-    assert_eq!(resumed["analysisProgress"]["completed"], 16);
-    assert_eq!(resumed["analysisProgress"]["total"], 28);
+    assert_eq!(resumed["analysisProgress"]["completed"], committed);
+    assert_eq!(resumed["analysisProgress"]["total"], 65);
     // 过期的旧定时器不继续旧任务，不移动新的游标。
     let before = host.view_messages().len();
     resumed_plugin.handle_events(&[Event::Timer(old_timer)], &host.invocation());
@@ -1152,13 +1185,13 @@ fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
             messages[0]["data"]["analysisProgress"]["completed"]
                 .as_u64()
                 .unwrap()
-                >= 16,
+                >= committed,
             "paged input validation leaves the committed cursor unchanged"
         );
     }
     assert_eq!(completed["analysisTask"]["status"], "completed");
-    assert_eq!(completed["analysisArchive"]["completed"], 28);
-    assert_eq!(completed["analysisArchive"]["retainedFiles"], 28);
+    assert_eq!(completed["analysisArchive"]["completed"], 65);
+    assert_eq!(completed["analysisArchive"]["retainedFiles"], 65);
     assert_eq!(cached_text(&host, PROGRESS), "null");
     let restored = read_archived_file(&mut resumed_plugin, &host, "src/item_000.rs");
     assert_eq!(restored["analysisArchive"]["loadedForReading"], true);
@@ -1175,10 +1208,17 @@ fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
 fn older_analysis_rules_require_a_new_run_without_deleting_saved_records() {
     use openidea_plugin_treedeep_atlas::model::AnalysisConfig;
 
-    let (host, mut plugin) = fixture(10);
+    let (host, mut plugin) = fixture(64);
     let initial = success(&mut plugin, &host, "ready", json!({}));
     let started = success(&mut plugin, &host, "analyze-project", json!({}));
-    tick(&mut plugin, &host, &timer(&started));
+    let first = tick(&mut plugin, &host, &timer(&started));
+    let committed = first[0]["data"]["analysisTask"]["result"]["completed"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        committed > 0 && committed < 65,
+        "fixture must retain a resumable prefix"
+    );
     success(
         &mut plugin,
         &host,
@@ -1196,7 +1236,7 @@ fn older_analysis_rules_require_a_new_run_without_deleting_saved_records() {
         ),
     );
     let mut progress: Value = serde_json::from_str(&cached_text(&host, PROGRESS)).unwrap();
-    assert_eq!(progress["cursor"], 8);
+    assert_eq!(progress["cursor"], committed);
     progress["configHash"] = json!(legacy);
     let old_run = progress["archive"]["runId"].as_str().unwrap().to_owned();
     let legacy_progress = progress.to_string();
@@ -1234,7 +1274,7 @@ fn older_analysis_rules_require_a_new_run_without_deleting_saved_records() {
     assert_ne!(fresh["analysisTask"]["id"], started["analysisTask"]["id"]);
     let complete = drain_archive_task(&mut restarted, &host, &fresh);
     assert_eq!(complete["analysisTask"]["status"], "completed");
-    assert_eq!(complete["analysisArchive"]["completed"], 11);
+    assert_eq!(complete["analysisArchive"]["completed"], 65);
     assert_ne!(complete["analysisArchive"]["runId"], json!(old_run));
     assert_eq!(
         serde_json::to_value(store.archive_summary(&old_run).unwrap()).unwrap(),
@@ -1248,7 +1288,11 @@ fn status_heartbeat_detects_old_wasm_instance_without_restarting_the_scan() {
     let (host, mut plugin) = fixture(22);
     let ready = success(&mut plugin, &host, "ready", json!({}));
     let started = success(&mut plugin, &host, "analyze-project", json!({}));
-    tick(&mut plugin, &host, &timer(&started));
+    let first = tick(&mut plugin, &host, &timer(&started));
+    let committed = first[0]["data"]["analysisTask"]["result"]["completed"]
+        .as_u64()
+        .unwrap();
+    assert!(committed > 0 && committed < 23);
     let progress = cached_text(&host, PROGRESS);
     let mut restarted = Main::default();
     restarted.activate(&host.context("treedeep.atlas")).unwrap();
@@ -1258,7 +1302,7 @@ fn status_heartbeat_detects_old_wasm_instance_without_restarting_the_scan() {
         started["analysisTask"]["id"]
     );
     assert_eq!(heartbeat["analysisTask"]["status"], "cancelled");
-    assert_eq!(heartbeat["analysisResume"]["completed"], 8);
+    assert_eq!(heartbeat["analysisResume"]["completed"], committed);
     assert_eq!(heartbeat["analysisResume"]["total"], 23);
     assert!(heartbeat["analysisProgress"].is_null());
     assert!(
@@ -1272,7 +1316,7 @@ fn status_heartbeat_detects_old_wasm_instance_without_restarting_the_scan() {
     );
     let after = success(&mut restarted, &host, "ready", json!({}));
     assert_eq!(after["graph"]["snapshotId"], ready["graph"]["snapshotId"]);
-    assert_eq!(after["analysisResume"]["completed"], 8);
+    assert_eq!(after["analysisResume"]["completed"], committed);
 }
 
 fn drain_archive_task(plugin: &mut Main, host: &MockHost, started: &Value) -> Value {
@@ -1363,7 +1407,11 @@ fn archive_manifest_ahead_of_generation_zero_checkpoint_is_resumed_without_repla
     let initial_checkpoint = cached_text(&host, PROGRESS);
     host.open_editor(PROGRESS, "json", &initial_checkpoint, &[]);
     let first = tick(&mut plugin, &host, &timer(&started));
-    assert_eq!(first[0]["data"]["analysisArchive"]["completed"], 8);
+    let committed = first[0]["data"]["analysisArchive"]["completed"]
+        .as_u64()
+        .unwrap();
+    assert!(committed > 0 && committed < 20);
+    assert_eq!(json!(committed), started["analysisProgress"]["batchSize"]);
     assert_eq!(cached_text(&host, PROGRESS), initial_checkpoint);
     let committed_generation = first[0]["data"]["analysisArchive"]["generation"].clone();
     // Restore disk readability while retaining the old valid checkpoint as if a process
@@ -1372,17 +1420,42 @@ fn archive_manifest_ahead_of_generation_zero_checkpoint_is_resumed_without_repla
     let mut restarted = Main::default();
     restarted.activate(&host.context("treedeep.atlas")).unwrap();
     let ready = success(&mut restarted, &host, "ready", json!({}));
-    assert_eq!(ready["analysisResume"]["completed"], 8);
+    assert_eq!(ready["analysisResume"]["completed"], committed);
     let resumed = success(&mut restarted, &host, "analysis-resume", json!({}));
-    assert_eq!(resumed["analysisProgress"]["completed"], 8);
+    assert_eq!(resumed["analysisProgress"]["completed"], committed);
     assert_eq!(
         resumed["analysisArchive"]["generation"],
         committed_generation
     );
-    let done = drain_archive_task(&mut restarted, &host, &resumed);
+    let mut previous_completed = committed;
+    let mut previous_generation = committed_generation.as_u64().unwrap();
+    let mut done = Value::Null;
+    for _ in 0..128 {
+        let messages = tick(&mut restarted, &host, &timer(&resumed));
+        assert_eq!(messages.len(), 1);
+        let data = &messages[0]["data"];
+        let next_completed = data["analysisTask"]["result"]["completed"]
+            .as_u64()
+            .unwrap();
+        let generation = data["analysisArchive"]["generation"].as_u64().unwrap();
+        assert!(next_completed >= previous_completed);
+        assert_eq!(
+            generation,
+            previous_generation + u64::from(next_completed > previous_completed),
+            "validation cannot replay an already committed batch or publish a duplicate generation"
+        );
+        previous_completed = next_completed;
+        previous_generation = generation;
+        if data["analysisTask"]["status"] == "completed" {
+            done = data.clone();
+            break;
+        }
+        assert_eq!(data["analysisTask"]["status"], "running");
+    }
+    assert_eq!(done["analysisTask"]["status"], "completed");
     assert_eq!(done["analysisArchive"]["completed"], 20);
     assert_eq!(done["analysisArchive"]["retainedFiles"], 20);
-    assert_eq!(done["analysisArchive"]["generation"], 3);
+    assert_eq!(done["analysisArchive"]["generation"], previous_generation);
 }
 
 #[test]

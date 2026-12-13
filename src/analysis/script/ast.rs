@@ -377,11 +377,21 @@ impl Extractor<'_, '_> {
         if path.is_empty() || self.engine.is_batch_context(&self.file.path) {
             return;
         }
+        let source_range = self.file.range(span.start as usize..span.end as usize);
+        if !self
+            .engine
+            .accepts_relation_at(&self.owner, kind, &self.file.path, &source_range)
+        {
+            return;
+        }
         let estimated = path.iter().map(String::len).sum::<usize>() + self.owner.len() + 192;
         if self.module.relations.len() >= self.max_relations
             || self.module.pending_bytes.saturating_add(estimated) > self.max_relation_bytes
         {
             self.module.limited = true;
+            self.engine.limitation(
+                "script-pending-limit: candidate relation queue exceeded its working window",
+            );
             return;
         }
         self.module.pending_bytes += estimated;

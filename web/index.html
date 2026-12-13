@@ -111,6 +111,11 @@
               <div class="edge-selection" id="edge-selection" hidden><span id="edge-selection-text"></span><button class="text-button" id="clear-edge-selection" aria-label="取消连线选择">取消选择</button></div>
             </div>
             <div id="graph-archive-summary" class="graph-archive-summary" role="status" hidden></div>
+            <div id="archive-file-pages" class="archive-file-pages" role="group" aria-label="当前文件关系分片" aria-busy="false" hidden>
+              <span id="archive-file-page-label" role="status"></span>
+              <button id="archive-file-first" class="text-button" type="button" hidden>返回首片</button>
+              <button id="archive-file-next" class="text-button" type="button" disabled>下一片</button>
+            </div>
             <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击节点在 Atlas 中阅读；双击聚焦，最大化时双击打开详情。右键节点可聚焦、查看上下游、保留、隐藏、打开阅读向导或跳转 Source。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
               <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-candidate" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-candidate)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
               <div class="graph-empty" id="graph-empty"><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>

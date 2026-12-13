@@ -29,6 +29,39 @@ pub(super) struct Head {
     pub manifest: Blob,
 }
 
+// An initial commit also needs a recoverable prefix. This marker represents
+// exactly the empty archive for one run/root, never an arbitrary damaged head.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyHead {
+    format: u32,
+    kind: String,
+    run: String,
+    root: String,
+}
+
+pub(super) fn empty_head(run: &str, root: &str) -> Result<String, String> {
+    bounded_json(
+        &EmptyHead {
+            format: FORMAT,
+            kind: "empty-prefix".into(),
+            run: run.into(),
+            root: root.into(),
+        },
+        8192,
+    )
+}
+
+fn is_empty_head(raw: &str, run: &str, root: &str) -> bool {
+    raw.len() <= 8192
+        && serde_json::from_str::<EmptyHead>(raw).is_ok_and(|head| {
+            head.format == FORMAT
+                && head.kind == "empty-prefix"
+                && head.run == run
+                && head.root == root
+        })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Chunk {
@@ -52,6 +85,9 @@ pub(super) type RecordIndex = BTreeMap<String, Locator>;
 pub(super) struct InputRecord {
     pub input: ArchiveInput,
     pub latest: Option<u64>,
+    /// First page of a complete multi-page file. Missing in legacy single batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<u64>,
 }
 pub(super) type InputIndex = BTreeMap<String, InputRecord>;
 
@@ -316,6 +352,9 @@ impl AtlasStore<'_> {
                     continue;
                 }
             };
+            if path == previous_head_path(run) && is_empty_head(&raw, run, &self.project_root) {
+                return Ok(None);
+            }
             match self.archive_manifest_for_head(run, &raw) {
                 Ok(manifest) => return Ok(Some((raw, manifest))),
                 Err(error) => {

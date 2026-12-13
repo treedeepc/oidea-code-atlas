@@ -156,4 +156,63 @@ describe("分片归档预算与当前工作图", () => {
     const gate = new AnalysisBudgetNoticeGate(); gate.update(s);
     expect(gate.pending).toBeNull();
   });
+  test("全项目工作图触限时用量来自归档，八项累计值不再误报未记录", () => {
+    const s = state();
+    // 宿主全项目回包没有片段 analysisUsage；顶部与预算详情应读取同一份归档。
+    s.analysisUsage = null;
+    s.analysisCounts = null;
+    s.analysisArchive.completed = s.analysisTask.result.completed = 130;
+    Object.assign(s.analysisArchive.usage, { maxFiles: 130, maxNodes: 6285, maxEdges: 22298 });
+    const evidence = { code: "maxEdgeBytes", unit: "bytes", limit: 4 * MiB, observed: 5326344 };
+    s.graph.coverage.budgetExceeded = [evidence];
+    const notice = analysisBudgetNotice(s);
+    expect(notice.archived).toBe(true);
+    expect(notice.workingWindow).toBe(true);
+    expect(notice.usage).toEqual(s.analysisArchive.usage);
+    expect(notice.usage.maxNodes).toBe(6285);
+    expect(notice.usage.maxEdges).toBe(22298);
+    expect(notice.limits.maxEdgeBytes).toBe(256 * MiB);
+    expect(notice.limits.maxNodes).toBe(500000);
+    expect(notice.entries).toEqual([{ code: evidence.code, limit: evidence.limit, observed: evidence.observed }]);
+    expect(notice.triggerLimits.maxEdgeBytes).toBe(4 * MiB);
+    expect(notice.settingsChanged).toBe(false);
+    expect(notice.superseded).toBe(false);
+    // 触发时试图生成的 5.08 MiB 不是已归档用量。
+    expect(notice.usage.maxEdgeBytes).not.toBe(evidence.observed);
+    const gate = new AnalysisBudgetNoticeGate(); gate.update(s);
+    expect(gate.pending).not.toBeNull();
+  });
+
+  test("内部窗口停止展示本任务触限证据和已提交用量，不沿用旧工作图诊断", () => {
+    const s = state();
+    s.status = "paused"; s.analysisUsage = null;
+    s.analysisProgress = { cursor: 400, total: 450 };
+    s.analysisTask.status = "cancelled"; s.analysisTask.reason = "working-set-limit";
+    const evidence = { code: "maxEdgeBytes", unit: "bytes", limit: 4 * MiB, observed: 5326344 };
+    s.analysisTask.result.budgetExceeded = [evidence];
+    s.graph.coverage.budgetExceeded = [{ code: "maxNodes", limit: 6000, observed: 6001, unit: "nodes" }];
+    const notice = analysisBudgetNotice(s);
+    expect(notice.taskStopped).toBe(true);
+    expect(notice.workingWindow).toBe(true);
+    expect(notice.entries).toEqual([{ code: evidence.code, limit: evidence.limit, observed: evidence.observed }]);
+    expect(notice.usage).toEqual(s.analysisArchive.usage);
+    expect(notice.limits.maxEdgeBytes).toBe(256 * MiB);
+    expect(notice.reasons.join(" ")).toContain("被拒批次未纳入");
+  });
+
+  test("全项目窗口缺失或错配归档仍保留未知，不借用观测量填零", () => {
+    for (const key of ["projectId", "taskId", "workingSnapshotId"]) {
+      const s = state(); s.analysisUsage = null;
+      s.analysisArchive[key] = "unrelated";
+      s.graph.coverage.budgetExceeded = [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 5326344, unit: "bytes" }];
+      const notice = analysisBudgetNotice(s);
+      expect(notice.archived).toBe(false);
+      expect(Object.values(notice.usage).every(value => value === null)).toBe(true);
+    }
+    const s = state(); s.analysisUsage = null;
+    s.graph.coverage.budgetExceeded = [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 5326344, unit: "bytes" }];
+    s.analysisArchive.usage.maxEdgeBytes = 0;
+    expect(analysisBudgetNotice(s).usage.maxEdgeBytes).toBe(0);
+  });
+
 });

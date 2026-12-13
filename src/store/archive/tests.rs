@@ -733,3 +733,498 @@ fn recovery_retry_never_overwrites_the_only_valid_previous_head() {
             .is_some()
     );
 }
+
+fn file_transaction_fixture() -> (ProjectInput, Graph, Graph, Graph) {
+    let mut input = project("rust", "a");
+    input
+        .files
+        .iter_mut()
+        .find(|file| file.path == "src/a.rs")
+        .unwrap()
+        .text =
+        "pub fn a() { crate::shared(); crate::shared(); crate::shared(); crate::shared(); }\n"
+            .into();
+    let targets = vec!["src/a.rs".into()];
+    let graph = crate::analysis::analyze_batch(&input, &targets).unwrap();
+    assert!(graph.coverage.budget_exceeded.is_empty());
+    assert!(
+        graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls")
+            .count()
+            >= 4
+    );
+    let mut first = graph.clone();
+    let mut second = graph.clone();
+    let nonstructural: BTreeSet<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind != "contains")
+        .enumerate()
+        .filter(|(index, _)| index % 2 == 0)
+        .map(|(_, edge)| edge.id.clone())
+        .collect();
+    first
+        .edges
+        .retain(|edge| edge.kind == "contains" || nonstructural.contains(&edge.id));
+    second
+        .edges
+        .retain(|edge| edge.kind == "contains" || !nonstructural.contains(&edge.id));
+    (input, graph, first, second)
+}
+
+fn file_transaction_batch<'a>(
+    graph: &'a Graph,
+    inputs: &'a [ArchiveInput],
+    targets: &'a [String],
+    previous: u64,
+    completed: usize,
+) -> ArchiveBatch<'a> {
+    let mut result = batch(graph, inputs, previous);
+    result.completed_files = Some(targets);
+    result.progress.completed = completed;
+    result.progress.retained = completed;
+    result
+}
+
+#[test]
+fn file_transaction_publishes_all_parts_atomically_with_exact_unique_usage() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let (input, graph, first, second) = file_transaction_fixture();
+    let inputs = credentials(&input);
+    let targets = vec!["src/a.rs".to_owned()];
+    let first_batch = file_transaction_batch(&first, &inputs, &targets, 0, 1);
+    let second_batch = file_transaction_batch(&second, &inputs, &targets, 0, 1);
+    let first_token = store
+        .begin_archive_file_transaction("parts", &first_batch)
+        .unwrap();
+    assert!(store.archive_summary("parts").unwrap().is_none());
+    assert!(
+        store
+            .archive_file("parts", "src/a.rs", &working_config())
+            .unwrap()
+            .is_none()
+    );
+    let roundtrip = serde_json::from_str(&serde_json::to_string(&first_token).unwrap()).unwrap();
+    let last_token = store
+        .stage_archive_file_transaction(&roundtrip, &second_batch)
+        .unwrap();
+    assert_eq!(
+        last_token,
+        store
+            .stage_archive_file_transaction(&first_token, &second_batch)
+            .unwrap()
+    );
+    assert!(store.archive_summary("parts").unwrap().is_none());
+    let summary = store.commit_archive_file_transaction(&last_token).unwrap();
+    assert_eq!(summary.generation, 2);
+    assert_eq!(summary.progress.completed, 1);
+    assert_eq!(summary.progress.retained, 1);
+    assert_eq!(summary.node_count, graph.nodes.len());
+    assert_eq!(summary.edge_count, graph.edges.len());
+    assert_eq!(summary.input_files, inputs.len());
+    assert_eq!(
+        summary.input_bytes,
+        inputs.iter().map(|input| input.bytes).sum::<u64>()
+    );
+    assert_eq!(
+        summary,
+        store.commit_archive_file_transaction(&last_token).unwrap()
+    );
+    let first_page = store
+        .archive_file("parts", "src/a.rs", &working_config())
+        .unwrap()
+        .unwrap();
+    assert_eq!((first_page.page_index, first_page.page_count), (1, 2));
+    let second_page = store
+        .archive_file_page(
+            "parts",
+            "src/a.rs",
+            first_page.next_cursor.as_deref(),
+            &working_config(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((second_page.page_index, second_page.page_count), (2, 2));
+    assert!(second_page.next_cursor.is_none());
+    let edges: BTreeSet<_> = first_page
+        .graph
+        .edges
+        .iter()
+        .chain(second_page.graph.edges.iter())
+        .map(|edge| &edge.id)
+        .collect();
+    assert_eq!(edges, graph.edges.iter().map(|edge| &edge.id).collect());
+    for page in [first_page, second_page] {
+        assert!(json_bytes(&page.graph.edges).unwrap() <= 4 * 1024 * 1024);
+        assert!(json_bytes(&page.graph).unwrap() <= 12 * 1024 * 1024);
+        let nodes: BTreeSet<_> = page.graph.nodes.iter().map(|node| &node.id).collect();
+        assert!(
+            page.graph
+                .edges
+                .iter()
+                .all(|edge| nodes.contains(&edge.from) && nodes.contains(&edge.to))
+        );
+        assert!(
+            page.graph
+                .nodes
+                .iter()
+                .all(|node| node.parent_id.as_ref().is_none_or(|id| nodes.contains(id)))
+        );
+    }
+}
+
+#[test]
+fn file_transaction_failed_stage_and_partial_commit_keep_the_old_file_prefix() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let prior_input = project("rust", "b");
+    let prior_graph = analyze(&prior_input).unwrap();
+    let prior_inputs = credentials(&prior_input);
+    let prior = store
+        .append_archive_batch("parts", &batch(&prior_graph, &prior_inputs, 0))
+        .unwrap();
+    let (input, _, first, second) = file_transaction_fixture();
+    let inputs = credentials(&input);
+    let targets = vec!["src/a.rs".to_owned()];
+    let token = store
+        .begin_archive_file_transaction(
+            "parts",
+            &file_transaction_batch(&first, &inputs, &targets, 1, 2),
+        )
+        .unwrap();
+    *files.fail.borrow_mut() = Some("/batches/".into());
+    assert!(
+        store
+            .stage_archive_file_transaction(
+                &token,
+                &file_transaction_batch(&second, &inputs, &targets, 1, 2)
+            )
+            .is_err()
+    );
+    assert_eq!(store.archive_summary("parts").unwrap().unwrap(), prior);
+    assert!(
+        store
+            .archive_file("parts", "src/b.rs", &working_config())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .archive_file("parts", "src/a.rs", &working_config())
+            .unwrap()
+            .is_none()
+    );
+    *files.fail.borrow_mut() = None;
+    let token = store
+        .stage_archive_file_transaction(
+            &token,
+            &file_transaction_batch(&second, &inputs, &targets, 1, 2),
+        )
+        .unwrap();
+    *files.partial.borrow_mut() = Some("/head.json".into());
+    assert!(store.commit_archive_file_transaction(&token).is_err());
+    assert_eq!(store.archive_summary("parts").unwrap().unwrap(), prior);
+    assert!(
+        store
+            .archive_file("parts", "src/a.rs", &working_config())
+            .unwrap()
+            .is_none()
+    );
+    *files.partial.borrow_mut() = None;
+    let committed = store.commit_archive_file_transaction(&token).unwrap();
+    assert_eq!((committed.generation, committed.progress.completed), (3, 2));
+    assert_eq!(
+        store
+            .archive_file("parts", "src/a.rs", &working_config())
+            .unwrap()
+            .unwrap()
+            .page_count,
+        2
+    );
+}
+
+#[test]
+fn file_transaction_rejects_changed_credentials_and_stale_base_head() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let (input, _, first, second) = file_transaction_fixture();
+    let inputs = credentials(&input);
+    let targets = vec!["src/a.rs".to_owned()];
+    let token = store
+        .begin_archive_file_transaction(
+            "parts",
+            &file_transaction_batch(&first, &inputs, &targets, 0, 1),
+        )
+        .unwrap();
+    let mut wrong = file_transaction_batch(&second, &inputs, &targets, 0, 1);
+    wrong.config_hash = "changed-saved-config".into();
+    assert!(
+        store
+            .stage_archive_file_transaction(&token, &wrong)
+            .unwrap_err()
+            .starts_with("STATE_CHANGED:")
+    );
+    assert!(store.archive_summary("parts").unwrap().is_none());
+    let mut damaged = token.clone();
+    damaged.state_hash = "0".repeat(64);
+    assert!(store.commit_archive_file_transaction(&damaged).is_err());
+    let other = project("rust", "b");
+    let graph = analyze(&other).unwrap();
+    let other_inputs = credentials(&other);
+    let committed = store
+        .append_archive_batch("parts", &batch(&graph, &other_inputs, 0))
+        .unwrap();
+    assert!(
+        store
+            .stage_archive_file_transaction(
+                &token,
+                &file_transaction_batch(&second, &inputs, &targets, 0, 1)
+            )
+            .unwrap_err()
+            .starts_with("STATE_CHANGED:")
+    );
+    assert!(
+        store
+            .commit_archive_file_transaction(&token)
+            .unwrap_err()
+            .starts_with("STATE_CHANGED:")
+    );
+    assert_eq!(store.archive_summary("parts").unwrap().unwrap(), committed);
+}
+
+#[test]
+fn file_page_cursors_bind_file_generation_and_complete_range() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let (input, _, first, second) = file_transaction_fixture();
+    let inputs = credentials(&input);
+    let targets = vec!["src/a.rs".to_owned()];
+    let token = store
+        .begin_archive_file_transaction(
+            "parts",
+            &file_transaction_batch(&first, &inputs, &targets, 0, 1),
+        )
+        .unwrap();
+    let token = store
+        .stage_archive_file_transaction(
+            &token,
+            &file_transaction_batch(&second, &inputs, &targets, 0, 1),
+        )
+        .unwrap();
+    store.commit_archive_file_transaction(&token).unwrap();
+    let cursor = store
+        .archive_file("parts", "src/a.rs", &working_config())
+        .unwrap()
+        .unwrap()
+        .next_cursor
+        .unwrap();
+    assert!(
+        store
+            .archive_file_page("parts", "src/lib.rs", Some(&cursor), &working_config())
+            .is_err()
+    );
+    let before = format!("parts:2:file:{}:0", content_hash("src/a.rs"));
+    let after = format!("parts:2:file:{}:3", content_hash("src/a.rs"));
+    for cursor in [&before, &after] {
+        assert!(
+            store
+                .archive_file_page("parts", "src/a.rs", Some(cursor), &working_config())
+                .is_err()
+        );
+    }
+    let mut extra = batch(&first, &inputs, 2);
+    extra.progress.completed = 2;
+    extra.progress.retained = 2;
+    store.append_archive_batch("parts", &extra).unwrap();
+    assert!(
+        store
+            .archive_file_page("parts", "src/a.rs", Some(&cursor), &working_config())
+            .unwrap_err()
+            .starts_with("STATE_CHANGED:")
+    );
+    let latest = store
+        .archive_file("parts", "src/a.rs", &working_config())
+        .unwrap()
+        .unwrap();
+    assert_eq!((latest.page_index, latest.page_count), (1, 1));
+    assert!(latest.next_cursor.is_none());
+}
+
+#[test]
+fn legacy_single_batch_file_index_needs_no_page_range_field() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let input = project("rust", "a");
+    let graph = analyze(&input).unwrap();
+    let inputs = credentials(&input);
+    store
+        .append_archive_batch("legacy", &batch(&graph, &inputs, 0))
+        .unwrap();
+    for (path, body) in files
+        .files
+        .borrow()
+        .iter()
+        .filter(|(path, _)| path.contains("/input-index/"))
+    {
+        assert!(!body.contains("\"first\""), "{path}");
+    }
+    let page = store
+        .archive_file("legacy", "src/a.rs", &working_config())
+        .unwrap()
+        .unwrap();
+    assert_eq!((page.page_index, page.page_count), (1, 1));
+    assert!(page.next_cursor.is_none());
+    let old: core::InputRecord =
+        serde_json::from_value(serde_json::json!({"input":inputs[0],"latest":1})).unwrap();
+    assert_eq!(old.first, None);
+}
+
+#[test]
+fn file_transaction_first_head_failure_preserves_empty_prefix_and_allows_restart() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let (input, _, first, second) = file_transaction_fixture();
+    let inputs = credentials(&input);
+    let targets = vec!["src/a.rs".to_owned()];
+    let first_batch = file_transaction_batch(&first, &inputs, &targets, 0, 1);
+    let second_batch = file_transaction_batch(&second, &inputs, &targets, 0, 1);
+    let token = store
+        .begin_archive_file_transaction("parts", &first_batch)
+        .unwrap();
+    let token = store
+        .stage_archive_file_transaction(&token, &second_batch)
+        .unwrap();
+    *files.partial.borrow_mut() = Some("/head.json".into());
+    assert!(store.commit_archive_file_transaction(&token).is_err());
+    assert!(store.archive_summary("parts").unwrap().is_none());
+    assert!(
+        store
+            .archive_file("parts", "src/a.rs", &working_config())
+            .unwrap()
+            .is_none()
+    );
+    *files.partial.borrow_mut() = None;
+    let restarted = store
+        .begin_archive_file_transaction("parts", &first_batch)
+        .unwrap();
+    let restarted = store
+        .stage_archive_file_transaction(&restarted, &second_batch)
+        .unwrap();
+    let summary = store.commit_archive_file_transaction(&restarted).unwrap();
+    assert_eq!((summary.generation, summary.progress.completed), (2, 1));
+    assert_eq!(
+        store
+            .archive_file("parts", "src/a.rs", &working_config())
+            .unwrap()
+            .unwrap()
+            .page_count,
+        2
+    );
+}
+
+#[test]
+fn empty_prefix_backup_requires_an_exact_run_and_root_identity() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    files
+        .write(&core::head_path("parts"), "{truncated")
+        .unwrap();
+    for (run, root) in [("another", "/repo"), ("parts", "/elsewhere")] {
+        files
+            .write(
+                &core::previous_head_path("parts"),
+                &core::empty_head(run, root).unwrap(),
+            )
+            .unwrap();
+        assert!(store.archive_summary("parts").is_err());
+    }
+    files
+        .write(&core::previous_head_path("parts"), "{truncated")
+        .unwrap();
+    assert!(store.archive_summary("parts").is_err());
+    files
+        .write(
+            &core::previous_head_path("parts"),
+            &core::empty_head("parts", "/repo").unwrap(),
+        )
+        .unwrap();
+    assert!(store.archive_summary("parts").unwrap().is_none());
+}
+
+#[test]
+fn file_transaction_accounts_for_larger_rehydrated_source_snapshots_before_staging() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let (input, _, mut first, mut second) = file_transaction_fixture();
+    let inputs = credentials(&input);
+    let targets = vec!["src/a.rs".to_owned()];
+    first.config.max_edge_bytes = json_bytes(&first.edges).unwrap() + 1;
+    assert!(json_bytes(&first.edges).unwrap() <= first.config.max_edge_bytes);
+    let error = store
+        .begin_archive_file_transaction(
+            "rehydrated",
+            &file_transaction_batch(&first, &inputs, &targets, 0, 1),
+        )
+        .unwrap_err();
+    assert!(error.starts_with("WORKING_SET:"));
+    assert!(error.contains("projection"));
+    assert!(files.files.borrow().is_empty());
+    let sufficient = json_bytes(&first.edges)
+        .unwrap()
+        .max(json_bytes(&second.edges).unwrap())
+        + 1024;
+    first.config.max_edge_bytes = sufficient;
+    second.config.max_edge_bytes = sufficient;
+    let token = store
+        .begin_archive_file_transaction(
+            "rehydrated",
+            &file_transaction_batch(&first, &inputs, &targets, 0, 1),
+        )
+        .unwrap();
+    let token = store
+        .stage_archive_file_transaction(
+            &token,
+            &file_transaction_batch(&second, &inputs, &targets, 0, 1),
+        )
+        .unwrap();
+    store.commit_archive_file_transaction(&token).unwrap();
+    let page = store
+        .archive_file("rehydrated", "src/a.rs", &first.config)
+        .unwrap()
+        .unwrap();
+    assert!(json_bytes(&page.graph.edges).unwrap() <= sufficient);
+    let last = store
+        .archive_file_page(
+            "rehydrated",
+            "src/a.rs",
+            page.next_cursor.as_deref(),
+            &first.config,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(json_bytes(&last.graph.edges).unwrap() <= sufficient);
+    assert!(last.next_cursor.is_none());
+}
+
+#[test]
+fn file_transaction_reserves_projection_header_diagnostics_before_staging() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let (input, _, mut first, _) = file_transaction_fixture();
+    let inputs = credentials(&input);
+    let targets = vec!["src/a.rs".to_owned()];
+    first.config.max_graph_bytes = json_bytes(&first).unwrap() + 16;
+    assert!(json_bytes(&first).unwrap() <= first.config.max_graph_bytes);
+    let error = store
+        .begin_archive_file_transaction(
+            "metadata",
+            &file_transaction_batch(&first, &inputs, &targets, 0, 1),
+        )
+        .unwrap_err();
+    assert!(error.starts_with("WORKING_SET:"));
+    assert!(error.contains("projection"));
+    assert!(files.files.borrow().is_empty());
+}

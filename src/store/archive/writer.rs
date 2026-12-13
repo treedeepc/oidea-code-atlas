@@ -2,9 +2,12 @@ use super::{core::*, *};
 use crate::{
     analysis::json_bytes,
     model::{GraphEdge, GraphNode, SourceAnchor, content_hash},
-    store::AtlasStore,
+    store::{AtlasStore, Files},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 enum Incoming<'a> {
     Node(&'a GraphNode),
@@ -288,6 +291,15 @@ impl AtlasStore<'_> {
         run: &str,
         batch: &ArchiveBatch<'_>,
     ) -> Result<ArchiveSummary, String> {
+        self.append_archive_batch_part(run, batch, None)
+    }
+
+    fn append_archive_batch_part(
+        &self,
+        run: &str,
+        batch: &ArchiveBatch<'_>,
+        file_first: Option<(&str, u64)>,
+    ) -> Result<ArchiveSummary, String> {
         validate_run(run)?;
         validate_batch(batch, &self.project_root)?;
         let loaded = self.archive_load(run)?;
@@ -387,6 +399,9 @@ impl AtlasStore<'_> {
                     }
                     if readable.contains(input.path.as_str()) {
                         old.latest = Some(ordinal);
+                        old.first = file_first
+                            .filter(|(path, _)| *path == input.path)
+                            .map(|(_, first)| first);
                     }
                 } else {
                     manifest.summary.input_files = manifest
@@ -402,6 +417,9 @@ impl AtlasStore<'_> {
                         InputRecord {
                             input: input.clone(),
                             latest: readable.contains(input.path.as_str()).then_some(ordinal),
+                            first: file_first
+                                .filter(|(path, _)| *path == input.path)
+                                .map(|(_, first)| first),
                         },
                     );
                 }
@@ -560,16 +578,31 @@ impl AtlasStore<'_> {
         let (text, head_text) =
             committed.ok_or_else(|| integrity("manifest byte accounting failed to converge"))?;
         self.archive_write_blob(run, "manifests", &text, MAX_MANIFEST)?;
-        if self.archive_load(run)?.map(|(head, _)| head) != old_head {
+        self.publish_archive_head(run, old_head.as_deref(), &head_text)?;
+        Ok(manifest.summary)
+    }
+
+    fn publish_archive_head(
+        &self,
+        run: &str,
+        old_head: Option<&str>,
+        head_text: &str,
+    ) -> Result<(), String> {
+        if self.archive_load(run)?.map(|(head, _)| head).as_deref() != old_head {
             return Err(changed("archive head changed before commit"));
         }
-        if let Some(previous) = &old_head
-            && self.files.read(&previous_head_path(run))?.as_deref() != Some(previous.as_str())
-        {
+        let empty_previous;
+        let previous = if let Some(previous) = old_head {
+            previous
+        } else {
+            empty_previous = empty_head(run, &self.project_root)?;
+            empty_previous.as_str()
+        };
+        if self.files.read(&previous_head_path(run))?.as_deref() != Some(previous) {
             // If recovery is already using this exact backup, never overwrite the
             // only valid head. A new backup is needed only while the primary is valid.
             let result = self.files.write(&previous_head_path(run), previous);
-            if self.files.read(&previous_head_path(run))?.as_deref() != Some(previous.as_str()) {
+            if self.files.read(&previous_head_path(run))?.as_deref() != Some(previous) {
                 return Err(result
                     .err()
                     .unwrap_or_else(|| integrity("previous head write was incomplete")));
@@ -577,12 +610,392 @@ impl AtlasStore<'_> {
         }
         // A complete verified new head is committed even if the host reports an
         // error after writing it. A partial write falls back to the old validated head.
-        let result = self.files.write(&head_path(run), &head_text);
-        if self.files.read(&head_path(run))?.as_deref() != Some(head_text.as_str()) {
+        let result = self.files.write(&head_path(run), head_text);
+        if self.files.read(&head_path(run))?.as_deref() != Some(head_text) {
             return Err(result
                 .err()
                 .unwrap_or_else(|| integrity("archive head write was incomplete")));
         }
+        Ok(())
+    }
+}
+
+// All data writes retain their ordinary immutable paths. Only the two mutable
+// commit pointers are virtual until the caller has produced every file part.
+// This reuses the exact append validation/accounting without exposing a partial
+// file to readers or collecting multiple resident Graphs.
+struct StagedHeadFiles<'a> {
+    files: &'a dyn Files,
+    head_path: String,
+    previous_path: String,
+    head: RefCell<Option<String>>,
+    previous: RefCell<Option<String>>,
+}
+
+impl<'a> StagedHeadFiles<'a> {
+    fn new(files: &'a dyn Files, run: &str, head: Option<String>) -> Self {
+        Self {
+            files,
+            head_path: head_path(run),
+            previous_path: previous_head_path(run),
+            head: RefCell::new(head),
+            previous: RefCell::new(None),
+        }
+    }
+}
+
+impl Files for StagedHeadFiles<'_> {
+    fn read(&self, path: &str) -> Result<Option<String>, String> {
+        if path == self.head_path {
+            Ok(self.head.borrow().clone())
+        } else if path == self.previous_path {
+            Ok(self.previous.borrow().clone())
+        } else {
+            self.files.read(path)
+        }
+    }
+
+    fn write(&self, path: &str, text: &str) -> Result<(), String> {
+        if path == self.head_path {
+            *self.head.borrow_mut() = Some(text.into());
+            Ok(())
+        } else if path == self.previous_path {
+            *self.previous.borrow_mut() = Some(text.into());
+            Ok(())
+        } else {
+            self.files.write(path, text)
+        }
+    }
+}
+
+const MAX_FILE_TRANSACTION: usize = 32 * 1024;
+const MAX_FILE_EDGE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileTransactionState {
+    format: u32,
+    run: String,
+    root: String,
+    base_generation: u64,
+    base_head: Option<String>,
+    staged_head: Option<String>,
+    identity: String,
+    target: String,
+    first: u64,
+    last: u64,
+}
+
+// Source snapshots are removed from canonical records and restored to the
+// archive snapshot on read. A producer page can therefore fit while its future
+// projection does not. Count that exact string replacement before publishing;
+// reserve the largest possible page-number diagnostic without loading a second
+// Graph or rereading every immutable record.
+fn validate_file_projection(graph: &Graph) -> Result<(), String> {
+    let snapshot = crate::model::stable_id("archive-snapshot", "projection-byte-budget");
+    let snapshot_bytes = json_bytes(&snapshot).map_err(integrity)?;
+    let project_bytes = |mut bytes: usize, sources: Vec<&SourceAnchor>| -> Result<usize, String> {
+        for source in sources {
+            bytes = bytes
+                .checked_sub(json_bytes(&source.snapshot_id).map_err(integrity)?)
+                .and_then(|bytes| bytes.checked_add(snapshot_bytes))
+                .ok_or_else(|| integrity("projection byte accounting overflow"))?;
+        }
+        Ok(bytes)
+    };
+    let node_bytes = project_bytes(
+        json_bytes(&graph.nodes).map_err(integrity)?,
+        graph
+            .nodes
+            .iter()
+            .filter_map(|node| node.source.as_ref())
+            .collect(),
+    )?;
+    let edge_bytes = project_bytes(
+        json_bytes(&graph.edges).map_err(integrity)?,
+        graph
+            .edges
+            .iter()
+            .filter_map(|edge| edge.source.as_ref())
+            .collect(),
+    )?;
+    // The reader deliberately charges one separator for every record, including
+    // the first one. Preserve that existing conservative resident limit.
+    let resident_nodes = node_bytes.saturating_add(usize::from(!graph.nodes.is_empty()));
+    let resident_edges = edge_bytes.saturating_add(usize::from(!graph.edges.is_empty()));
+    let graph_limit = graph.config.max_graph_bytes.min(MAX_BATCH);
+    let mut projected_header = header(graph);
+    projected_header.snapshot_id = snapshot;
+    // Keeping a false truncated flag here is conservative: a later generation
+    // replaces it with the shorter JSON value true. All other fields are stable.
+    projected_header.coverage.limitations.push(format!(
+        "archive-page: batch {}/{}; this is a bounded projection, cumulative usage is reported by the archive summary",
+        u64::MAX, u64::MAX
+    ));
+    let graph_bytes = json_bytes(&projected_header)
+        .map_err(integrity)?
+        .saturating_sub(4) // header's two empty arrays are replaced by the records
+        .saturating_add(node_bytes)
+        .saturating_add(edge_bytes);
+    if resident_nodes > graph.config.max_node_bytes
+        || resident_edges > graph.config.max_edge_bytes.min(MAX_FILE_EDGE_BYTES)
+        || resident_nodes.saturating_add(resident_edges) > graph_limit
+        || graph_bytes > graph_limit
+    {
+        return Err(working(
+            "file part cannot be reconstructed within its resident projection budget",
+        ));
+    }
+    Ok(())
+}
+
+fn file_transaction_target<'a>(batch: &'a ArchiveBatch<'_>) -> Result<&'a str, String> {
+    let Some([target]) = batch.completed_files else {
+        return Err(integrity(
+            "file transaction requires exactly one completed target",
+        ));
+    };
+    if !batch.graph.nodes.iter().any(|node| {
+        node.kind == "file"
+            && !node.analysis_context_only
+            && node
+                .source
+                .as_ref()
+                .is_some_and(|source| &source.path == target)
+    }) {
+        return Err(integrity(
+            "file transaction part is missing its target file",
+        ));
+    }
+    if !batch.graph.coverage.budget_exceeded.is_empty() {
+        return Err(working(
+            "file transaction cannot stage a budget-truncated part",
+        ));
+    }
+    if batch.graph.nodes.len() > batch.graph.config.max_nodes
+        || batch.graph.edges.len() > batch.graph.config.max_edges
+        || json_bytes(&batch.graph.nodes).map_err(integrity)? > batch.graph.config.max_node_bytes
+        || json_bytes(&batch.graph.edges).map_err(integrity)?
+            > batch.graph.config.max_edge_bytes.min(MAX_FILE_EDGE_BYTES)
+        || json_bytes(batch.graph).map_err(integrity)?
+            > batch.graph.config.max_graph_bytes.min(MAX_BATCH)
+    {
+        return Err(working(
+            "file transaction part exceeds its resident working window",
+        ));
+    }
+    validate_file_projection(batch.graph)?;
+    Ok(target)
+}
+
+fn file_transaction_identity(batch: &ArchiveBatch<'_>, target: &str) -> Result<String, String> {
+    let inputs: BTreeMap<_, _> = batch
+        .inputs
+        .iter()
+        .map(|input| (&input.path, input))
+        .collect();
+    let text = bounded_json(
+        &(
+            &batch.config_hash,
+            &batch.limits,
+            &batch.progress,
+            &batch.graph.project,
+            &batch.graph.config,
+            batch.graph.schema_version,
+            inputs,
+            target,
+        ),
+        MAX_MANIFEST,
+    )?;
+    Ok(content_hash(&text))
+}
+
+impl AtlasStore<'_> {
+    /// Stages the first complete bounded part of one file. No committed pointer
+    /// or file progress changes until commit_archive_file_transaction succeeds.
+    pub fn begin_archive_file_transaction(
+        &self,
+        run: &str,
+        batch: &ArchiveBatch<'_>,
+    ) -> Result<ArchiveFileTransaction, String> {
+        validate_run(run)?;
+        validate_batch(batch, &self.project_root)?;
+        let target = file_transaction_target(batch)?;
+        let loaded = self.archive_load(run)?;
+        let generation = loaded
+            .as_ref()
+            .map_or(0, |(_, manifest)| manifest.summary.generation);
+        let completed = loaded
+            .as_ref()
+            .map_or(0, |(_, manifest)| manifest.summary.progress.completed);
+        let retained = loaded
+            .as_ref()
+            .map_or(0, |(_, manifest)| manifest.summary.progress.retained);
+        if generation != batch.expected_generation
+            || completed.checked_add(1) != Some(batch.progress.completed)
+            || retained.checked_add(1) != Some(batch.progress.retained)
+        {
+            return Err(changed(
+                "file transaction must advance exactly one file from its committed prefix",
+            ));
+        }
+        let base_head = loaded.map(|(head, _)| head);
+        let state = FileTransactionState {
+            format: FORMAT,
+            run: run.into(),
+            root: self.project_root.clone(),
+            base_generation: generation,
+            staged_head: base_head.clone(),
+            base_head,
+            identity: file_transaction_identity(batch, target)?,
+            target: target.into(),
+            first: generation
+                .checked_add(1)
+                .ok_or_else(|| integrity("generation overflow"))?,
+            last: generation,
+        };
+        self.stage_file_transaction_state(state, batch)
+    }
+
+    /// Adds one independently bounded part. Inputs, target, saved configuration,
+    /// final file progress and original expected_generation must match begin.
+    /// Reusing the same input token after an interrupted stage is idempotent.
+    pub fn stage_archive_file_transaction(
+        &self,
+        token: &ArchiveFileTransaction,
+        batch: &ArchiveBatch<'_>,
+    ) -> Result<ArchiveFileTransaction, String> {
+        let state = self.load_file_transaction(token)?;
+        self.stage_file_transaction_state(state, batch)
+    }
+
+    fn load_file_transaction(
+        &self,
+        token: &ArchiveFileTransaction,
+    ) -> Result<FileTransactionState, String> {
+        validate_run(&token.run_id)?;
+        let state: FileTransactionState = self.archive_read_json(
+            &token.run_id,
+            "file-transactions",
+            &Blob {
+                h: token.state_hash.clone(),
+                b: token.state_bytes,
+            },
+            MAX_FILE_TRANSACTION,
+        )?;
+        if state.format != FORMAT
+            || state.run != token.run_id
+            || state.root != self.project_root
+            || !valid_hash(&state.identity)
+            || state.base_generation.checked_add(1) != Some(state.first)
+            || state.last < state.first
+            || state
+                .base_head
+                .as_ref()
+                .is_some_and(|head| head.len() > 4096)
+            || state
+                .staged_head
+                .as_ref()
+                .is_none_or(|head| head.len() > 4096)
+            || (state.base_generation == 0) != state.base_head.is_none()
+        {
+            return Err(integrity("invalid file transaction identity/layout"));
+        }
+        validate_input(&ArchiveInput {
+            path: state.target.clone(),
+            hash: "0".repeat(64),
+            ..Default::default()
+        })?;
+        Ok(state)
+    }
+
+    fn stage_file_transaction_state(
+        &self,
+        mut state: FileTransactionState,
+        batch: &ArchiveBatch<'_>,
+    ) -> Result<ArchiveFileTransaction, String> {
+        validate_batch(batch, &self.project_root)?;
+        let target = file_transaction_target(batch)?;
+        if batch.expected_generation != state.base_generation
+            || target != state.target
+            || file_transaction_identity(batch, target)? != state.identity
+            || self.archive_load(&state.run)?.map(|(head, _)| head) != state.base_head
+        {
+            return Err(changed(
+                "file transaction inputs, configuration or committed head changed",
+            ));
+        }
+        let virtual_files = StagedHeadFiles::new(self.files, &state.run, state.staged_head.clone());
+        let staging = AtlasStore::new(&virtual_files, &self.project_root);
+        let part = ArchiveBatch {
+            expected_generation: state.last,
+            config_hash: batch.config_hash.clone(),
+            graph: batch.graph,
+            inputs: batch.inputs,
+            completed_files: batch.completed_files,
+            progress: batch.progress.clone(),
+            limits: batch.limits.clone(),
+        };
+        let summary = staging.append_archive_batch_part(
+            &state.run,
+            &part,
+            Some((&state.target, state.first)),
+        )?;
+        if self.archive_load(&state.run)?.map(|(head, _)| head) != state.base_head {
+            return Err(changed("archive head changed while staging file part"));
+        }
+        state.last = summary.generation;
+        state.staged_head = virtual_files.head.into_inner();
+        let text = bounded_json(&state, MAX_FILE_TRANSACTION)?;
+        let blob =
+            self.archive_write_blob(&state.run, "file-transactions", &text, MAX_FILE_TRANSACTION)?;
+        Ok(ArchiveFileTransaction {
+            run_id: state.run,
+            state_hash: blob.h,
+            state_bytes: blob.b,
+        })
+    }
+
+    /// Publishes the complete file after the analysis caller has exhausted its
+    /// deterministic partitions. A failed stage/commit preserves the old prefix;
+    /// callers may drop an unpublished token and restart that file on recovery.
+    pub fn commit_archive_file_transaction(
+        &self,
+        token: &ArchiveFileTransaction,
+    ) -> Result<ArchiveSummary, String> {
+        let state = self.load_file_transaction(token)?;
+        let virtual_files = StagedHeadFiles::new(self.files, &state.run, state.staged_head.clone());
+        let staging = AtlasStore::new(&virtual_files, &self.project_root);
+        let (head, manifest) = staging
+            .archive_load(&state.run)?
+            .ok_or_else(|| integrity("staged file head is missing"))?;
+        if manifest.summary.generation != state.last {
+            return Err(integrity(
+                "staged file generation does not match transaction",
+            ));
+        }
+        let index_blob = manifest
+            .inputs
+            .get(&bucket(&state.target))
+            .ok_or_else(|| integrity("staged file index is missing"))?;
+        let index: InputIndex =
+            self.archive_read_json(&state.run, "input-index", index_blob, MAX_INDEX)?;
+        let record = index
+            .get(&state.target)
+            .ok_or_else(|| integrity("staged target is missing from input index"))?;
+        if record.first != Some(state.first) || record.latest != Some(state.last) {
+            return Err(integrity("staged file page range is incomplete"));
+        }
+        let current = self.archive_load(&state.run)?.map(|(head, _)| head);
+        if current.as_deref() == Some(head.as_str()) {
+            return Ok(manifest.summary);
+        }
+        if current != state.base_head {
+            return Err(changed(
+                "archive head changed before file transaction commit",
+            ));
+        }
+        self.publish_archive_head(&state.run, state.base_head.as_deref(), &head)?;
         Ok(manifest.summary)
     }
 }

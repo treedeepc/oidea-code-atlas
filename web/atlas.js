@@ -10,6 +10,7 @@ import {
 import { projectLanguages } from "./atlas-languages.js";
 import { canExplainNode, scopeMatchesNode, recordsForAiNode, aiRecordIsCurrent, scopeCoverageText } from "./atlas-ai-scope.js";
 import { analysisWorkingSetNotice } from "./atlas-analysis-state.js";
+import { installArchiveFilePager, relationPageProgressText } from "./atlas-archive-pages.js";
 import { mergeSettingsUpdate, settingsBackendLabel } from "./atlas-settings.js";
 import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
 import { renderMarkdownPreview, parseStreamingAnalysis } from "./atlas-markdown.js";
@@ -56,11 +57,18 @@ const analysisBudgets = installAnalysisBudgetUI({
     $("settings-status").textContent = "推荐预算已填入草稿；保存后更新目录，全项目分析需手动发起，当前地图会保留。";
   }
 });
+const archiveFilePager = installArchiveFilePager({ onRequest: payload => send("archive-file-page", payload) });
 const now = () => new Date().toISOString();
 const uid = prefix => prefix + "-" + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
 const selectedNode = () => graphIndex.nodes.get(view.selectedNode) || null;
 const revision = () => state.workspace.revision;
 const isBusy = type => [...ui.pending].some(id => gate.get(id)?.type === type);
+const archivePageBusy = () => [...ui.pending].some(id => {
+  const request = gate.get(id);
+  return request?.type === "archive-file-page" && request.projectId === currentProject(state) &&
+    request.root === state.projectRoot && request.snapshot === snapshot(state) &&
+    request.payload.path === state.analysisArchive?.filePage?.path;
+});
 const ANALYSIS_REQUESTS = new Set(["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current"]);
 const canResumeFullScan = () => state.analysisResume && Number.isInteger(state.analysisResume.completed) &&
   state.analysisResume.completed > 0 && state.analysisResume.total > state.analysisResume.completed &&
@@ -410,9 +418,10 @@ function send(type, payload = {}, meta = {}) {
   if (!connected) { showBanner("尚未连接宿主。请在 OpenIDEA 的 Atlas 工具窗口中打开此页面。", "warning"); return null; }
   const replaceDirectory = type === "analyze-scope" && payload.directoryAnalysis === true &&
     canReplaceDirectoryTask(graphIndex.nodes.get(payload.nodeId));
-  if (["refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current"].includes(type) && analysisBusy() && !replaceDirectory) {
+  if (["refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page"].includes(type) && analysisBusy() && !replaceDirectory) {
     toast("当前项目仍在分析，请等待完成或先停止当前任务。"); return null;
   }
+  if (type === "archive-file-page" && archivePageBusy()) return null;
   if (type === "analysis-cancel" && (state.analysisTask?.status !== "running" ||
       payload.taskId !== state.analysisTask.id || isBusy("analysis-cancel"))) return null;
   if (type === "open-source") {
@@ -462,7 +471,7 @@ function send(type, payload = {}, meta = {}) {
       }
       if (type === "save-config") $("settings-status").textContent =
         "尚未收到保存结果，输入已保留。请检查宿主状态后重试；当前不能确认配置或密钥是否已保存。";
-      const name = ({ ready: "载入目录", refresh: "更新目录", "analyze-project": "重新分析", "analysis-resume": "继续分析", "analyze-scope": "分析所选源码", "analyze-current": "解析当前", "analysis-cancel": "停止分析" })[type] || type;
+      const name = ({ ready: "载入目录", refresh: "更新目录", "analyze-project": "重新分析", "analysis-resume": "继续分析", "analyze-scope": "分析所选源码", "analyze-current": "解析当前", "archive-file-page": "读取关系分片", "analysis-cancel": "停止分析" })[type] || type;
       toast("尚未收到「" + name + "」的宿主回执。" +
         (analysisRunning() ? "当前分析状态与已保存进度仍保留。" : "输入已保留，可稍后重试。"), "error");
     }, type === "ai-request" ? 120000 : 45000));
@@ -1240,6 +1249,7 @@ function renderStatus() {
     array(state.graph?.nodes).length.toLocaleString("zh-CN") + " 个节点。其余已分析结果已保存，选择文件时加载。" : "";
   $("graph-archive-summary").hidden = !archive;
   $("graph-archive-summary").textContent = archiveSummary;
+  archiveFilePager.update(state, { loading: !connected || analysisBusy() || archivePageBusy() });
   const languages = projectLanguages(state.graph, ui.tab === "map" ? {
     focusedNode: view.focusedNode, analysisScope: ui.analysisScope, index: graphIndex
   } : {});
@@ -1252,7 +1262,9 @@ function renderStatus() {
   const progress = state.analysisProgress;
   const labels = { disconnected: "未连接宿主", loading: "正在分析", ready: "已就绪", catalog: "目录已就绪", empty: "等待分析",
     partial: "部分覆盖", limited: "覆盖受限", stale: "快照待更新", cached: "缓存快照", paused: "分析待续", error: "需要重试" };
-  const progressLabel = progress?.total > 0 ? ` · ${progress.completed} / ${progress.total} 文件` : " · 准备范围";
+  const relationProgress = relationPageProgressText(progress);
+  const progressLabel = (progress?.total > 0 ? ` · ${progress.completed} / ${progress.total} 文件` : " · 准备范围") +
+    (relationProgress ? " · " + relationProgress : "");
   $("connection-status").className = "status-pill " + status;
   const directoryTask = scopeTask();
   $("connection-status").lastElementChild.textContent = directoryTask ? directoryTask.status === "running" ?
@@ -1260,7 +1272,8 @@ function renderStatus() {
       directoryTask.reason === "relation-buffer-limit" ? "关系缓冲停止" : directoryTask.reason === "listing-limit" ? "目录清单受限" :
       directoryTask.status === "completed" ? "所选目录已分析" : directoryTask.status === "failed" ? "目录分析失败" : workingNotice?.label || "目录分析已停止" :
     status === "loading" && progress ? labels.loading + progressLabel : workingNotice?.label || fullCompletion?.label || labels[status] || status;
-  $("connection-status").title = [workingNotice?.message, fullCompletion?.tooltip, archiveSummary].filter(Boolean).join(" ");
+  $("connection-status").title = [workingNotice?.message, fullCompletion?.tooltip, archiveSummary,
+    relationProgress && "当前文件的关系分片暂存中；全部提交后才计入完成文件和累计用量。"].filter(Boolean).join(" ");
   $("project-name").textContent = state.graph?.project?.name || (state.projectRoot ? state.projectRoot.split("/").filter(Boolean).at(-1) : "源码阅读工作区");
   $("project-path").textContent = state.projectRoot || "等待项目上下文";
   $("refresh").disabled = !connected || busy;
@@ -1309,6 +1322,7 @@ function renderStatus() {
     (catalogPending() ? "尚未解析 · 按需读取" : budgetNotice ?
       "达到预算上限 · " + (budgetNotice.failed ? "本次范围未完成" : "已截断") :
       onDemandCoverageText(coverage) || (coverage.truncated ? "已截断" : state.status === "stale" ? "快照待更新" : "仅静态证据")) : "仅展示已获得的源码证据";
+  if (relationProgress) $("footer-coverage").textContent += " · " + relationProgress + "（本文件尚未提交）";
   $("footer-revision").textContent = ".atlas/ · " + (revision() ? "r" + revision() : "尚未保存");
   const noteDirty = [...ui.noteDrafts.values()].some(d => d.projectId === currentProject(state) && d.dirty);
   $("footer-dirty").textContent = noteDirty || ui.reading?.dirty ? "有未保存草稿" : ui.viewDirty ? "视图未保存" : "";

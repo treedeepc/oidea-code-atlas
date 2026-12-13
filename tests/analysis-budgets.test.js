@@ -24,7 +24,7 @@ function dialogDocument() {
   class Document extends EventTarget {
     constructor() {
       super(); this.nodeType = 9; this.visibilityState = "visible"; this.defaultView = { MutationObserver: Observer };
-      this.elements = new Map(["analysis-budget-dialog", "settings-dialog", "analysis-budget-summary", "analysis-budget-reasons",
+      this.elements = new Map(["analysis-budget-dialog", "settings-dialog", "analysis-budget-title", "analysis-budget-summary", "analysis-budget-reasons",
         "analysis-budget-current", "analysis-budget-limits-title", "analysis-budget-details", "analysis-budget-raw",
         "analysis-budget-continue", "close-analysis-budget", "analysis-budget-adjust", "restore-analysis-budgets",
         "analysis-budget-pending", "analysis-budget-pending-message", "analysis-budget-review", "analysis-budget-settings-status",
@@ -381,6 +381,41 @@ describe("预算提示去重与来源切换", () => {
 
 
 describe("真实用量与按需非模态限制提示", () => {
+
+  test("全项目弹窗明确区分本批窗口和累计归档，并显示八项已记录用量", () => {
+    const input = state({ analysisMode: "full", analysisUsage: null, analysisCounts: null });
+    input.workspace.config.analysis = { ...ANALYSIS_BUDGET_DEFAULTS };
+    input.graph.config = { ...ANALYSIS_BUDGET_DEFAULTS, maxFiles: 40, maxNodes: 6000, maxEdgeBytes: 4 * MiB };
+    input.graph.coverage.budgetExceeded = [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 5326344, unit: "bytes" }];
+    input.analysisTask = { id: "full-130", mode: "full", status: "completed", result: { completed: 130, total: 130 } };
+    input.analysisArchive = { projectId: "project-a", projectRoot: input.projectRoot,
+      runId: "run-130", taskId: "full-130", generation: 9, snapshotId: "archive-130",
+      workingSnapshotId: input.graph.snapshotId, completed: 130, total: 130,
+      limits: { ...ANALYSIS_BUDGET_DEFAULTS }, usage: { maxFiles: 130, maxFileBytes: 300 * 1024,
+        maxTotalBytes: 5 * MiB, maxNodes: 6285, maxEdges: 22298, maxNodeBytes: 3 * MiB,
+        maxEdgeBytes: 8 * MiB, maxGraphBytes: 11 * MiB } };
+    const root = dialogDocument(), ui = installAnalysisBudgetUI({ root });
+    ui.update(input);
+    expect(root.getElementById("analysis-budget-dialog").open).toBe(true);
+    const rows = root.getElementById("analysis-budget-current").children;
+    expect(rows).toHaveLength(8);
+    expect(rows.every(row => row.children[1].children[1].textContent !== "未记录")).toBe(true);
+    const edge = rows.find(row => row.children[0].textContent === "关系数据");
+    expect(edge.children[1].children[0].textContent).toBe("累计已保留用量");
+    expect(edge.children[1].children[1].textContent).toBe("8 MiB");
+    expect(edge.children[2].children[0].textContent).toBe("归档累计上限");
+    expect(edge.children[2].children[1].textContent).toBe("256 MiB");
+    const reason = root.getElementById("analysis-budget-reasons").children[0];
+    expect(reason.textContent).toContain("本批工作窗口");
+    expect(reason.children[0].textContent).toContain("本批上限 4 MiB");
+    expect(root.getElementById("analysis-budget-title").textContent).toBe("本批工作窗口达到上限");
+    expect(root.getElementById("analysis-budget-summary").textContent).toContain("触发时的观测量单独列出");
+    expect(root.getElementById("analysis-budget-summary").textContent).not.toContain("预算已提高");
+    expect(root.getElementById("analysis-budget-pending").hidden).toBe(true);
+    expect(root.getElementById("analysis-budget-adjust").textContent).toBe("查看累计预算");
+    ui.destroy();
+  });
+
   const demandState = () => {
     const input = state({ analysisMode: "on-demand" });
     input.activeAnalysisConfig = { ...ANALYSIS_BUDGET_DEFAULTS, maxFiles: 40, maxNodes: 6000,

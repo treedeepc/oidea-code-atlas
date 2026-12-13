@@ -200,12 +200,20 @@ export function analysisBudgetNotice(state) {
   const scopeStopped = scope && task?.mode === "scope" && task.status === "cancelled" && task.reason === "budget-limit" && taskLimits.length > 0;
   const fullStopped = task?.mode === "full" && task.status === "cancelled" && task.reason === "budget-limit" && taskLimits.length > 0;
   const archiveStopped = Boolean(archive && archive.taskId === task?.id && task?.status === "cancelled" && task.reason === "budget-limit" && taskLimits.length > 0);
-  const taskStopped = scopeStopped || fullStopped || archiveStopped;
-  const cumulativeArchive = taskStopped && archive?.taskId === task.id ? archive : null;
+  const workingStopped = Boolean(archive && archive.taskId === task?.id && task?.status === "cancelled" &&
+    task.reason === "working-set-limit" && taskLimits.length > 0);
+  const taskStopped = scopeStopped || fullStopped || archiveStopped || workingStopped;
+  // 全项目工作图只是归档的阅读窗口。表格使用同一任务的累计读数；
+  // 窗口触限仍单独保留在 entries，不能拿累计用量去比较单批上限。
+  const cumulativeArchive = archive?.taskId === task?.id &&
+    (taskStopped || state?.analysisMode === "full" && task?.mode === "full") ? archive : null;
+  const archivedWindow = Boolean(cumulativeArchive && !scopeStopped && !fullStopped && !archiveStopped);
   const unknownEntries = taskStopped ? taskLimits.filter(entry => entry && typeof entry.code === "string" && !FIELDS.has(entry.code)) : [];
   const scopeDetails = taskStopped ? { entries: structuredBudgetEntries(taskLimits), structured: true,
     generic: unknownEntries.map(entry => entry.code), reasons: [
-      (scopeStopped ? "目录任务" : "项目归档任务") + "因预算停止；被拒批次未纳入，下面的实际使用量只对应已保留的累计结果。",
+      (scopeStopped ? "目录任务" : "项目归档任务") + (workingStopped ?
+        "因内部工作窗口停止；被拒批次未纳入，累计归档用量与本批触限观测量分别记录。" :
+        "因预算停止；被拒批次未纳入，下面的实际使用量只对应已保留的累计结果。"),
       JSON.stringify({ taskId: task.id, scope: task.scope, result: task.result }, null, 2)] } : null;
   const errorMessage = string(error?.message);
   const errorEntries = structuredBudgetEntries(error?.budgetExceeded);
@@ -227,15 +235,20 @@ export function analysisBudgetNotice(state) {
   if (!details.entries.length && !details.reasons.length && !details.generic.length) return null;
   // 失败回包可能晚于设置修改；未随错误记录的预算不能用当前配置冒充本次实际值。
   const source = failure ? error?.analysisConfig || error?.config :
-    taskStopped && !task.result.completed ? null : fullStopped ? cumulativeArchive?.limits : cumulativeArchive?.limits || graph?.config;
-  const limits = Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field => [field.key,
+    taskStopped && !task.result.completed ? null : fullStopped ? cumulativeArchive?.limits :
+      !archivedWindow && cumulativeArchive ? cumulativeArchive.limits : graph?.config;
+  const triggerLimits = Object.fromEntries(ANALYSIS_BUDGET_FIELDS.map(field => [field.key,
     (details.structured || LEGACY_SAVED_FIELDS.has(field.key)) && positiveInteger(source?.[field.key]) ? source[field.key] : null]));
   // 旧诊断明确记载的历史预算可显示；同时提到多个预算不能证明它们都触发了限制。
-  for (const [key, limit] of Object.entries(details.recordedLimits || {})) if (positiveInteger(limit)) limits[key] = limit;
+  for (const [key, limit] of Object.entries(details.recordedLimits || {})) if (positiveInteger(limit)) triggerLimits[key] = limit;
   // 结构化或 maxX 数字证据中的 limit 是本次实际触发值，优先于配置与旧格式回退。
-  for (const entry of details.entries) if (positiveInteger(entry.limit)) limits[entry.code] = entry.limit;
+  for (const entry of details.entries) if (positiveInteger(entry.limit)) triggerLimits[entry.code] = entry.limit;
   const entries = details.entries.map(entry => ({ ...entry,
-    ...(positiveInteger(entry.limit) ? {} : positiveInteger(limits[entry.code]) ? { limit: limits[entry.code] } : {}) }));
+    ...(positiveInteger(entry.limit) ? {} : positiveInteger(triggerLimits[entry.code]) ? { limit: triggerLimits[entry.code] } : {}) }));
+  const limits = archivedWindow && !failure ? cumulativeArchive.limits : triggerLimits;
+  const workingWindow = Boolean(archivedWindow && !failure && (workingStopped || entries.some(entry =>
+    positiveInteger(entry.limit) && positiveInteger(cumulativeArchive.limits[entry.code]) &&
+    entry.limit < cumulativeArchive.limits[entry.code])));
   const identity = [projectId, string(state?.projectRoot || graph?.project?.root), string(graph?.snapshotId),
     failure ? "failure" : taskStopped ? "task-stop:" + task.id : "graph", archive?.snapshotId || "", ANALYSIS_BUDGET_FIELDS.map(field => limits[field.key]),
     [...new Set(entries.map(entry => entry.code + ":" + (entry.limit || "")))].sort(), details.generic.slice().sort(),
@@ -251,13 +264,14 @@ export function analysisBudgetNotice(state) {
     positiveInteger(limits[field.key]) && positiveInteger(savedLimits[field.key]) &&
     limits[field.key] !== savedLimits[field.key]).map(field => field.key);
   // 只有全部已知触发项都已提高才停止自动弹旧提示；未改上限和不明确的限制仍需提示。
-  const superseded = !failure && changedFields.length > 0 && entries.length > 0 &&
+  const superseded = !failure && !workingWindow && changedFields.length > 0 && entries.length > 0 &&
     details.generic.length === 0 && entries.every(entry =>
       positiveInteger(entry.limit) && positiveInteger(savedLimits[entry.code]) &&
       savedLimits[entry.code] > entry.limit);
   return { key: JSON.stringify(identity), projectId, projectRoot: string(state?.projectRoot || graph?.project?.root), snapshotId: string(graph?.snapshotId),
     entries, usage, limits, savedLimits, changedFields, settingsChanged: changedFields.length > 0, superseded,
-    onDemand, scope, scopeStopped, taskStopped, archived: Boolean(cumulativeArchive), unknownEntries,
+    onDemand, scope, scopeStopped, taskStopped, workingWindow,
+    archived: Boolean(cumulativeArchive && !failure), triggerLimits, unknownEntries,
     reasons: details.reasons, generic: details.generic, failed: Boolean(failure),
     hasGraph: Boolean(graph?.nodes?.length) };
 }
@@ -309,7 +323,10 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
     if (dialog.open) dialog.close();
   };
   const render = notice => {
-    const summary = notice.taskStopped ?
+    const title = byId("analysis-budget-title");
+    if (title) title.textContent = notice.workingWindow ? "本批工作窗口达到上限" : "分析达到预算上限";
+    const summary = notice.workingWindow ?
+      "本次提示对应内部工作窗口。下表按已保留归档累计，累计用量和累计上限属于同一范围；触发时的观测量单独列出。" : notice.taskStopped ?
       "分析任务尝试后续批次时达到限制，该批次未纳入。实际使用量仅对应已经保留的累计结果，触发时的尝试下界不等于使用量。" : notice.failed ?
       "本次分析在已报告的限制处停止。上限是配置值，实际使用量仅显示宿主记录，缺少记录时显示“未记录”。" :
       "本次达到下列已报告的上限，当前结果为部分覆盖。未显示的内容不代表不存在。实际使用量仅显示已记录值。";
@@ -323,8 +340,9 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
     reasons.replaceChildren();
     for (const entry of notice.entries) {
       const field = FIELDS.get(entry.code);
-      const item = appendText(doc, reasons, "li", "", field.label + "达到预算");
-      const actual = (entry.limit ? "本次上限 " + formatAnalysisBudgetValue(entry.code, entry.limit) : "本次上限未记录") +
+      const item = appendText(doc, reasons, "li", "", field.label + (notice.workingWindow ? "达到本批工作窗口上限" : "达到预算"));
+      const actual = (entry.limit ? (notice.workingWindow ? "本批上限 " : "本次上限 ") +
+        formatAnalysisBudgetValue(entry.code, entry.limit) : "本次上限未记录") +
         (entry.observed != null ? "；触发时已发现或尝试至少 " + formatAnalysisBudgetValue(entry.code, entry.observed) + "（不代表最终保留用量）" : "；触发时观测量未记录");
       appendText(doc, item, "span", "analysis-budget-observed", actual);
     }
@@ -339,12 +357,12 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
     values.replaceChildren();
     for (const field of ANALYSIS_BUDGET_FIELDS) {
       const row = doc.createElement("div");
-      if (notice.entries.some(entry => entry.code === field.key)) row.className = "analysis-budget-reached";
+      if (!notice.workingWindow && notice.entries.some(entry => entry.code === field.key)) row.className = "analysis-budget-reached";
       appendText(doc, row, "dt", "", field.label);
       if (notice.changedFields.includes(field.key)) row.className += " analysis-budget-changed";
       for (const [label, amount, className] of [
-        ["实际使用量", notice.usage[field.key], "analysis-budget-usage"],
-        ["本次上限", notice.limits[field.key], "analysis-budget-limit analysis-budget-used"],
+        [notice.archived ? "累计已保留用量" : "实际使用量", notice.usage[field.key], "analysis-budget-usage"],
+        [notice.archived ? "归档累计上限" : "本次上限", notice.limits[field.key], "analysis-budget-limit analysis-budget-used"],
         [notice.archived ? "当前累计设置" : notice.scope ? "当前目录设置" : notice.onDemand ? "当前按需上限" : "当前设置（下次分析使用）", notice.savedLimits[field.key], "analysis-budget-saved"]
       ]) {
         const value = appendText(doc, row, "dd", className, "");
@@ -354,9 +372,12 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
       }
       values.append(row);
     }
-    byId("analysis-budget-limits-title").textContent = "实际使用量、本次上限与当前设置";
-    byId("analysis-budget-adjust").textContent = notice.scope ? "调整目录累计预算" : notice.onDemand ? "查看目录与全项目预算" : "调整预算";
-    if (guidance) guidance.textContent = notice.scope ?
+    byId("analysis-budget-limits-title").textContent = notice.archived ?
+      "累计已保留用量、归档上限与当前设置" : "实际使用量、本次上限与当前设置";
+    byId("analysis-budget-adjust").textContent = notice.workingWindow ? "查看累计预算" :
+      notice.scope ? "调整目录累计预算" : notice.onDemand ? "查看目录与全项目预算" : "调整预算";
+    if (guidance) guidance.textContent = notice.workingWindow ?
+      "本批工作窗口与累计预算分别计量，调高累计预算不会扩大内部工作窗口。已保留结果可继续阅读。" : notice.scope ?
       "可选择较小目录，或调整累计预算后重新分析此目录。已保留结果仍可阅读。" : notice.onDemand ?
       "可选择更小的文件范围；需要连续分析更多文件时，明确选择“分析此目录”。目录与全项目任务使用保存的累计预算。" : defaultGuidance;
     const details = byId("analysis-budget-details");

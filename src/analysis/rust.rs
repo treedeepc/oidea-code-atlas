@@ -1779,6 +1779,12 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
             kind,
             file.span_bytes(span),
         );
+        if !self
+            .engine
+            .accepts_relation_at(from, kind, &source.path, &source.range)
+        {
+            return;
+        }
         let estimated_bytes = serde_json::to_vec(&source).map_or(4096, |bytes| bytes.len())
             + evidence.len()
             + from.len()

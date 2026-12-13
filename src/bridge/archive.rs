@@ -25,6 +25,15 @@ impl From<&ArchiveSummary> for Checkpoint {
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FilePageState {
+    pub path: String,
+    pub page: usize,
+    pub total_pages: usize,
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Clone)]
 pub(super) struct State {
     pub summary: ArchiveSummary,
@@ -33,6 +42,7 @@ pub(super) struct State {
     pub loaded_for_reading: bool,
     pub validating: bool,
     pub validation_cursor: Option<String>,
+    pub file_page: Option<FilePageState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +103,7 @@ pub(super) fn payload(session: &Session) -> Option<Value> {
             "maxEdges":summary.edge_count, "maxNodeBytes":summary.node_bytes,
             "maxEdgeBytes":summary.edge_bytes, "maxGraphBytes":summary.graph_bytes
         },
+        "filePage":archive.file_page.as_ref().filter(|_| archive.loaded_for_reading && session.analysis_mode == "on-demand"),
         "limits":archive.limits
     }))
 }
@@ -147,6 +158,7 @@ pub(super) fn append(
         loaded_for_reading: false,
         validating: false,
         validation_cursor: None,
+        file_page: None,
     })
 }
 
@@ -219,6 +231,7 @@ pub(super) fn load_current(
             loaded_for_reading: false,
             validating: false,
             validation_cursor: None,
+            file_page: None,
         }));
     }
     let pointer: Option<Current> =
@@ -254,6 +267,7 @@ pub(super) fn load_current(
         loaded_for_reading: false,
         validating: false,
         validation_cursor: None,
+        file_page: None,
     }))
 }
 
@@ -310,14 +324,26 @@ pub(super) fn read_file(
     path: &str,
     current_inputs: &[InputFile],
 ) -> Result<Option<(Graph, State)>> {
+    read_file_page(project, root, config, path, current_inputs, None)
+}
+
+pub(super) fn read_file_page(
+    project: &Project,
+    root: &str,
+    config: &AtlasConfig,
+    path: &str,
+    current_inputs: &[InputFile],
+    cursor: Option<&str>,
+) -> Result<Option<(Graph, State)>> {
     let Some(mut archive) = load_current(project, root, config)? else {
         return Ok(None);
     };
     let files = HostFiles { project };
-    let Some(page) = AtlasStore::new(&files, root)
-        .archive_file(
+    let Some(mut page) = AtlasStore::new(&files, root)
+        .archive_file_page(
             &archive.summary.run_id,
             path,
+            cursor,
             &demand::effective_config(&config.analysis),
         )
         .map_err(error)?
@@ -351,5 +377,32 @@ pub(super) fn read_file(
         return Ok(None);
     }
     archive.loaded_for_reading = true;
+    if page.page_count > 1 {
+        let snapshot = stable_id(
+            "snapshot",
+            &format!("{}\0{}\0{}", page.graph.snapshot_id, path, page.page_index),
+        );
+        page.graph.snapshot_id.clone_from(&snapshot);
+        for source in page
+            .graph
+            .nodes
+            .iter_mut()
+            .filter_map(|node| node.source.as_mut())
+            .chain(
+                page.graph
+                    .edges
+                    .iter_mut()
+                    .filter_map(|edge| edge.source.as_mut()),
+            )
+        {
+            source.snapshot_id.clone_from(&snapshot);
+        }
+        archive.file_page = Some(FilePageState {
+            path: path.into(),
+            page: page.page_index,
+            total_pages: page.page_count,
+            next_cursor: page.next_cursor,
+        });
+    }
     Ok(Some((page.graph, archive)))
 }

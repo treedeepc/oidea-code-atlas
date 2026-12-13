@@ -350,7 +350,7 @@ export function currentProject(state) {
 export function snapshot(state) { return text(state?.graph?.snapshotId); }
 export const SOURCE_BOUND_REQUESTS = new Set([
   "select-node", "open-source", "semantic", "expand-dependency", "save-note",
-  "migrate-note", "save-reading", "save-view", "ai-request", "overview-request", "analyze-scope", "analyze-current"
+  "migrate-note", "save-reading", "save-view", "ai-request", "overview-request", "analyze-scope", "analyze-current", "archive-file-page"
 ]);
 export function boundPayload(type, state, payload = {}) {
   // 身份由发送瞬间的可信工作区捕获；调用方传入同名字段也不能覆盖它。
@@ -1348,7 +1348,7 @@ export class RequestGate {
   constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; this.latestOverviewRequest = null; this.latestSettingsRequest = null; }
   begin(type, state, payload = {}) {
     const id = "ui-" + Date.now().toString(36) + "-" + (++this.sequence).toString(36);
-    if (["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current"].includes(type)) this.latestSnapshotRequest = id;
+    if (["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page"].includes(type)) this.latestSnapshotRequest = id;
     if (type === "select-node") this.latestSelectionRequest = id;
     if (type === "overview-request") this.latestOverviewRequest = id;
     if (type === "save-config") this.latestSettingsRequest = id;
@@ -1358,6 +1358,7 @@ export class RequestGate {
     if (type === "set-secret") delete retainedPayload.value;
     this.pending.set(id, { id, type, payload: retainedPayload, projectId: currentProject(state),
       root: text(state?.projectRoot), snapshot: snapshot(state), startedAt: Date.now() });
+    if (type === "archive-file-page") this.pending.get(id).pageSelectionRequest = this.latestSelectionRequest;
     return id;
   }
   get(id) { return this.pending.get(id); }
@@ -1367,12 +1368,14 @@ export class RequestGate {
     const entry = this.get(message.requestId);
     const projectId = currentProject(state), root = text(state?.projectRoot), currentSnapshot = snapshot(state);
     const data = message.data || {};
-    if (entry && ["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current"].includes(entry.type) && entry.id !== this.latestSnapshotRequest) return false;
+    if (entry && ["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page"].includes(entry.type) && entry.id !== this.latestSnapshotRequest) return false;
     // 同节点与同快照也会重取预览，只接受最近一次请求，避免旧历史摘录晚到覆盖。
     if (entry?.type === "select-node" && entry.id !== this.latestSelectionRequest) return false;
+    if (entry?.type === "archive-file-page" && (entry.pageSelectionRequest !== this.latestSelectionRequest ||
+      state?.analysisArchive?.filePage?.path !== entry.payload.path)) return false;
     if (entry?.type === "overview-request" && entry.id !== this.latestOverviewRequest) return false;
     if (entry?.type === "save-config" && entry.id !== this.latestSettingsRequest) return false;
-    if (!entry && message.requestId && ["select-node", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "overview-request", "ai-request", "save-config", "set-secret"]
+    if (!entry && message.requestId && ["select-node", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page", "overview-request", "ai-request", "save-config", "set-secret"]
       .includes(message.responseType || message.type)) return false;
     if (entry?.projectId && projectId && entry.projectId !== projectId) return false;
     if (entry?.root && root && entry.root !== root) return false;

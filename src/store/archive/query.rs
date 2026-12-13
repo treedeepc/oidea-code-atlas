@@ -5,6 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 fn page_cursor(run: &str, generation: u64, ordinal: u64) -> String {
     format!("{run}:{generation}:batch:{ordinal}")
 }
+fn file_cursor(run: &str, generation: u64, path: &str, ordinal: u64) -> String {
+    format!(
+        "{run}:{generation}:file:{}:{ordinal}",
+        crate::model::content_hash(path)
+    )
+}
 fn input_cursor(run: &str, generation: u64, bucket: &str, offset: usize) -> String {
     format!("{run}:{generation}:inputs:{bucket}:{offset}")
 }
@@ -171,6 +177,8 @@ impl AtlasStore<'_> {
             graph,
             inputs: batch.inputs,
             generation: manifest.summary.generation,
+            page_index: 1,
+            page_count: 1,
             next_cursor: (ordinal < manifest.summary.generation)
                 .then(|| page_cursor(run, manifest.summary.generation, ordinal + 1)),
         })
@@ -210,12 +218,24 @@ impl AtlasStore<'_> {
         Ok(Some(page))
     }
 
-    /// Reads the latest exact batch which contains the requested source path.
-    /// Its complete input credentials include non-node inputs such as Cargo.lock.
+    /// Reads the first page of the latest complete analysis of a source file.
+    /// Legacy one-batch files still return one page without a cursor.
     pub fn archive_file(
         &self,
         run: &str,
         path: &str,
+        working_config: &AnalysisConfig,
+    ) -> Result<Option<ArchivePage>, String> {
+        self.archive_file_page(run, path, None, working_config)
+    }
+
+    /// Reads one bounded page of a completed file. Cursors bind the file and the
+    /// committed archive generation, and never continue into another file.
+    pub fn archive_file_page(
+        &self,
+        run: &str,
+        path: &str,
+        cursor: Option<&str>,
         working_config: &AnalysisConfig,
     ) -> Result<Option<ArchivePage>, String> {
         validate_input(&ArchiveInput {
@@ -225,6 +245,16 @@ impl AtlasStore<'_> {
         })?;
         let Some((head, manifest)) = self.archive_load(run)? else {
             return Ok(None);
+        };
+        let requested = match cursor {
+            Some(cursor) => {
+                let parts = cursor_parts(run, manifest.summary.generation, cursor, "file", 5)?;
+                if parts[3] != crate::model::content_hash(path) {
+                    return Err(integrity("archive file cursor belongs to another file"));
+                }
+                Some(parts[4].parse::<u64>().map_err(integrity)?)
+            }
+            None => None,
         };
         let Some(blob) = manifest.inputs.get(&bucket(path)) else {
             return Ok(None);
@@ -236,9 +266,22 @@ impl AtlasStore<'_> {
         if record.input.path != path {
             return Err(integrity("input index path mismatch"));
         }
-        let Some(ordinal) = record.latest else {
+        let Some(last) = record.latest else {
+            if record.first.is_some() {
+                return Err(integrity("file page range is missing its final page"));
+            }
             return Ok(None);
         };
+        let first = record.first.unwrap_or(last);
+        if first == 0 || first > last || last > manifest.summary.generation {
+            return Err(integrity("invalid stored file page range"));
+        }
+        let ordinal = requested.unwrap_or(first);
+        if ordinal < first || ordinal > last {
+            return Err(integrity(
+                "archive file cursor is outside its committed file range",
+            ));
+        }
         let mut page = self.archive_projection(run, &manifest, ordinal, working_config)?;
         if !page.inputs.iter().any(|input| input == &record.input)
             || !page.graph.nodes.iter().any(|node| {
@@ -255,7 +298,10 @@ impl AtlasStore<'_> {
                 "file index points to a batch without that input/source",
             ));
         }
-        page.next_cursor = None;
+        page.next_cursor = (ordinal < last)
+            .then(|| file_cursor(run, manifest.summary.generation, path, ordinal + 1));
+        page.page_index = usize::try_from(ordinal - first + 1).map_err(integrity)?;
+        page.page_count = usize::try_from(last - first + 1).map_err(integrity)?;
         self.archive_check_head(run, &head)?;
         Ok(Some(page))
     }
@@ -298,6 +344,9 @@ impl AtlasStore<'_> {
                     || bucket(path) != *key
                     || record.latest.is_some_and(|ordinal| {
                         ordinal == 0 || ordinal > manifest.summary.generation
+                    })
+                    || record.first.is_some_and(|first| {
+                        first == 0 || record.latest.is_none_or(|last| first > last)
                     })
                 {
                     return Err(integrity("invalid stored input index"));

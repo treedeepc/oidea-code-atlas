@@ -62,6 +62,16 @@ pub struct ArchiveBatch<'a> {
     pub limits: ArchiveLimits,
 }
 
+/// Opaque reference to an unpublished single-file archive transaction. Each stage
+/// is immutable; dropping the token leaves the previously committed head intact.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArchiveFileTransaction {
+    run_id: String,
+    state_hash: String,
+    state_bytes: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArchiveSummary {
@@ -98,6 +108,14 @@ pub struct ArchivePage {
     pub inputs: Vec<ArchiveInput>,
     pub next_cursor: Option<String>,
     pub generation: u64,
+    #[serde(default = "single_page")]
+    pub page_index: usize,
+    #[serde(default = "single_page")]
+    pub page_count: usize,
+}
+
+fn single_page() -> usize {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

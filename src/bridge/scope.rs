@@ -2,8 +2,8 @@
 //! 普通目录展开不调用这里，清单与上下文都不能越界成全仓源码扫描。
 use super::*;
 
-pub(super) const SCOPE_BATCH_FILES: usize = 64;
-const MAX_SOURCE_INPUTS: usize = 32;
+pub(super) const SCOPE_BATCH_FILES: usize = batch_schedule::MAX_TARGETS;
+const MAX_SOURCE_INPUTS: usize = batch_schedule::MAX_TARGETS;
 const MAX_MANIFEST_INPUTS: usize = 8;
 const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
@@ -391,7 +391,7 @@ impl ScopeRun {
 
     #[cfg(test)]
     pub(super) fn next_batch(&self, project: &Project, task: &host::Task) -> Result<ScopeBatch> {
-        self.next_batch_bounded(project, task, SCOPE_BATCH_FILES)
+        self.next_batch_bounded(project, task, batch_schedule::INITIAL_TARGETS)
     }
 
     pub(super) fn next_batch_bounded(
@@ -888,6 +888,7 @@ mod tests {
 
     #[test]
     fn scope_batches_only_read_the_target_tree_and_commit_unique_input_costs() {
+        let batch_size = batch_schedule::INITIAL_TARGETS;
         let (host, config, known) = setup(40, 0);
         let project = host.invocation().project().unwrap();
         let mut run = run(&host, &config, known);
@@ -899,8 +900,8 @@ mod tests {
             "collecting a candidate must not commit progress"
         );
         assert_eq!(run.input_usage()["maxFiles"], 0);
-        assert_eq!(first.targets.len(), 16);
-        assert_eq!(first.attempted, 16);
+        assert_eq!(first.targets.len(), batch_size);
+        assert_eq!(first.attempted, batch_size);
         assert!(
             first
                 .targets
@@ -934,7 +935,7 @@ mod tests {
             .map(|file| (file.path.clone(), file.text.len()))
             .collect();
         run.commit(&first).unwrap();
-        assert_eq!(run.cursor, 16);
+        assert_eq!(run.cursor, batch_size);
         assert!(
             run.commit(&first).is_err(),
             "a delayed duplicate commit is stale"
@@ -947,14 +948,14 @@ mod tests {
                 .iter()
                 .map(|file| (file.path.clone(), file.text.len())),
         );
-        assert_eq!(second.attempted, 32);
+        assert_eq!(second.attempted, batch_size * 2);
         assert!(
             first
                 .targets
                 .iter()
                 .all(|path| !second.targets.contains(path))
         );
-        assert_eq!(run.cursor, 16);
+        assert_eq!(run.cursor, batch_size);
         run.commit(&second).unwrap();
         assert_eq!(run.input_usage()["maxFiles"], unique.len());
         assert_eq!(
@@ -970,7 +971,9 @@ mod tests {
     #[test]
     fn ledger_file_budget_rejects_the_whole_candidate_without_advancing_prefix() {
         let (host, mut config, known) = setup(40, 0);
-        config.analysis.max_files = 21;
+        // Two target batches fit by count, but their unique ancestor inputs also
+        // consume the cumulative ledger; the second candidate must be rejected.
+        config.analysis.max_files = batch_schedule::INITIAL_TARGETS * 2;
         let project = host.invocation().project().unwrap();
         let mut run = run(&host, &config, known);
         let task = host::begin_task("scope fixture", true);
@@ -980,9 +983,13 @@ mod tests {
         let usage = run.input_usage();
         let cursor = run.cursor;
         let blocked = run.next_batch(&project, &task).unwrap();
-        assert_eq!(blocked.budget_exceeded[0].code, "maxFiles");
-        assert_eq!(blocked.budget_exceeded[0].limit, 21);
-        assert_eq!(blocked.budget_exceeded[0].observed, 22);
+        let exceeded = blocked
+            .budget_exceeded
+            .first()
+            .expect("second candidate exceeds the cumulative file budget");
+        assert_eq!(exceeded.code, "maxFiles");
+        assert_eq!(exceeded.limit, config.analysis.max_files);
+        assert_eq!(exceeded.observed, config.analysis.max_files + 1);
         assert!(blocked.attempted > cursor);
         assert!(run.commit(&blocked).is_err());
         assert_eq!(run.cursor, cursor);
@@ -991,7 +998,10 @@ mod tests {
 
     #[test]
     fn total_source_budget_is_cumulative_across_batches_and_context_is_deduplicated() {
-        let (host, mut config, known) = setup(40, 48 * 1024);
+        // Keep one target batch around 768 KiB for any initial batch size: one
+        // batch fits the 1 MiB budget, while two batches exceed it cumulatively.
+        let bytes_per_source = 768 * 1024 / batch_schedule::INITIAL_TARGETS;
+        let (host, mut config, known) = setup(40, bytes_per_source);
         config.analysis.max_total_bytes = 1024 * 1024;
         let project = host.invocation().project().unwrap();
         let mut run = run(&host, &config, known);
@@ -1001,8 +1011,12 @@ mod tests {
         run.commit(&first).unwrap();
         let original = run.input_usage();
         let blocked = run.next_batch(&project, &task).unwrap();
-        assert_eq!(blocked.budget_exceeded[0].code, "maxTotalBytes");
-        assert!(blocked.budget_exceeded[0].observed > config.analysis.max_total_bytes);
+        let exceeded = blocked
+            .budget_exceeded
+            .first()
+            .expect("second candidate exceeds the cumulative source budget");
+        assert_eq!(exceeded.code, "maxTotalBytes");
+        assert!(exceeded.observed > config.analysis.max_total_bytes);
         assert!(run.commit(&blocked).is_err());
         assert_eq!(run.input_usage(), original);
     }
@@ -1072,7 +1086,7 @@ mod tests {
             run.next_batch(&project, &task).err().unwrap().code,
             "SCOPE_LISTING_CHANGED"
         );
-        assert_eq!(run.cursor, 16);
+        assert_eq!(run.cursor, first.targets.len());
     }
 
     #[test]

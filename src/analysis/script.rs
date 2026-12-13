@@ -328,12 +328,17 @@ pub(super) fn analyze_sources(
                     .map(|name| module.template_aliases.get(&name).cloned().unwrap_or(name))
                     .filter(|name| module.root_binding(name).is_some());
                 if let Some(local) = local {
+                    let source_range = file.range(range.clone());
+                    if !engine.accepts_relation_at(&id, "renders", &path, &source_range) {
+                        continue;
+                    }
                     let estimated = id.len() + local.len() + 192;
                     if pending_count + module.relations.len() >= engine.input.config.max_edges
                         || pending_bytes + module.pending_bytes + estimated
                             > engine.input.config.max_edge_bytes
                     {
                         module.limited = true;
+                        engine.limitation("script-pending-limit: template relation queue exceeded its working window");
                         break;
                     }
                     module.pending_bytes += estimated;

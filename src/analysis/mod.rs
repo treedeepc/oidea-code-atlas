@@ -3,6 +3,8 @@
 //! 源码关系只提供语法候选；结构归属与 Cargo metadata 的依赖解析才标为已确认。
 mod cargo;
 mod evidence;
+mod partition;
+pub use partition::RelationPartition;
 #[cfg(test)]
 mod json_bytes_tests;
 mod rust;
@@ -76,22 +78,55 @@ pub fn source_evidence(input: &ProjectInput) -> Result<Graph, String> {
         config: input.config.clone(),
         initial_coverage: input.initial_coverage.clone(),
     };
-    analyze_inner_with_targets(&bounded, None, None, CargoGraphMode::Demand, None, true)
+    analyze_inner_with_targets(
+        &bounded,
+        None,
+        None,
+        CargoGraphMode::Demand,
+        None,
+        true,
+        None,
+    )
 }
 
 /// 分批扫描只为本批目标输出内部关系；邻居提供真实声明和导出索引。
 pub fn analyze_batch(input: &ProjectInput, targets: &[String]) -> Result<Graph, String> {
-    analyze_batch_mode(input, targets, CargoGraphMode::Full)
+    analyze_batch_mode(input, targets, CargoGraphMode::Full, None)
 }
 
 pub fn analyze_demand_batch(input: &ProjectInput, targets: &[String]) -> Result<Graph, String> {
-    analyze_batch_mode(input, targets, CargoGraphMode::Demand)
+    analyze_batch_mode(input, targets, CargoGraphMode::Demand, None)
+}
+
+/// One bounded relation page for an oversized batch. All pages use the same
+/// input/configuration identity; callers publish completion only after every leaf.
+pub fn analyze_batch_partition(
+    input: &ProjectInput,
+    targets: &[String],
+    partition: RelationPartition,
+) -> Result<Graph, String> {
+    if !partition.valid() {
+        return Err("invalid-input: invalid relation partition".into());
+    }
+    analyze_batch_mode(input, targets, CargoGraphMode::Full, Some(partition))
+}
+
+pub fn analyze_demand_batch_partition(
+    input: &ProjectInput,
+    targets: &[String],
+    partition: RelationPartition,
+) -> Result<Graph, String> {
+    if !partition.valid() {
+        return Err("invalid-input: invalid relation partition".into());
+    }
+    analyze_batch_mode(input, targets, CargoGraphMode::Demand, Some(partition))
 }
 
 fn analyze_batch_mode(
     input: &ProjectInput,
     targets: &[String],
     mode: CargoGraphMode,
+    partition: Option<RelationPartition>,
 ) -> Result<Graph, String> {
     let targets: BTreeSet<_> = targets.iter().cloned().collect();
     if targets.is_empty()
@@ -113,7 +148,7 @@ fn analyze_batch_mode(
             &input.initial_coverage,
         ));
     }
-    analyze_inner_with_targets(input, None, None, mode, Some(targets), false)
+    analyze_inner_with_targets(input, None, None, mode, Some(targets), false, partition)
 }
 
 /// 按当前文件优先安排图预算，源码身份仍由原来的 Cargo/module 上下文确定。
@@ -217,7 +252,7 @@ fn analyze_inner(
     focus: Option<Focus<'_>>,
     cargo_graph: CargoGraphMode,
 ) -> Result<Graph, String> {
-    analyze_inner_with_targets(input, external, focus, cargo_graph, None, false)
+    analyze_inner_with_targets(input, external, focus, cargo_graph, None, false, None)
 }
 
 fn analyze_inner_with_targets(
@@ -227,6 +262,7 @@ fn analyze_inner_with_targets(
     cargo_graph: CargoGraphMode,
     batch_targets: Option<BTreeSet<String>>,
     evidence_only: bool,
+    relation_partition: Option<RelationPartition>,
 ) -> Result<Graph, String> {
     if input.root.trim().is_empty() {
         return Err("invalid-input: project root must not be empty".into());
@@ -310,6 +346,12 @@ fn analyze_inner_with_targets(
             path,
             content_hash(&file.text),
             unsaved
+        ));
+    }
+    if let Some(partition) = relation_partition {
+        snapshot_parts.push(format!(
+            "relation-partition-v1:{}:{}",
+            partition.prefix, partition.bits
         ));
     }
     let snapshot_id = stable_id("snapshot", &snapshot_parts.join("\0"));
@@ -403,6 +445,7 @@ fn analyze_inner_with_targets(
         external: external.cloned(),
         cargo_graph,
         batch_targets,
+        relation_partition,
         graph: Graph {
             schema_version: SCHEMA_VERSION,
             snapshot_id,
@@ -547,6 +590,10 @@ fn analyze_inner_with_targets(
                 .is_none_or(|targets| targets.contains(path.as_str()))
         })
         .count();
+    if let Some(partition) = relation_partition {
+        engine.graph.coverage.truncated = true;
+        engine.limitation(format!("relation-partition: {}/{}; the complete file is the union of its committed relation pages", partition.prefix, partition.bits));
+    }
     if engine.excerpt_limited.get() {
         engine.limitation("preview-text-limit: UTF-8-safe source previews are at most 2048 bytes on nodes and 256 bytes on relationships; complete ranges and whole-file hashes are retained; signatures/docs also have bounded previews");
     }
@@ -683,6 +730,7 @@ pub(super) struct Engine<'a> {
     external: Option<PackageIdentity>,
     cargo_graph: CargoGraphMode,
     batch_targets: Option<BTreeSet<String>>,
+    relation_partition: Option<RelationPartition>,
     graph: Graph,
     files: BTreeMap<String, SourceFile>,
     analyzed: BTreeSet<String>,
@@ -695,6 +743,11 @@ pub(super) struct Engine<'a> {
 }
 
 impl Engine<'_> {
+    fn accepts_relation_at(&self, from: &str, kind: &str, path: &str, range: &SourceRange) -> bool {
+        self.relation_partition
+            .is_none_or(|partition| partition.accepts_candidate(from, kind, path, range))
+    }
+
     fn is_batch_context(&self, path: &str) -> bool {
         is_source_path(path)
             && self
@@ -908,6 +961,16 @@ impl Engine<'_> {
     }
 
     fn add_edge(&mut self, mut edge: GraphEdge) -> bool {
+        if self.relation_partition.is_some_and(|partition| {
+            !partition.accepts(
+                &edge.from,
+                &edge.kind,
+                edge.source.as_ref().map(|s| (s.path.as_str(), &s.range)),
+                &edge.to,
+            )
+        }) {
+            return true;
+        }
         if edge.kind != "contains"
             && edge
                 .source

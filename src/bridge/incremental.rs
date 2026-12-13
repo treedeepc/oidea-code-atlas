@@ -3,11 +3,9 @@
 //! 每批内可以确认语法调用；跨批关系不冒充已确认边，覆盖标记始终明确。
 use super::*;
 
-// 首批保守读取 16 个目标；成功后逐步扩大，工作集/归档触限则减半。
-// 64 只是目标数上限，单批字节、图数据与宿主 fuel/内存限制仍独立生效。
-pub(super) const BATCH_FILES: usize = 64;
-const INITIAL_BATCH_FILES: usize = 32;
-const BATCH_GROW_AFTER: usize = 3;
+// 调度目标数与实际源码输入窗口一致；按本批实际图压力调整。
+pub(super) const BATCH_FILES: usize = batch_schedule::MAX_TARGETS;
+const INITIAL_BATCH_FILES: usize = batch_schedule::INITIAL_TARGETS;
 // 全量地图一旦超过这个体积，降级为结构摘要，详细函数在文件点击时按需分析。
 // 这不是用户调整的逻辑分析预算，而是 256 MiB Wasm 的物理内存保护阀。
 pub(super) const FULL_STAGING_MAX_BYTES: usize = 12 * 1024 * 1024;
@@ -121,10 +119,21 @@ pub(super) struct AnalysisProgress {
     batch_limit: Option<usize>,
     #[serde(skip)]
     successful_batches: usize,
+    #[serde(skip)]
+    relation_run: Option<relation_batches::RelationRun>,
 }
 
 impl AnalysisProgress {
+    pub(super) fn relation_pages(&self) -> Option<Value> {
+        self.relation_run
+            .as_ref()
+            .map(|run| json!({"saved":run.saved_pages,"pending":run.pending_pages()}))
+    }
+
     pub(super) fn batch_size(&self) -> usize {
+        if self.relation_run.is_some() {
+            return 1;
+        }
         let maximum = if self.scope.is_some() {
             scope::SCOPE_BATCH_FILES
         } else {
@@ -140,26 +149,20 @@ impl AnalysisProgress {
         self.successful_batches = 0;
     }
 
-    fn batch_committed(&mut self, processed: usize, remaining: usize) {
-        if remaining == 0 {
-            return;
-        }
-        // 最后一批不足目标数不代表资源紧张，不能因此把下批上限降下来。
+    fn batch_committed(
+        &mut self,
+        processed: usize,
+        remaining: usize,
+        pressure: batch_schedule::BatchPressure,
+    ) {
         let current = self.batch_size();
-        if processed < current {
-            return;
-        }
-        self.successful_batches += 1;
-        if self.successful_batches >= BATCH_GROW_AFTER {
-            self.batch_limit = Some(
-                (current + current.div_ceil(2)).min(if self.scope.is_some() {
-                    scope::SCOPE_BATCH_FILES
-                } else {
-                    BATCH_FILES
-                }),
-            );
-            self.successful_batches = 0;
-        }
+        self.batch_limit = Some(batch_schedule::next_limit(
+            current,
+            &mut self.successful_batches,
+            processed,
+            remaining,
+            pressure,
+        ));
     }
 }
 
@@ -890,6 +893,7 @@ impl AtlasBridge {
                 "attempted":scope_result.map_or(progress.cursor, |result| result.attempted),
                 "total":progress.total,
                 "batchSize":progress.batch_size(),
+                "relationPages":progress.relation_pages(),
                 "resumable":progress.scope.is_none()
             })),
             "analysisUsage":session.demand.analysis_usage.as_ref().filter(|_| session.analysis_mode == "scope"),
@@ -927,6 +931,59 @@ impl AtlasBridge {
         session.progress = Some(progress);
         let mut update = self.analysis_ack(session);
         update["warnings"] = json!(session.warnings);
+        self.post(None, "analysis-progress", update)?;
+        host::schedule(&timer, 250)?;
+        Ok(())
+    }
+
+    fn defer_relation_split(
+        &self,
+        session: &mut Session,
+        mut progress: AnalysisProgress,
+        input: &ProjectInput,
+        targets: &[String],
+        attempted: usize,
+    ) -> Result<()> {
+        if progress.relation_run.is_none() {
+            progress.relation_run = Some(relation_batches::RelationRun::new(input, targets));
+            progress.batch_limit = Some(INITIAL_BATCH_FILES);
+            progress.successful_batches = 0;
+        }
+        let run = progress.relation_run.as_mut().expect("relation run");
+        run.validate(input, targets)?;
+        run.split()?;
+        self.defer_relation_page(session, progress, attempted)
+    }
+
+    fn defer_relation_page(
+        &self,
+        session: &mut Session,
+        mut progress: AnalysisProgress,
+        attempted: usize,
+    ) -> Result<()> {
+        let run = progress
+            .relation_run
+            .as_ref()
+            .expect("active relation pages");
+        let message = format!(
+            "正在分片处理单文件关系：已暂存 {} 片，待处理 {} 片；完成全部分片后计入已完成文件。",
+            run.saved_pages,
+            run.pending_pages()
+        );
+        let task = session
+            .analysis_task
+            .as_mut()
+            .ok_or_else(|| BridgeError::new("ANALYSIS_TASK_NOT_FOUND", "关系分片缺少当前任务"))?;
+        if let Some(result) = task.result.as_mut() {
+            result.total = progress.total;
+            result.attempted = attempted.max(result.completed).min(result.total);
+            result.unread = result.total.saturating_sub(result.completed);
+        }
+        let timer = analysis_timer(&task.id);
+        progress.task = Some(task.clone());
+        session.progress = Some(progress);
+        let mut update = self.analysis_ack(session);
+        update["message"] = json!(message);
         self.post(None, "analysis-progress", update)?;
         host::schedule(&timer, 250)?;
         Ok(())
@@ -1003,6 +1060,7 @@ impl AtlasBridge {
                 loaded_for_reading: false,
                 validating: true,
                 validation_cursor: None,
+                file_page: None,
             });
             session.analysis_task = Some(task);
             session.scope_analysis = None;
@@ -1067,6 +1125,7 @@ impl AtlasBridge {
             scope: None,
             batch_limit: None,
             successful_batches: 0,
+            relation_run: None,
             task: Some(task.clone()),
             archive: Some(archive::Checkpoint {
                 run_id: task.id.clone(),
@@ -1356,6 +1415,7 @@ impl AtlasBridge {
             return Ok(());
         }
         let task = host::begin_task("Atlas：分批归档项目源码", true);
+        let partitioned_batch = progress.relation_run.is_some();
         let requested = progress.batch_size();
         let (part, warnings, page, archived) = {
             let (input, warnings, discovered, page) = collect_project(
@@ -1385,7 +1445,15 @@ impl AtlasBridge {
             progress.total = page.total;
             progress.listing_hash.clone_from(&page.signature);
             session.progress = Some(progress.clone());
-            let analyzed = analysis::analyze_batch(&input, &page.targets);
+            if let Some(run) = &progress.relation_run {
+                run.validate(&input, &page.targets)?;
+            }
+            let analyzed = relation_batches::analyze(
+                progress.relation_run.as_ref(),
+                &input,
+                &page.targets,
+                false,
+            );
             proc_macro2::extra::invalidate_current_thread_spans();
             let mut part = match analyzed {
                 Ok(graph) => graph,
@@ -1439,11 +1507,10 @@ impl AtlasBridge {
                             | "maxTotalBytes"
                     )
                 })
-                || part
-                    .coverage
-                    .limitations
-                    .iter()
-                    .any(|line| line.starts_with("pending-relation-byte-limit:"));
+                || part.coverage.limitations.iter().any(|line| {
+                    line.starts_with("pending-relation-byte-limit:")
+                        || line.starts_with("script-pending-limit:")
+                });
             let retained: BTreeSet<_> = part
                 .nodes
                 .iter()
@@ -1478,6 +1545,15 @@ impl AtlasBridge {
                         "budget-limit",
                         input_limits,
                         "单个目标达到已保存的输入预算；此前已提交结果保留，未继续读取后续文件。",
+                    );
+                }
+                if relation_batches::can_split(&part) {
+                    return self.defer_relation_split(
+                        session,
+                        progress,
+                        &input,
+                        &page.targets,
+                        page.next_cursor,
                     );
                 }
                 let saved = saved_budget_evidence(
@@ -1517,15 +1593,44 @@ impl AtlasBridge {
                     !line.starts_with("context-incomplete:") && truncation_warning(line)
                 }),
             };
-            let archived = match archive::append(
-                session,
-                project,
-                &input,
-                &part,
-                &page.targets,
-                archive_progress,
-            ) {
-                Ok(archive) => archive,
+            let appended = if let Some(run) = progress.relation_run.as_mut() {
+                relation_batches::stage(
+                    session,
+                    project,
+                    &input,
+                    &part,
+                    &page.targets,
+                    archive_progress,
+                    run,
+                )
+            } else {
+                archive::append(
+                    session,
+                    project,
+                    &input,
+                    &part,
+                    &page.targets,
+                    archive_progress,
+                )
+                .map(Some)
+            };
+            let archived = match appended {
+                Ok(Some(archive)) => {
+                    progress.relation_run = None;
+                    archive
+                }
+                Ok(None) => return self.defer_relation_page(session, progress, page.next_cursor),
+                Err(error)
+                    if error.code == "WORKING_SET_LIMIT" && progress.relation_run.is_some() =>
+                {
+                    return self.defer_relation_split(
+                        session,
+                        progress,
+                        &input,
+                        &page.targets,
+                        page.next_cursor,
+                    );
+                }
                 Err(error) if error.code == "ARCHIVE_BUDGET" && selected_count > 1 => {
                     session.warnings = warnings;
                     return self.defer_analysis_batch(
@@ -1549,10 +1654,16 @@ impl AtlasBridge {
             (part, warnings, page, archived)
         };
         // Archive manifest is the commit point. Later preview/checkpoint writes cannot roll it back.
-        progress.batch_committed(
-            page.targets.len(),
-            page.total.saturating_sub(page.next_cursor),
-        );
+        if !partitioned_batch {
+            progress.batch_committed(
+                page.targets.len(),
+                page.total.saturating_sub(page.next_cursor),
+                batch_schedule::BatchPressure::from_graph(&part),
+            );
+        }
+        // A fragment is not a representative batch: retain the normal restart
+        // size set when isolating this dense file instead of learning one file.
+
         progress.cursor = page.next_cursor;
         progress.total = page.total;
         progress.listing_hash = page.signature;
@@ -1763,6 +1874,7 @@ impl AtlasBridge {
             scope: Some(selection),
             batch_limit: None,
             successful_batches: 0,
+            relation_run: None,
             task: Some(task.clone()),
             archive: Some(archive::Checkpoint {
                 run_id: task.id.clone(),
@@ -1955,6 +2067,7 @@ impl AtlasBridge {
             )?);
         }
         let task = host::begin_task("Atlas：分批归档所选目录", true);
+        let partitioned_batch = progress.relation_run.is_some();
         let requested = progress.batch_size();
         let old_completed = session
             .analysis_task
@@ -2018,7 +2131,15 @@ impl AtlasBridge {
                     "本批没有可读取的目录目标，已保留此前结果",
                 ));
             }
-            let analyzed = analysis::analyze_demand_batch(&batch.input, &batch.targets);
+            if let Some(run) = &progress.relation_run {
+                run.validate(&batch.input, &batch.targets)?;
+            }
+            let analyzed = relation_batches::analyze(
+                progress.relation_run.as_ref(),
+                &batch.input,
+                &batch.targets,
+                true,
+            );
             proc_macro2::extra::invalidate_current_thread_spans();
             let part = match analyzed {
                 Ok(graph) => graph,
@@ -2063,11 +2184,10 @@ impl AtlasBridge {
                 return Err(Error::Cancelled.into());
             }
             let output_limited = !part.coverage.budget_exceeded.is_empty()
-                || part
-                    .coverage
-                    .limitations
-                    .iter()
-                    .any(|line| line.starts_with("pending-relation-byte-limit:"));
+                || part.coverage.limitations.iter().any(|line| {
+                    line.starts_with("pending-relation-byte-limit:")
+                        || line.starts_with("script-pending-limit:")
+                });
             let retained: BTreeSet<_> = part
                 .nodes
                 .iter()
@@ -2089,6 +2209,15 @@ impl AtlasBridge {
                         session,
                         progress,
                         batch.targets.len().div_ceil(2),
+                        batch.attempted,
+                    );
+                }
+                if relation_batches::can_split(&part) {
+                    return self.defer_relation_split(
+                        session,
+                        progress,
+                        &batch.input,
+                        &batch.targets,
                         batch.attempted,
                     );
                 }
@@ -2145,15 +2274,44 @@ impl AtlasBridge {
                 listing_hash: batch.listing_hash.clone(),
                 discovery_limited: next_run.listing_truncated,
             };
-            let archived = match archive::append(
-                session,
-                project,
-                &batch.input,
-                &part,
-                &batch.targets,
-                archive_progress,
-            ) {
-                Ok(archive) => archive,
+            let appended = if let Some(run) = progress.relation_run.as_mut() {
+                relation_batches::stage(
+                    session,
+                    project,
+                    &batch.input,
+                    &part,
+                    &batch.targets,
+                    archive_progress,
+                    run,
+                )
+            } else {
+                archive::append(
+                    session,
+                    project,
+                    &batch.input,
+                    &part,
+                    &batch.targets,
+                    archive_progress,
+                )
+                .map(Some)
+            };
+            let archived = match appended {
+                Ok(Some(archive)) => {
+                    progress.relation_run = None;
+                    archive
+                }
+                Ok(None) => return self.defer_relation_page(session, progress, batch.attempted),
+                Err(error)
+                    if error.code == "WORKING_SET_LIMIT" && progress.relation_run.is_some() =>
+                {
+                    return self.defer_relation_split(
+                        session,
+                        progress,
+                        &batch.input,
+                        &batch.targets,
+                        batch.attempted,
+                    );
+                }
                 Err(error) if error.code == "ARCHIVE_BUDGET" && batch.targets.len() > 1 => {
                     return self.defer_analysis_batch(
                         session,
@@ -2170,10 +2328,16 @@ impl AtlasBridge {
             (batch, part, next_run, archived)
         };
         let completed = archived.summary.progress.completed;
-        progress.batch_committed(
-            batch.targets.len(),
-            next_run.total.saturating_sub(next_run.cursor),
-        );
+        if !partitioned_batch {
+            progress.batch_committed(
+                batch.targets.len(),
+                next_run.total.saturating_sub(next_run.cursor),
+                batch_schedule::BatchPressure::from_graph(&part),
+            );
+        }
+        // A fragment is not a representative batch: retain the normal restart
+        // size set when isolating this dense file instead of learning one file.
+
         progress.cursor = next_run.cursor;
         progress.total = next_run.total;
         progress
@@ -2360,6 +2524,7 @@ mod count_budget_tests {
                 archive: None,
                 batch_limit: Some(2),
                 successful_batches: 0,
+                relation_run: None,
             };
             assert_eq!(progress.clone().batch_size(), 2);
             save_progress(&files, Some(&progress)).unwrap();
@@ -2389,7 +2554,7 @@ mod count_budget_tests {
     }
 
     #[test]
-    fn batch_limit_recovers_after_three_successful_commits() {
+    fn batch_limit_recovers_after_four_light_commits() {
         let mut progress = AnalysisProgress {
             project_id: "test".into(),
             config_hash: "config".into(),
@@ -2402,29 +2567,72 @@ mod count_budget_tests {
             archive: None,
             batch_limit: None,
             successful_batches: 0,
+            relation_run: None,
         };
         assert_eq!(progress.batch_size(), INITIAL_BATCH_FILES);
         progress.batch_rejected(4);
         assert_eq!(progress.batch_size(), 4);
-        for _ in 0..2 {
-            progress.batch_committed(4, 900);
+        for _ in 0..3 {
+            progress.batch_committed(
+                4,
+                900,
+                batch_schedule::BatchPressure::from_graph(&Graph {
+                    config: AnalysisConfig::default(),
+                    ..Default::default()
+                }),
+            );
         }
         assert_eq!(progress.batch_size(), 4);
-        progress.batch_committed(4, 900);
+        progress.batch_committed(
+            4,
+            900,
+            batch_schedule::BatchPressure::from_graph(&Graph {
+                config: AnalysisConfig::default(),
+                ..Default::default()
+            }),
+        );
         assert_eq!(progress.batch_size(), 6);
-        progress.batch_committed(6, 900);
+        progress.batch_committed(
+            6,
+            900,
+            batch_schedule::BatchPressure::from_graph(&Graph {
+                config: AnalysisConfig::default(),
+                ..Default::default()
+            }),
+        );
         progress.batch_rejected(3);
         assert_eq!(progress.batch_size(), 3);
-        for _ in 0..3 {
-            progress.batch_committed(3, 900);
+        for _ in 0..4 {
+            progress.batch_committed(
+                3,
+                900,
+                batch_schedule::BatchPressure::from_graph(&Graph {
+                    config: AnalysisConfig::default(),
+                    ..Default::default()
+                }),
+            );
         }
         assert_eq!(progress.batch_size(), 5);
         // 尾页不足不能误认为触限，亦不应自动降低下一批上限。
-        progress.batch_committed(2, 800);
+        progress.batch_committed(
+            2,
+            0,
+            batch_schedule::BatchPressure::from_graph(&Graph {
+                config: AnalysisConfig::default(),
+                ..Default::default()
+            }),
+        );
         assert_eq!(progress.batch_size(), 5);
         for _ in 0..30 {
             let size = progress.batch_size();
-            progress.batch_committed(size, 100);
+            progress.batch_committed(
+                size,
+                100,
+                batch_schedule::BatchPressure::from_graph(&Graph {
+                    config: AnalysisConfig::default(),
+                    ..Default::default()
+                }),
+            );
         }
         assert_eq!(progress.batch_size(), BATCH_FILES);
         progress.batch_rejected(8);

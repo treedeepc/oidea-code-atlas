@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 const CATALOG_FILES: usize = 10_000;
 const PAGE_FILES: usize = 16;
-const SOURCE_INPUT_FILES: usize = 32;
+const SOURCE_INPUT_FILES: usize = batch_schedule::MAX_TARGETS;
 const MANIFEST_INPUT_FILES: usize = 8;
 const INPUT_BYTES: usize = 8 * 1024 * 1024;
 const WORKING_EDGE_BYTES: usize = 4 * 1024 * 1024;
@@ -1764,6 +1764,96 @@ impl AtlasBridge {
             "hasMore":false,"cacheHit":cache_hit,"listingTruncated":false,
             "inputFiles":input.files.iter().map(|file| &file.path).collect::<Vec<_>>(),
         });
+        state["selectedNodeId"] = json!(selected);
+        Ok(state)
+    }
+
+    pub(super) fn read_archive_file_page(
+        &mut self,
+        session: &mut Session,
+        project: &Project,
+        payload: &Value,
+    ) -> Result<Value> {
+        if session
+            .analysis_task
+            .as_ref()
+            .is_some_and(|task| task.status == "running")
+        {
+            return Err(BridgeError::new(
+                "ANALYSIS_BUSY",
+                "请完成或暂停当前分析后读取关系分片",
+            ));
+        }
+        let path = required(payload, "path")?;
+        let active = session
+            .archive
+            .as_ref()
+            .filter(|archive| archive.loaded_for_reading)
+            .and_then(|archive| archive.file_page.as_ref())
+            .filter(|page| page.path == path)
+            .ok_or_else(|| {
+                BridgeError::new("STALE_SOURCE", "当前阅读文件已变化，请重新选择文件")
+            })?;
+        let cursor = match payload.get("cursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if active.next_cursor.as_ref() == Some(value) => {
+                Some(value.as_str())
+            }
+            _ => {
+                return Err(BridgeError::new(
+                    "STALE_SOURCE",
+                    "关系分片游标已变化，请重新选择文件",
+                ));
+            }
+        };
+        let task = host::begin_task("Atlas：读取文件关系分片", true);
+        let (input, warnings) = collect_inputs(project, session, &[path.to_owned()], false, &task)?;
+        let (graph, archived) = archive::read_file_page(
+            project,
+            &session.root,
+            &session.workspace.config,
+            path,
+            &input.files,
+            cursor,
+        )?
+        .ok_or_else(|| {
+            BridgeError::new("STALE_SOURCE", "归档来源或配置已变化，请重新分析此文件")
+        })?;
+        if task.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        let selected = graph
+            .nodes
+            .iter()
+            .find(|node| {
+                node.kind == "file"
+                    && !node.external
+                    && node
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.path == path)
+            })
+            .map(|node| node.id.clone());
+        let usage = measure_usage(&input, &graph)?;
+        let graph = attach_catalog(graph, session);
+        if json_bytes(&graph)? > graph.config.max_graph_bytes.min(WORKING_GRAPH_BYTES) {
+            return Err(BridgeError::new(
+                "ANALYSIS_MEMORY_BUDGET",
+                "文件关系分片及目录超过本次图显示窗口",
+            ));
+        }
+        let files = HostFiles { project };
+        AtlasStore::new(&files, &session.root)
+            .cache_graph(&graph)
+            .map_err(archive::error)?;
+        session.graph = Some(graph);
+        session.archive = Some(archived);
+        session.demand.analysis_usage = Some(usage);
+        session.analysis_mode = "on-demand".into();
+        session.status = "partial".into();
+        session.dirty = false;
+        session.warnings = warnings;
+        let mut state = self.state(session);
         state["selectedNodeId"] = json!(selected);
         Ok(state)
     }
