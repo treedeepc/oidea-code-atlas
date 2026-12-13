@@ -68,17 +68,28 @@ hidden = true
 [[contributes.menus]]
 menu = "editor.context"
 command = "analyze-editor-file"
-when = "editorLangId == rust || editorLangId == typescript || editorLangId == javascript || editorLangId == typescriptreact || editorLangId == javascriptreact || editorLangId == tsx || editorLangId == jsx || editorLangId == vue || editorLangId == html || editorLangId == css || editorLangId == scss || editorLangId == sass || editorLangId == less || editorLangId == stylus"
+when = "editorLangId==rust||editorLangId==typescript||editorLangId==javascript||editorLangId==typescriptreact||editorLangId==javascriptreact||editorLangId==tsx||editorLangId==jsx||editorLangId==vue||editorLangId==html||editorLangId==css||editorLangId==scss||editorLangId==sass||editorLangId==less||editorLangId==stylus"
+
+# 每条 when 最多 512 字节；包清单/目录与普通源码互斥，同一命令只出现一次。
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-current"
+when = "resourceSelectionCount==1&&(resourceIsDir||resourceFilename==Cargo.toml||resourceFilename==package.json)"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "analyze-current"
-when = "resourceSelectionCount == 1 && (resourceIsDir || resourceExtname == .rs || resourceExtname == .ts || resourceExtname == .tsx || resourceExtname == .mts || resourceExtname == .cts || resourceExtname == .js || resourceExtname == .jsx || resourceExtname == .mjs || resourceExtname == .cjs || resourceExtname == .vue || resourceExtname == .html || resourceExtname == .htm || resourceExtname == .css || resourceExtname == .scss || resourceExtname == .sass || resourceExtname == .less || resourceExtname == .styl || resourceExtname == .stylus || resourceFilename == Cargo.toml || resourceFilename == package.json)"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.rs||resourceExtname==.ts||resourceExtname==.tsx||resourceExtname==.mts||resourceExtname==.cts||resourceExtname==.js||resourceExtname==.jsx||resourceExtname==.mjs||resourceExtname==.cjs||resourceExtname==.vue||resourceExtname==.html||resourceExtname==.htm||resourceExtname==.css||resourceExtname==.scss||resourceExtname==.sass||resourceExtname==.less||resourceExtname==.styl||resourceExtname==.stylus)"
 
 [[contributes.menus]]
 menu = "editorTab.context"
 command = "analyze-current"
-when = "resourceSelectionCount == 1 && !resourceIsDir && (resourceExtname == .rs || resourceExtname == .ts || resourceExtname == .tsx || resourceExtname == .mts || resourceExtname == .cts || resourceExtname == .js || resourceExtname == .jsx || resourceExtname == .mjs || resourceExtname == .cjs || resourceExtname == .vue || resourceExtname == .html || resourceExtname == .htm || resourceExtname == .css || resourceExtname == .scss || resourceExtname == .sass || resourceExtname == .less || resourceExtname == .styl || resourceExtname == .stylus || resourceFilename == Cargo.toml || resourceFilename == package.json)"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==Cargo.toml||resourceFilename==package.json)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-current"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.rs||resourceExtname==.ts||resourceExtname==.tsx||resourceExtname==.mts||resourceExtname==.cts||resourceExtname==.js||resourceExtname==.jsx||resourceExtname==.mjs||resourceExtname==.cjs||resourceExtname==.vue||resourceExtname==.html||resourceExtname==.htm||resourceExtname==.css||resourceExtname==.scss||resourceExtname==.sass||resourceExtname==.less||resourceExtname==.styl||resourceExtname==.stylus)"
 
 # 原生通知入口只接收请求 ID；网页消息不能代替用户执行网络授权。
 [[contributes.commands]]
