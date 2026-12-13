@@ -17,11 +17,14 @@ import { verifyBannerNotices } from "./ui-banner-smoke.mjs";
 import { verifyNodeActions } from "./ui-node-actions-smoke.mjs";
 import { verifyArchiveStatus } from "./ui-archive-status-smoke.mjs";
 import { makeHierarchyFixture, verifyHierarchy } from "./ui-hierarchy-smoke.mjs";
+import { makeMultiSelectFixture, verifyMultiSelect } from "./ui-multiselect-smoke.mjs";
+import { makeSettingsSaveFixture, verifySettingsSave } from "./ui-settings-save-smoke.mjs";
+import { makeAiScopeFixture, verifyAiScope } from "./ui-ai-scope-smoke.mjs";
 
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
   fileURLToPath(new URL("../web/", import.meta.url));
-const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-languages.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-reading.js", "atlas-reading-guide.js", "atlas-reading.css", "atlas-budgets.js", "atlas-budgets.css", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
+const allowed = new Set(["index.html", "atlas.js", "atlas-core.js", "atlas-languages.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-reading.js", "atlas-reading-guide.js", "atlas-reading.css", "atlas-budgets.js", "atlas-analysis-state.js", "atlas-settings.js", "atlas-ai-scope.js", "atlas-budgets.css", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
   const name = new URL(request.url).pathname.slice(1) || "index.html";
   if (!allowed.has(name)) return new Response("Not found", { status: 404 });
@@ -1546,13 +1549,13 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await page.locator("#config-provider").inputValue() === "fixture-agent" &&
       await page.locator("#config-secret-name").count() === 0,
       "总览显示独立API字段并移除密钥名称，保留节点host-agent方式和提供方");
-    check((await page.locator("#set-secret").textContent()).trim() === "保存密钥" &&
+    check(await page.locator("#set-secret").count() === 0 &&
       (await page.locator("#api-endpoint-help").textContent()).includes("OpenIDEA 安全管理"),
-      "密钥按钮与帮助文案改为直观的保存操作，并说明由 OpenIDEA 安全管理");
+      "统一保存配置且说明密钥由 OpenIDEA 安全管理，无额外保存密钥按钮");
     await page.locator("#config-endpoint").fill("ftp://fixture.invalid");
     await page.locator("#config-model").fill("fixture-overview-model");
     await page.locator("#save-config").click();
-    check((await page.locator("#settings-status").textContent()).includes("HTTP(S)") &&
+    check((await page.locator("#settings-status").textContent()).includes("HTTPS") &&
       await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "save-config")),
       "host-agent模式下配置总览API仍校验地址，不因模式不同跳过验证");
     await page.locator("#config-endpoint").fill("https://fixture.invalid/v1/responses");
@@ -1568,14 +1571,13 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       memory.state.workspace.config.ai.secretName = ""; memory.pushState();
     });
     await action("configure").click(); await page.locator("#config-secret-value").fill("fixture-not-a-real-secret");
-    await page.locator("#set-secret").click(); await includes(page, "settings-status", "API 密钥已安全保存");
+    await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
     check(await page.evaluate(() => window.__ATLAS_TEST__.secretSet &&
       window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent") &&
       await page.locator("#config-secret-value").inputValue() === "" && await action("generate").isEnabled() &&
       await root.locator("[data-overview-configuration]").count() === 0 &&
       await action("configure").count() === 0 && await action("configure-empty").count() === 0,
       "旧空密钥名可直接保存密钥，配置就绪后隐藏配置入口，host-agent保持不变");
-    await page.locator("#settings-dialog [data-close-dialog]").click();
     await page.screenshot({ path: screenshots + "/overview-configured-empty-light.png", fullPage: true });
     if (configOnly) {
       await page.locator("#settings-open").click();
@@ -1620,7 +1622,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
         await page.locator("#config-model").inputValue() === "fixture-draft-model",
         "未保存的总览模型草稿重新进入普通设置仍可见");
       await page.locator("#save-config").click();
-      check((await page.locator("#settings-status").textContent()).includes("HTTP(S)") &&
+      check((await page.locator("#settings-status").textContent()).includes("HTTPS") &&
         await page.locator("#settings-dialog").isVisible(),
         "host-agent普通设置也校验可见的API草稿");
       await page.locator("#config-endpoint").fill("invalid url");
@@ -3885,12 +3887,14 @@ try {
           case "save-view": memory.state.workspace.view = copy(payload.view); memory.state.workspace.revision++; stateResponse(message); break;
           case "save-config":
             memory.state.workspace.config = copy(payload.config); memory.state.workspace.revision++;
+            if (payload.secretValue) memory.secretSet = true;
+            memory.state.capabilities.backend = payload.config.ai.mode;
             if (memory.state.overview) {
               const ai = payload.config.ai;
               memory.state.overview.configReady = ai.mode !== "disabled" && Boolean(ai.endpoint && ai.model && memory.secretSet);
               memory.state.overview.configurationMessage = memory.state.overview.configReady ? "" : "请配置 Atlas 独立 API 并保存密钥。";
             }
-            stateResponse(message); break;
+            respond(message, { ...memory.state, settingsSave: { configurationSaved: true, secretUpdated: Boolean(payload.secretValue) } }); break;
           case "set-secret":
             memory.secretSet = true;
             if (memory.state.overview) {
@@ -3993,6 +3997,9 @@ try {
     process.env.ATLAS_UI_ONLY === "module-expansion" ? makeModuleExpansionFixture() :
     process.env.ATLAS_UI_ONLY === "language-scope" ? makeLanguageScopeFixture() :
     process.env.ATLAS_UI_ONLY === "hierarchy" ? makeHierarchyFixture() :
+    process.env.ATLAS_UI_ONLY === "multi-select" ? makeMultiSelectFixture() :
+    process.env.ATLAS_UI_ONLY === "settings-save" ? makeSettingsSaveFixture() :
+    process.env.ATLAS_UI_ONLY === "ai-scope" ? makeAiScopeFixture() :
     process.env.ATLAS_UI_ONLY === "demand-catalog" ? makeDemandCatalogFixture() :
     ["analysis-lifecycle", "no-graph-recovery", "directory-task", "banner-notices", "archive-status"].includes(process.env.ATLAS_UI_ONLY) ? makeAnalysisLifecycleFixture() :
     process.env.ATLAS_UI_ONLY === "analysis-budgets" ? makeAnalysisBudgetFixture() :
@@ -4025,6 +4032,12 @@ try {
     await verifySourceNavigation(page);
   } else if (process.env.ATLAS_UI_ONLY === "hierarchy") {
     await verifyHierarchy(page, check, screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "multi-select") {
+    await verifyMultiSelect(page, check, screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "settings-save") {
+    await verifySettingsSave(page, check, screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "ai-scope") {
+    await verifyAiScope(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "node-menu") {
     await verifyNodeMenu(page);
   } else if (process.env.ATLAS_UI_ONLY === "node-context") {
@@ -4819,11 +4832,10 @@ try {
   await page.locator("#settings-dialog").waitFor({ state: "hidden" });
   await page.locator("#settings-open").click();
   await page.locator("#config-secret-value").fill("test-not-real-key");
-  await page.locator("#set-secret").click();
-  await includes(page, "settings-status", "API 密钥已安全保存");
+  await page.locator("#save-config").click();
+  await page.locator("#settings-dialog").waitFor({ state: "hidden" });
   check((await page.locator("#config-secret-value").inputValue()) === "", "密钥成功提交后清空输入");
   check(await page.evaluate(() => !JSON.stringify(window.__ATLAS_TEST__.state.workspace.config).includes("test-not-real-key")), "密钥不进入项目配置");
-  await page.locator("#settings-dialog [data-close-dialog]").click();
   await page.locator("#export").click();
   await page.waitForFunction(() => window.__ATLAS_TEST__.exports.length === 1);
   check(await page.evaluate(() => window.__ATLAS_TEST__.exports[0].name.endsWith(".json")), "导出调用正式saveFile桥");

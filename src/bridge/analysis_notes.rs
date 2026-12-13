@@ -68,6 +68,7 @@ impl AtlasBridge {
         if request.result_id.as_deref() != Some(analysis.id.as_str())
             || request.kind != analysis.kind
             || request.graph_snapshot_id != analysis.graph_snapshot_id
+            || request.scope_binding != analysis.scope_binding
             || analysis.anchors.is_empty()
             || analysis
                 .anchors

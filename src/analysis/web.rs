@@ -401,6 +401,9 @@ pub(super) fn analyze_sources(
         .map(|file| (file.path.clone(), file.text.clone()))
         .collect();
     for path in paths {
+        if engine.is_batch_context(&path) {
+            continue;
+        }
         let file = engine.files[&path].clone();
         let Some(owner) = files.get(&path) else {
             continue;

@@ -142,23 +142,38 @@ export async function verifyAnalysisLifecycle(page, check) {
   await restartFull();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__; memory.taskARequest = memory.analysisHeld.at(-1);
+    document.getElementById("analysis-cancel").dispatchEvent(new MouseEvent("click", { bubbles: true }));
     const wrong = memory.analysisData(memory.taskARequest, "task-a", "running", 64);
     wrong.projectRoot = "/wrong/root"; memory.analysisEmit(wrong, memory.taskARequest);
   });
   check(await page.locator("#analyze-project").isDisabled() &&
+    await page.locator("#analysis-cancel").isHidden() && await page.locator("#analysis-status-dot").isVisible() &&
+    await page.evaluate(() => !window.__ATLAS_TEST__.analysisHeld.some(message => message.type === "analysis-cancel")) &&
     !(await page.locator("#connection-status").textContent()).includes("64 / 96"),
-    "错误root进度不能绑定任务、冒充回执或改变计数");
+    "准备中尚无有效任务ID时只显示状态点，错误root进度及伪造停止点击都不能发送无主取消");
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__;
     memory.analysisEmit(memory.analysisData(memory.taskARequest, "task-a", "running", 32));
   });
   await page.clock.fastForward(46000);
   check(await page.locator("#refresh").isDisabled() && await page.locator("#analysis-cancel").isVisible() &&
+    await page.locator("#analysis-status-dot").isHidden() &&
+    await page.locator("#analysis-cancel").getAttribute("aria-label") === "停止当前分析" &&
+    await page.locator("#analysis-cancel").evaluate(button => button.parentElement.id === "connection-status" &&
+      button.type === "button" && button.querySelector("svg") && button.getBoundingClientRect().width >= 24 &&
+      button.getBoundingClientRect().height >= 24) &&
     (await page.locator("#connection-status").textContent()).includes("32 / 96") &&
     !(await page.locator("#toast-region").textContent()).includes("宿主回执") &&
     await page.evaluate(() => window.__ATLAS_TEST__.analysisOldGraph === document.querySelector("#graph-nodes").firstElementChild) &&
     await page.locator("#note-body").inputValue() === "分批分析期间必须保留的未保存笔记",
-    "精确同任务progress接手45秒回执等待，旧图DOM与笔记保持，真实运行时更新按钮持续禁用");
+    "精确任务进度后状态点替换为24px停止图标，旧图与笔记保持，更新按钮持续禁用");
+  await page.setViewportSize({ width: 390, height: 844 });
+  check(await page.locator("#analysis-cancel").isVisible() && await page.locator("#analysis-cancel svg").isVisible() &&
+    await page.evaluate(() => {
+      const box = document.getElementById("analysis-cancel").getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1;
+    }), "390px窄窗口隐藏状态文字时仍保留可点击的停止图标，无横向溢出");
+  await page.setViewportSize({ width: 1360, height: 900 });
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__;
     memory.pushState(); // 无任务终态的普通state不能假完成正在运行的任务。
@@ -169,16 +184,22 @@ export async function verifyAnalysisLifecycle(page, check) {
   check(await manualCount() === 1 && await page.locator("#refresh").isDisabled() &&
     (await page.locator("#connection-status").textContent()).includes("32 / 96"),
     "普通state、重复点击与时间流逝都不会清除真实运行状态或重启全量");
-  await page.locator("#analysis-cancel").click();
+  await page.locator("#analysis-cancel").focus();
+  await page.keyboard.press("Space");
+  await page.evaluate(() => document.getElementById("analysis-cancel").dispatchEvent(new MouseEvent("click", { bubbles: true })));
   check(await page.locator("#analysis-cancel").isDisabled() && await page.locator("#refresh").isDisabled() &&
-    await page.evaluate(() => window.__ATLAS_TEST__.analysisHeld.at(-1).payload.taskId === "task-a"),
-    "停止严格携带taskId，收到宿主终态前仍保持运行忙态");
+    await page.locator("#analysis-cancel").getAttribute("aria-busy") === "true" &&
+    (await page.locator("#connection-status").textContent()).includes("正在停止… · 32 / 96") &&
+    await page.evaluate(() => window.__ATLAS_TEST__.analysisHeld.at(-1).payload.taskId === "task-a" &&
+      window.__ATLAS_TEST__.analysisHeld.filter(message => message.type === "analysis-cancel").length === 1),
+    "Space停止仅发送一次当前taskId，图标禁用并显示停止中，宿主确认前不伪造完成");
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, cancel = memory.analysisHeld.at(-1);
     memory.analysisEmit(memory.analysisData(memory.taskARequest, "task-a", "cancelled", 32), cancel);
   });
   check(await page.locator("#analyze-project").isEnabled() && await page.locator("#analysis-cancel").isHidden() &&
-    (await page.locator("#connection-status").textContent()).includes("分析待续"), "cancelled确认后释放按钮，保留已分析地图");
+    await page.locator("#analysis-status-dot").isVisible() &&
+    (await page.locator("#connection-status").textContent()).includes("分析待续"), "cancelled确认后恢复状态点与操作，保留已分析地图");
   await restartFull();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__; memory.taskBRequest = memory.analysisHeld.at(-1);

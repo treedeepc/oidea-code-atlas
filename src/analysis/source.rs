@@ -1,6 +1,98 @@
 use crate::model::{InputFile, Position, SourceRange, content_hash};
 use proc_macro2::Span;
 
+const MAX_RUST_SYNTAX_DEPTH: usize = 64;
+
+/// Tokenize before invoking syn's recursive parser. proc-macro2's fallback lexer and
+/// token-stream destructor use explicit stacks; literals and comments are not groups.
+fn checked_rust_tokens(source: &str) -> syn::Result<proc_macro2::TokenStream> {
+    let tokens = source
+        .parse::<proc_macro2::TokenStream>()
+        .map_err(|error| syn::Error::new(error.span(), error.to_string()))?;
+    let mut pending = vec![(tokens.clone(), 0usize)];
+    while let Some((stream, depth)) = pending.pop() {
+        for token in stream {
+            if let proc_macro2::TokenTree::Group(group) = token {
+                let next = depth + 1;
+                if next > MAX_RUST_SYNTAX_DEPTH {
+                    return Err(syn::Error::new(
+                        group.span(),
+                        "syntax-depth-limit: Rust token nesting exceeds 64 groups; recursive parsing was not started",
+                    ));
+                }
+                pending.push((group.stream(), next));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+/// Parse snippets through the same admission boundary as complete Rust source files.
+pub(crate) fn parse_rust_item<T: syn::parse::Parse>(source: &str) -> syn::Result<T> {
+    syn::parse2(checked_rust_tokens(source)?)
+}
+
+/// Preserve syn::parse_file's BOM/shebang behavior and original span offsets.
+pub(crate) fn parse_rust_file(source: &str) -> syn::Result<syn::File> {
+    let mut source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut shebang = None;
+    if let Some(rest) = source.strip_prefix("#!")
+        && !skip_rust_trivia(rest).starts_with('[')
+    {
+        let end = source.find('\n').unwrap_or(source.len());
+        shebang = Some(source[..end].to_owned());
+        source = &source[end..];
+    }
+    let mut file: syn::File = parse_rust_item(source)?;
+    file.shebang = shebang;
+    Ok(file)
+}
+
+// Inner attributes can contain ordinary comments between "#!" and "[".
+// Match Rust trivia rules here so such attributes cannot bypass depth admission.
+fn skip_rust_trivia(mut source: &str) -> &str {
+    loop {
+        source = source.trim_start_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '\u{200e}' | '\u{200f}')
+        });
+        if source.starts_with("//")
+            && (!source.starts_with("///") || source.starts_with("////"))
+            && !source.starts_with("//!")
+        {
+            source = source.find('\n').map_or("", |end| &source[end + 1..]);
+            continue;
+        }
+        if source.starts_with("/*")
+            && (source.starts_with("/**/")
+                || !source.starts_with("/**")
+                || source.starts_with("/***"))
+            && !source.starts_with("/*!")
+        {
+            let bytes = source.as_bytes();
+            let mut at = 2;
+            let mut depth = 1usize;
+            while at + 1 < bytes.len() && depth != 0 {
+                match &bytes[at..at + 2] {
+                    b"/*" => {
+                        depth += 1;
+                        at += 2;
+                    }
+                    b"*/" => {
+                        depth -= 1;
+                        at += 2;
+                    }
+                    _ => at += 1,
+                }
+            }
+            if depth == 0 {
+                source = &source[at..];
+                continue;
+            }
+        }
+        return source;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SourceFile {
     pub path: String,

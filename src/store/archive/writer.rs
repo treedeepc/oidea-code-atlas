@@ -201,6 +201,12 @@ fn validate_batch(batch: &ArchiveBatch<'_>, root: &str) -> Result<(), String> {
             return Err(changed("conflicting input versions in one batch"));
         }
     }
+    if batch
+        .completed_files
+        .is_some_and(|paths| paths.iter().any(|path| !inputs.contains_key(path.as_str())))
+    {
+        return Err(integrity("completed file is not a supplied batch input"));
+    }
     let mut ids = BTreeSet::new();
     for node in &batch.graph.nodes {
         if node.id.is_empty() || node.id.len() > 512 || !ids.insert(node.id.as_str()) {
@@ -355,6 +361,11 @@ impl AtlasStore<'_> {
                             .as_ref()
                             .map(|source| source.path.as_str())
                     })
+            })
+            .filter(|path| {
+                batch
+                    .completed_files
+                    .is_none_or(|targets| targets.iter().any(|target| target == path))
             })
             .collect();
         let mut input_groups = BTreeMap::<String, Vec<&ArchiveInput>>::new();

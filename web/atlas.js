@@ -3,11 +3,14 @@ import {
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, fullAnalysisCompletion, snapshot,
   normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily, describeGraphRelation, analysisScopeRoot,
   visibleGraph, layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
-  positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
+  positionLayout, graphPoint, translatedNodePositions, nodesInSelectionRect, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines, relationLegendType,
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
 import { projectLanguages } from "./atlas-languages.js";
+import { canExplainNode, scopeMatchesNode, recordsForAiNode, aiRecordIsCurrent, scopeCoverageText } from "./atlas-ai-scope.js";
+import { analysisWorkingSetNotice } from "./atlas-analysis-state.js";
+import { mergeSettingsUpdate, settingsBackendLabel } from "./atlas-settings.js";
 import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
 import { renderMarkdownPreview, parseStreamingAnalysis } from "./atlas-markdown.js";
 import { renderProjectOverview } from "./atlas-overview.js";
@@ -32,9 +35,10 @@ const ui = {
   layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), analysisBinding: null, retiredAnalysisTasks: new Set(), initialProject: null, commandSelection: null,
-  viewDirty: false, settingsDirty: false, settingsForOverview: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
+  viewDirty: false, settingsDirty: false, settingsEditVersion: 0, settingsForOverview: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
   bannerNotice: null, dismissedBanners: new Set(), bannerRequests: new Map(),
-  sourceNavigationRequest: null, sourceNavigationRetry: null
+  sourceNavigationRequest: null, sourceNavigationRetry: null,
+  graphSelection: new Set(), suppressGraphMenuUntil: 0
 };
 const sourceComments = installSourceCommentTooltip({
   container: $("graph-nodes"), tooltip: $("source-comment-tooltip"), readNode: id => graphIndex.nodes.get(id),
@@ -48,7 +52,7 @@ const analysisBudgets = installAnalysisBudgetUI({
     input?.focus();
   },
   onRestore: () => {
-    ui.settingsDirty = true;
+    editSettings();
     $("settings-status").textContent = "推荐预算已填入草稿；保存后更新目录，全项目分析需手动发起，当前地图会保留。";
   }
 });
@@ -93,6 +97,8 @@ function scopeProgressText(task = scopeTask()) {
 }
 function scopeStopMessage(task = scopeTask()) {
   if (!task || task.status === "running") return "";
+  const workingNotice = analysisWorkingSetNotice(state);
+  if (workingNotice && task.id === state.analysisTask?.id) return workingNotice.message;
   const reason = { "budget-limit": "目录分析因预算停止", "relation-buffer-limit": "目录分析因关系候选缓冲上限停止",
     "listing-limit": "目录分析因清单枚举上限停止", replaced: "目录分析已被新的范围任务替换" }[task.reason];
   return (reason || (task.status === "failed" ? "目录分析失败" : task.status === "completed" ? "所选目录分析完成" : "目录分析已停止")) +
@@ -367,6 +373,7 @@ function resumeGraphRecovery(entry) {
   }
   const node = candidates[0];
   view.selectedNode = node.id;
+  ui.graphSelection = new Set([node.id]);
   view.expanded = [...new Set([...view.expanded, ...ancestors(node.id, graphIndex)])];
   ui.activeNoteId = ui.notePreferences.get(currentProject(state) + ":" + node.id) || null;
   ui.detail = null; ui.sourceError = ""; ui.selectedEdgeId = null; ui.fitPending = true;
@@ -452,6 +459,8 @@ function send(type, payload = {}, meta = {}) {
         reconcileAnalysisState("停止请求未收到确认（插件可能因内存不足重启）");
         return;
       }
+      if (type === "save-config") $("settings-status").textContent =
+        "尚未收到保存结果，输入已保留。请检查宿主状态后重试；当前不能确认配置或密钥是否已保存。";
       const name = ({ ready: "载入目录", refresh: "更新目录", "analyze-project": "重新分析", "analysis-resume": "继续分析", "analyze-scope": "分析所选源码", "analyze-current": "解析当前", "analysis-cancel": "停止分析" })[type] || type;
       toast("尚未收到「" + name + "」的宿主回执。" +
         (analysisRunning() ? "当前分析状态与已保存进度仍保留。" : "输入已保留，可稍后重试。"), "error");
@@ -597,7 +606,8 @@ function applyAnalysisProgress(data) {
   if (scopeTask()?.status !== "running" && scopeTask()) {
     showBanner(scopeStopMessage() + (state.warnings.length ? " " + state.warnings.join("；") : ""),
       scopeTask().status === "failed" ? "error" : scopeTask().reason ? "warning" : "info", "analysis-task");
-  } else if (data.analysisTask.status === "failed") showBanner(data.message || state.warnings.join("；") ||
+  } else if (analysisWorkingSetNotice(state)) showBanner(analysisWorkingSetNotice(state).message, "warning", "analysis-task");
+  else if (data.analysisTask.status === "failed") showBanner(data.message || state.warnings.join("；") ||
     "本次分析未完成，已有地图和未保存内容仍保留。", "error", "analysis-task");
   else if (data.analysisTask.status === "running" && ui.bannerOwner === "analysis-task") showBanner("");
   if (data.graphDelta && applyAnalysisDelta(data.graphDelta)) return;
@@ -680,7 +690,12 @@ async function receive(raw) {
     ui.lastErrorType = entry?.type || message.type;
     if (["select-node", "analyze-scope"].includes(entry?.type)) { ui.sourceLoading = false; ui.sourceError = explanation; renderSource(); }
     if (entry?.type === "import") $("import-status").textContent = explanation;
-    if (entry?.type === "save-config" || entry?.type === "set-secret") $("settings-status").textContent = explanation;
+    if (entry?.type === "save-config") {
+      const updated = mergeSettingsUpdate(state, message.error?.settingsUpdate, entry);
+      if (updated) acceptState(updated);
+      $("settings-status").textContent = explanation + " [" + code + "]";
+      renderSettingsDraft();
+    }
     renderStatus(); renderArchitectureOverview();
     return;
   }
@@ -881,11 +896,12 @@ function acceptState(data, entry) {
     ui.initialProject = nextProject;
     ui.navigationCollapsed = new Set(["dependencies"]);
     ui.selectedEdgeId = null;
-    ui.settingsDirty = false; ui.aiResult = null;
+    ui.settingsDirty = false; ui.settingsEditVersion += 1; ui.aiResult = null;
     $("config-secret-value").value = "";
     closeNodeDetailDialog();
     for (const dialog of $$("dialog[open]")) dialog.close();
     view = restoreView(state.workspace.view, state.graph);
+    ui.graphSelection = new Set(view.selectedNode ? [view.selectedNode] : []);
     ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "overview";
     readFiltersFromView();
     ui.inspectorOpen = ui.inspectorPinned || Boolean(view.selectedNode); ui.canvasMaximized = false;
@@ -956,10 +972,21 @@ function acceptState(data, entry) {
     toast("新增了当前版本绑定，旧版本与历史修订已保留。");
   }
   if (entry?.type === "save-config") {
-    if (configFingerprint(readConfigForm()) === entry.fingerprint) {
-      ui.settingsDirty = false; $("settings-dialog").close();
+    const secretConfirmed = !entry.hasSecret || data.settingsSave?.secretUpdated === true;
+    const unchanged = ui.settingsEditVersion === entry.settingsEditVersion && configFingerprint(readConfigForm()) === entry.fingerprint;
+    if (!secretConfirmed) {
+      $("settings-status").textContent = "公开配置已返回，但宿主未确认密钥保存；输入已保留，请更新插件后重试。";
+      toast("尚未确认密钥保存，草稿已保留。", "error");
+    } else {
+      const saved = entry.hasSecret ? "配置和 API 密钥已保存。" : "配置已保存；原有 API 密钥保持不变。";
+      if (unchanged) {
+        $("config-secret-value").value = "";
+        ui.settingsDirty = false; $("settings-dialog").close();
+      }
+      $("settings-status").textContent = saved + (unchanged ? "模型不会自动调用。" : "提交后的新修改尚未保存。");
+      toast(saved + (unchanged ? "模型不会自动调用。" : "提交后的新修改仍保留在设置中。"));
     }
-    toast("项目配置已保存；模型不会自动调用。");
+    renderSettingsDraft();
   }
   if (entry?.type === "save-view") {
     const unchanged = JSON.stringify(viewForSave(view, ui.tab)) === entry.fingerprint;
@@ -997,7 +1024,8 @@ function acceptState(data, entry) {
   if (scopeTask() && scopeTask().status !== "running")
     showBanner(scopeStopMessage() + (state.warnings.length ? " " + state.warnings.join("；") : ""),
       scopeTask().status === "failed" ? "error" : scopeTask().reason ? "warning" : "info", "analysis-task");
-  else if (scopeTask()?.status === "running" && ui.bannerOwner === "analysis-task") showBanner("");
+  else if (analysisWorkingSetNotice(state)) showBanner(analysisWorkingSetNotice(state).message, "warning", "analysis-task");
+  else if (state.analysisTask?.status === "running" && ui.bannerOwner === "analysis-task") showBanner("");
   // 首次显示工具窗口可能错过即时错误；在通用就绪清理之后重放当前项目的文件分析失败。
   if (state.fileAnalysisError) {
     showBanner(text(state.fileAnalysisError.message || "文件分析未完成") + " [" +
@@ -1218,7 +1246,8 @@ function renderStatus() {
   $("brand-language").title = languages.tooltip;
   const busy = analysisBusy();
   const fullCompletion = fullAnalysisCompletion(state);
-  const status = !connected ? "disconnected" : busy ? "loading" : fullCompletion?.status || state.status || "empty";
+  const workingNotice = analysisWorkingSetNotice(state);
+  const status = !connected ? "disconnected" : busy ? "loading" : workingNotice ? "limited" : fullCompletion?.status || state.status || "empty";
   const progress = state.analysisProgress;
   const labels = { disconnected: "未连接宿主", loading: "正在分析", ready: "已就绪", catalog: "目录已就绪", empty: "等待分析",
     partial: "部分覆盖", limited: "覆盖受限", stale: "快照待更新", cached: "缓存快照", paused: "分析待续", error: "需要重试" };
@@ -1228,9 +1257,9 @@ function renderStatus() {
   $("connection-status").lastElementChild.textContent = directoryTask ? directoryTask.status === "running" ?
     "目录分析中" + progressLabel : directoryTask.reason === "budget-limit" ? "目录预算停止" :
       directoryTask.reason === "relation-buffer-limit" ? "关系缓冲停止" : directoryTask.reason === "listing-limit" ? "目录清单受限" :
-      directoryTask.status === "completed" ? "所选目录已分析" : directoryTask.status === "failed" ? "目录分析失败" : "目录分析已停止" :
-    status === "loading" && progress ? labels.loading + progressLabel : fullCompletion?.label || labels[status] || status;
-  $("connection-status").title = [fullCompletion?.tooltip, archiveSummary].filter(Boolean).join(" ");
+      directoryTask.status === "completed" ? "所选目录已分析" : directoryTask.status === "failed" ? "目录分析失败" : workingNotice?.label || "目录分析已停止" :
+    status === "loading" && progress ? labels.loading + progressLabel : workingNotice?.label || fullCompletion?.label || labels[status] || status;
+  $("connection-status").title = [workingNotice?.message, fullCompletion?.tooltip, archiveSummary].filter(Boolean).join(" ");
   $("project-name").textContent = state.graph?.project?.name || (state.projectRoot ? state.projectRoot.split("/").filter(Boolean).at(-1) : "源码阅读工作区");
   $("project-path").textContent = state.projectRoot || "等待项目上下文";
   $("refresh").disabled = !connected || busy;
@@ -1243,9 +1272,14 @@ function renderStatus() {
   $("analysis-resume-hint").textContent = canResumeFullScan() ?
     `从 ${state.analysisResume.completed} / ${state.analysisResume.total} 个文件继续` : "没有可继续的断点";
   $("analysis-restart").disabled = !connected || busy;
-  $("analysis-cancel").hidden = state.analysisTask?.status !== "running";
-  $("analysis-cancel").disabled = !connected || isBusy("analysis-cancel");
-  $("analysis-cancel").textContent = isBusy("analysis-cancel") ? "停止中…" : "停止分析";
+  const canStop = state.analysisTask?.status === "running", stopping = isBusy("analysis-cancel");
+  $("analysis-status-dot").hidden = canStop;
+  $("analysis-cancel").hidden = !canStop;
+  $("analysis-cancel").disabled = !connected || !canStop || stopping;
+  $("analysis-cancel").title = stopping ? "正在停止当前分析，等待宿主确认" : "停止当前分析";
+  $("analysis-cancel").setAttribute("aria-label", stopping ? "正在停止当前分析" : "停止当前分析");
+  $("analysis-cancel").setAttribute("aria-busy", String(stopping));
+  if (canStop && stopping) $("connection-status").lastElementChild.textContent = "正在停止…" + (progress ? progressLabel : "");
   if ($("source-analyze")) $("source-analyze").disabled = !connected || busy && !canReplaceDirectoryTask(selectedNode());
   $("save-view").disabled = !connected || !currentProject(state) || isBusy("save-view");
   $("restore-view").disabled = !state.graph;
@@ -1259,7 +1293,7 @@ function renderStatus() {
   $("export").disabled = !connected || !currentProject(state) || isBusy("export");
   $("confirm-import").disabled = !connected || isBusy("import");
   $("save-config").disabled = !connected || !currentProject(state) || isBusy("save-config");
-  $("set-secret").disabled = !connected || isBusy("set-secret");
+  $("save-config").textContent = isBusy("save-config") ? "正在保存…" : "保存配置";
   $("plugin-permissions").disabled = !connected || isBusy("open-plugin-permissions");
   $("confirm-migration").disabled = !connected || isBusy("migrate-note");
   $("save-reading").disabled = !connected || !currentProject(state) || isBusy("save-reading");
@@ -1277,8 +1311,8 @@ function renderStatus() {
   $("footer-revision").textContent = ".atlas/ · " + (revision() ? "r" + revision() : "尚未保存");
   const noteDirty = [...ui.noteDrafts.values()].some(d => d.projectId === currentProject(state) && d.dirty);
   $("footer-dirty").textContent = noteDirty || ui.reading?.dirty ? "有未保存草稿" : ui.viewDirty ? "视图未保存" : "";
-  $("save-note").disabled = !connected || !selectedNode()?.source || noteNeedsMigration() || isBusy("save-note") || isBusy("save-analysis-note");
-  $("ai-send").disabled = !connected || !selectedNode()?.source || state.workspace.config.ai.mode === "disabled" || isBusy("ai-request");
+  $("save-note").disabled = !connected || (!selectedNode()?.source && !(activeDraft()?.analysisOrigin && !activeDraft()?.noteId)) || noteNeedsMigration() || isBusy("save-note") || isBusy("save-analysis-note");
+  $("ai-send").disabled = !connected || !canExplainNode(selectedNode()) || state.workspace.config.ai.mode === "disabled" || isBusy("ai-request");
   for (const control of $$("[data-ai-task-action]")) {
     const request = state.workspace.requests.find(item => item.id === control.dataset.requestId);
     const action = control.dataset.aiTaskAction;
@@ -1415,6 +1449,8 @@ function renderMap() {
   }
   const previouslySelectedEdge = ui.selectedEdgeId;
   ui.visible = visibleGraph(state.graph, view, graphOptions());
+  const visibleIds = new Set(ui.visible.nodes.map(node => node.id));
+  ui.graphSelection = new Set([...ui.graphSelection].filter(id => visibleIds.has(id)));
   $("external-user-count").hidden = !ui.visible.fileScope;
   $("external-user-count").textContent = ui.visible.fileScope?.externalUserCount ?? 0;
   if (!ui.visible.edges.some(edge => edge.id === ui.selectedEdgeId)) ui.selectedEdgeId = null;
@@ -1424,6 +1460,7 @@ function renderMap() {
   $("format-map").disabled = !state.graph;
   renderNodeList();
   renderSvg();
+  updateGraphSelection();
   const empty = !ui.visible.nodes.length;
   $("graph-empty").hidden = !empty;
   $("graph-empty").querySelector("h2").textContent = state.graph ? "没有符合条件的节点" : "地图将在分析后出现";
@@ -1659,14 +1696,16 @@ function renderSvg() {
     const directoryScope = ({ package: "包内目录", project: "项目目录", source: "源码目录" })[context.directoryScope] || "目录";
     const sourceContext = (context.packageLabel ? "所属包：" + context.packageLabel : isFile ? "包信息未记录" : "") +
       (isFile ? "；" + directoryScope + "：" + directoryLabel : "");
-    const className = "graph-node" + (node.id === view.selectedNode ? " selected" : "") +
+    const graphSelected = ui.graphSelection.has(node.id);
+    const className = "graph-node" + (graphSelected ? " selected" + (ui.graphSelection.size > 1 ? " multi-selected" : "") : "") +
       (node.external ? " external" : "") + (view.path.includes(node.id) ? " in-path" : "") +
       (endpoints.has(node.id) ? " edge-endpoint" : edge ? " relationship-dimmed" : "");
     const group = svgElement("g", { class: className, "data-node-id": node.id, "data-node-kind": node.kind, transform: "translate(" + p.x + " " + p.y + ")",
       tabindex: "0", role: "button", "aria-haspopup": "menu", "aria-controls": "node-context-menu",
+      "aria-pressed": String(graphSelected),
       "aria-label": label(node.kind) + " " + (node.qualifiedName || node.name) + (sourceContext ? "；" + sourceContext : "") +
         (comment.summary ? "；源码注释：" + comment.summary : "") +
-        (node.external ? "，外部依赖，仅预览" : "") + (node.id === view.selectedNode ? "，已选择" : "") + "；可拖动；Enter 阅读节点，空格展开；最大化时双击查看详情；右键或 Shift+F10 打开节点菜单" });
+        (node.external ? "，外部依赖，仅预览" : "") + "；Ctrl或Command点击多选，拖动选中节点整体移动；Enter 阅读节点，空格展开；最大化时双击查看详情；右键或 Shift+F10 打开节点菜单" });
     const name = svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name);
     const meta = svgElement("text", { class: "node-meta", x: 14, y: isFile ? 46 : 47 });
     const type = svgElement("tspan", { class: "node-type" }, label(node.kind));
@@ -1715,10 +1754,16 @@ function renderSvg() {
     }
     // 指针点击由统一手势状态机确认；辅助技术的无指针 click 仍可使用等价入口。
     group.addEventListener("click", event => {
-      if (event.detail === 0 && !event.target.closest(".node-expand")) selectNode(node.id);
+      if (event.detail === 0 && !event.target.closest(".node-expand")) {
+        if (event.ctrlKey || event.metaKey) toggleGraphSelection(node.id);
+        else selectNode(node.id);
+      }
     });
     group.addEventListener("keydown", event => {
       if (event.target !== group) return;
+      if ((event.ctrlKey || event.metaKey) && ["Enter", " "].includes(event.key)) {
+        event.preventDefault(); event.stopPropagation(); toggleGraphSelection(node.id); return;
+      }
       if (event.key === "Enter") {
         event.preventDefault(); selectNode(node.id); if (ui.canvasMaximized) openNodeDetailDialog();
       }
@@ -1815,6 +1860,7 @@ function prepareFocus(id, direction = null, resetFilters = false, analysisScope 
   id = scopeRoot?.id || id;
   const node = graphIndex.nodes.get(id);
   if (!node) return;
+  ui.graphSelection = new Set([id]);
   const fileMode = node.kind === "file" && !node.external;
   const scopeMode = analysisScope ? "path-relations" : fileMode ? "file-relations" : null;
   const changedScope = scopeMode !== ui.scopeMode || view.focusedNode !== id || resetFilters ||
@@ -1845,6 +1891,7 @@ function focusDirection(direction) {
   } else focusNode(view.selectedNode, direction);
 }
 function focusBack() {
+  ui.graphSelection.clear();
   ui.selectionVersion++;
   const previous = ui.focusHistory.pop();
   if (previous) {
@@ -1855,6 +1902,7 @@ function focusBack() {
     if (isRelationScope()) { view.nodePositions = {}; view.expanded = initialExpanded(state.graph); }
     view.focusedNode = null; ui.scopeMode = null; ui.analysisScope = null; ui.direction = null;
   }
+  ui.graphSelection = new Set(view.selectedNode ? [view.selectedNode] : []);
   ui.detail = null; ui.sourceError = ""; ui.selectedEdgeId = null;
   // 返回会恢复原节点，笔记选择也必须按节点恢复，避免把邻居的草稿带进当前编辑区。
   ui.activeNoteId = ui.notePreferences.get(currentProject(state) + ":" + view.selectedNode) || null;
@@ -1863,6 +1911,7 @@ function focusBack() {
   if (graphIndex.nodes.has(view.selectedNode)) loadSelection();
 }
 function resetMap() {
+  ui.graphSelection = new Set(view.selectedNode ? [view.selectedNode] : []);
   if (isRelationScope()) view.nodePositions = {};
   view.focusedNode = null; view.query = ""; view.hidden = []; view.expanded = initialExpanded(state.graph);
   ui.scopeMode = null; ui.analysisScope = null; ui.direction = null; ui.focusHistory = []; ui.kind = "all"; ui.edgeKind = "all";
@@ -1977,6 +2026,9 @@ function setupNodeMenu() {
   for (const [id, surface, selector] of [["graph-viewport", "graph", ".graph-node"], ["node-list", "navigation", ".node-item"]]) {
     const container = $(id);
     container.addEventListener("contextmenu", event => {
+      if (surface === "graph" && event.ctrlKey && performance.now() < ui.suppressGraphMenuUntil) {
+        event.preventDefault(); event.stopPropagation(); return;
+      }
       const node = event.target.closest(selector);
       if (node && container.contains(node)) openNodeMenu(event, node, surface);
     });
@@ -2026,9 +2078,30 @@ function setupNodeMenu() {
   window.addEventListener("blur", () => closeNodeMenu());
   window.addEventListener("resize", () => closeNodeMenu());
 }
+function updateGraphSelection(ids = ui.graphSelection) {
+  ui.graphSelection = new Set([...ids].filter(id => ui.layout?.positions.has(id)));
+  for (const [id, group] of ui.graphNodes) {
+    const selected = ui.graphSelection.has(id);
+    group.classList.toggle("selected", selected);
+    group.classList.toggle("multi-selected", selected && ui.graphSelection.size > 1);
+    group.setAttribute("aria-pressed", String(selected));
+  }
+  const count = $("graph-selection-count");
+  if (count) {
+    count.hidden = ui.graphSelection.size < 2;
+    count.textContent = "已选 " + ui.graphSelection.size + " 个节点 · 拖动任一节点整体移动";
+  }
+}
+function toggleGraphSelection(id) {
+  sourceComments.hide(); closeNodeMenu();
+  const ids = new Set(ui.graphSelection);
+  if (ids.has(id)) ids.delete(id); else ids.add(id);
+  updateGraphSelection(ids);
+}
 function selectNode(id, reveal = false) {
   const node = graphIndex.nodes.get(id);
   if (!node) return;
+  ui.graphSelection = new Set([id]);
   const navigationRetry = sourceNavigationNeedsRead(node) ? ui.sourceNavigationRetry : null;
   ui.selectionVersion++;
   const changed = view.selectedNode !== id;
@@ -2290,7 +2363,13 @@ function noteFingerprint(draft) {
 }
 function activeDraft() {
   const node = selectedNode();
-  if (!node?.source) return null;
+  if (!node?.source) {
+    const draft = ui.noteDrafts.get(draftKey());
+    const analysis = state.workspace.analyses.find(item => item.id === draft?.analysisOrigin?.analysisId);
+    // 目录只可显示用户明确选择引用后建立的解读草稿，不生成伪目录源码绑定。
+    return draft && draft.projectId === currentProject(state) && scopeMatchesNode(analysis, node) &&
+      sameAnchor(draft.anchor, array(analysis.anchors)[draft.analysisOrigin.sourceIndex]) ? draft : null;
+  }
   const key = draftKey();
   let draft = ui.noteDrafts.get(key);
   const note = getNote(ui.activeNoteId);
@@ -2362,7 +2441,9 @@ function renderNotes() {
     "笔记或草稿绑定的源码版本与当前节点不同。请核对来源后显式新增关联；正文不会自动迁移。" :
     draft.noteId ? "此修订绑定当前源码。修改正文会新增修订，历史版本保留。" : "新笔记将绑定当前包来源、源码哈希与快照。";
   if (fromAnalysis) {
-    const historical = !sameAnchor(draft.anchor, node?.source);
+    const originAnalysis = state.workspace.analyses.find(item => item.id === draft.analysisOrigin.analysisId);
+    const historical = scopeMatchesNode(originAnalysis, node) ?
+      !aiRecordIsCurrent(originAnalysis, node, snapshot(state), false, state.graph?.nodes) : !sameAnchor(draft.anchor, node?.source);
     $("note-state").textContent = (historical ? "历史版本草稿" : "AI 解读草稿") +
       " · 首次保存将保留解读原始来源（#" + shortHash(draft.anchor.contentHash) +
       "，snapshot " + shortHash(draft.anchor.snapshotId) + "），不会改绑当前代码。请核对后编辑。";
@@ -2418,7 +2499,7 @@ function renderNoteHistory(note) {
 function saveNote(event) {
   event.preventDefault();
   const draft = activeDraft(), node = selectedNode();
-  if (!draft || !node?.source) return toast("此节点没有可绑定的源码锚点。", "error");
+  if (!draft || !node?.source && !(draft.analysisOrigin && !draft.noteId)) return toast("此节点没有可绑定的源码锚点。", "error");
   readNoteForm();
   if (!draft.title.trim() || !draft.body.trim()) return toast("请填写笔记标题和正文。", "error");
   if (noteNeedsMigration()) return openMigration();
@@ -2594,12 +2675,13 @@ function analysisNoteSourceIndex(analysis, node = selectedNode()) {
   const family = anchors.map((anchor, index) => analysisFamily(anchor, node.source) ? index : -1).filter(index => index >= 0);
   return family.length === 1 ? family[0] : -1;
 }
-function addAnalysisNote(analysisId) {
+function addAnalysisNote(analysisId, chosenSourceIndex = null) {
   const analysis = state.workspace.analyses.find(item => item.id === analysisId), node = selectedNode();
-  if (!analysis || !node?.source) return;
-  const sourceIndex = analysisNoteSourceIndex(analysis, node);
+  if (!analysis || !node) return;
+  const sourceIndex = scopeMatchesNode(analysis, node) && Number.isInteger(chosenSourceIndex) ? chosenSourceIndex : analysisNoteSourceIndex(analysis, node);
   if (sourceIndex < 0) return toast("无法唯一匹配解读来源，请先选择对应源码节点。", "error");
   const anchor = array(analysis.anchors)[sourceIndex];
+  if (!anchor) return toast("请选择该解读中真实存在的源码引用。", "error");
   const originKey = currentProject(state) + ":" + analysis.id + ":" + sourceIndex;
   const savedId = ui.analysisNoteLinks.get(originKey);
   const saved = getNote(savedId) || state.workspace.notes.find(note =>
@@ -2610,7 +2692,7 @@ function addAnalysisNote(analysisId) {
     // 独立键保留手写草稿和其他解读草稿；重复点击复用编辑中的正文。
     ui.noteDrafts.set(key, {
       projectId: currentProject(state), nodeId: node.id, noteId: null,
-      title: analysis.title || "AI 解读", body: analysis.markdown || "", status: "draft",
+      title: analysis.title || "AI 解读", body: (analysis.scopeBinding ? "解读范围：" + scopeCoverageText(analysis) + "\n\n" : "") + (analysis.markdown || ""), status: "draft",
       scope: !anchor.package?.workspace && /^(registry|git)\+/.test(anchor.package?.source || "") ? "library-source" : "project-usage",
       tags: "AI 解读", author: "", anchor: structuredClone(anchor), dirty: true, savedUpdatedAt: "",
       analysisOrigin: { analysisId: analysis.id, sourceIndex }, analysisReferences: structuredClone(array(analysis.anchors))
@@ -2627,10 +2709,10 @@ function renderAnalysis() {
   const node = selectedNode(), config = state.workspace.config.ai;
   $("ai-backend-description").textContent = config.mode === "compatible-api" ?
     "独立兼容 API · " + (config.model || "模型尚未指定") :
-    config.mode === "disabled" ? "本项目已关闭 AI。" : "将所选代码和问题带入新任务，请在 IDE 中确认后发送。" + (config.providerId ? " 当前 Agent：" + config.providerId : " 请先在设置中选择 Agent。");
+    config.mode === "disabled" ? "AI 已关闭（所有项目通用）。" : "将所选代码和问题带入新任务，请在 IDE 中确认后发送。" + (config.providerId ? " 当前 Agent：" + config.providerId : " 请先在设置中选择 Agent。");
   $("ai-send").textContent = config.mode === "host-agent" ? "在 IDE Agent 中解读" : config.mode === "disabled" ? "AI 已关闭" : "AI 解读";
   const ownRequests = state.workspace.requests.filter(request => request.projectId === currentProject(state) && request.kind !== "project-architecture");
-  const requests = (node ? recordsForSource(ownRequests, node.source) : ownRequests).slice().reverse().slice(0, 8);
+  const requests = (node ? recordsForAiNode(ownRequests, node) : ownRequests).slice().reverse().slice(0, 8);
   $("ai-request-list").replaceChildren(...requests.map(request => {
     const item = element("section", "request-card"), header = element("div", "request-card-header");
     const needsAuthorization = awaitingApiAuthorization(request);
@@ -2641,8 +2723,9 @@ function renderAnalysis() {
     item.append(header);
     const metadata = element("p", "request-meta", prettyTime(request.createdAt) + " · 任务 " + text(request.id).slice(-10));
     metadata.title = request.id; item.append(metadata);
+    if (request.scopeBinding) item.append(element("p", "help-text", scopeCoverageText(request)));
     if (request.question) item.append(element("p", "request-question", request.question));
-    if (node && !analysisIsCurrent(request, node.source, snapshot(state), Boolean(ui.detail?.source?.historical))) {
+    if (node && !aiRecordIsCurrent(request, node, snapshot(state), Boolean(ui.detail?.source?.historical), state.graph?.nodes)) {
       item.append(element("p", "", "历史来源请求 · snapshot " + shortHash(request.graphSnapshotId)));
     }
     if (request.status === "handed-off") {
@@ -2692,28 +2775,41 @@ function renderAnalysis() {
     if (actions.childElementCount) item.append(actions);
     return item;
   }));
-  const analyses = recordsForSource(state.workspace.analyses.filter(analysis => analysis.kind !== "project-architecture"), node?.source).slice().reverse();
+  const analyses = recordsForAiNode(state.workspace.analyses.filter(analysis => analysis.kind !== "project-architecture"), node).slice().reverse();
   $("analysis-count").textContent = analyses.length;
   $("analysis-list").replaceChildren(...analyses.slice(0, 25).map(analysis => {
     const item = element("article", "analysis-item"), meta = element("div", "analysis-meta");
     item.dataset.analysisId = analysis.id;
     const hostRecord = array(ui.detail?.analyses).find(record => record.id === analysis.id);
     const current = hostRecord?.status !== "historical" &&
-      analysisIsCurrent(analysis, node?.source, snapshot(state), Boolean(ui.detail?.source?.historical));
+      aiRecordIsCurrent(analysis, node, snapshot(state), Boolean(ui.detail?.source?.historical), state.graph?.nodes);
     meta.append(element("span", "badge", "AI 解读 · 待核对"),
       element("span", "", current ? "当前快照" : "历史快照 " + shortHash(analysis.graphSnapshotId)),
       element("span", "", prettyTime(analysis.createdAt)));
     item.append(meta, element("h3", "", analysis.title || AI_LABELS[analysis.kind] || "源码解读"),
       renderMarkdownPreview(analysis.markdown, { openLink: url => send("open-external-link", { url }) }));
+    if (analysis.scopeBinding) item.append(element("p", "help-text", scopeCoverageText(analysis)));
     const citations = element("div", "analysis-anchors");
     for (const anchor of array(analysis.anchors)) citations.append(button(anchor.symbol + " · #" + shortHash(anchor.contentHash),
       "text-button", () => { if (!visitAnchor(anchor)) toast("此来源未包含在当前图中，保留原始引用。"); }, anchorSummary(anchor)));
     item.append(citations);
-    const addNote = button("添加到笔记", "text-button", () => addAnalysisNote(analysis.id));
+    const scopeSource = scopeMatchesNode(analysis, node) ? element("select", "analysis-note-source") : null;
+    if (scopeSource) {
+      scopeSource.setAttribute("aria-label", "选择笔记绑定的源码引用");
+      const placeholder = element("option", "", "选择笔记的源码引用…"); placeholder.value = ""; scopeSource.append(placeholder);
+      array(analysis.anchors).forEach((anchor, index) => {
+        const option = element("option", "", anchor.path + " · " + (anchor.symbol || anchor.kind));
+        option.value = String(index); scopeSource.append(option);
+      });
+    }
+    const addNote = button("添加到笔记", "text-button", () => addAnalysisNote(analysis.id, scopeSource?.value ? Number(scopeSource.value) : null));
     const request = state.workspace.requests.find(request => request.id === analysis.requestId);
-    addNote.disabled = analysisNoteSourceIndex(analysis, node) < 0 || Boolean(request && request.status !== "completed");
+    const updateAddNote = () => { addNote.disabled = (scopeSource ? scopeSource.value === "" : analysisNoteSourceIndex(analysis, node) < 0) || Boolean(request && request.status !== "completed"); };
+    updateAddNote();
+    scopeSource?.addEventListener("change", updateAddNote);
     if (addNote.disabled) addNote.title = "解读需已完成，且当前节点必须唯一匹配解读来源";
     item.append(element("div", "analysis-actions"));
+    if (scopeSource) item.lastChild.append(scopeSource);
     item.lastChild.append(addNote);
     return item;
   }));
@@ -2773,8 +2869,8 @@ function requestAi(kindOverride, selection = null) {
     return toast("请先指定 AI 提供方或独立模型配置。");
   }
   const path = selection?.nodeIds || (kindOverride === "flow" || $("ai-use-path").checked ? view.path : [view.selectedNode]);
-  const nodeIds = [...new Set(path.filter(id => graphIndex.nodes.get(id)?.source))];
-  if (!nodeIds.length) return toast("请先选择有源码锚点的节点。", "error");
+  const nodeIds = [...new Set(path.filter(id => canExplainNode(graphIndex.nodes.get(id))))];
+  if (!nodeIds.length) return toast("请先选择源码、目录或模块节点。", "error");
   const kind = kindOverride || $("ai-kind").value;
   $("ai-kind").value = kind;
   send("ai-request", { nodeIds, kind, question: selection?.question ?? $("ai-question").value, createdAt: now() });
@@ -2783,6 +2879,20 @@ function requestAi(kindOverride, selection = null) {
 }
 
 function configFingerprint(config) { return JSON.stringify(config); }
+function renderSettingsDraft() {
+  const effective = settingsBackendLabel(state.workspace.config.ai);
+  const draft = $("config-mode").value === "disabled" ? "关闭 AI" : settingsBackendLabel({ mode: $("config-mode").value, model: $("config-model").value.trim(), providerId: $("config-provider").value.trim() });
+  $("settings-draft-status").textContent = ui.settingsDirty ?
+    "尚未保存的设置草稿：" + draft + "。当前生效：" + effective + "；点击「保存配置」后才会切换。" :
+    "当前生效：" + effective + "。修改后点击「保存配置」统一保存。";
+  $("disabled-config").textContent = state.workspace.config.ai.mode === "disabled" ?
+    "AI 已关闭（所有项目通用）。源码地图、笔记与阅读记录仍可使用。" :
+    "尚未保存：保存配置后将在所有项目关闭 AI。源码地图、笔记与阅读记录仍可使用。";
+}
+function editSettings() {
+  ui.settingsDirty = true; ui.settingsEditVersion += 1;
+  renderConfigMode();
+}
 function openSettings(options = {}) {
   ui.settingsForOverview = options?.forOverview === true;
   if (!ui.settingsDirty) {
@@ -2795,9 +2905,10 @@ function openSettings(options = {}) {
     fillAnalysisBudgetFields(analysis, document, state.analysisBudgetDefaults);
   }
   renderConfigMode();
-  if (ui.settingsForOverview) $("settings-status").textContent = $("config-mode").value === "disabled" ?
-    "模型后端已关闭。若要生成项目架构图，请先在上方明确选择启用方式，再配置独立 API。" :
-    "正在配置项目架构图使用的独立 API；节点解读方式保持上方当前选择。";
+  $("settings-status").textContent = isBusy("save-config") ? "正在保存提交时的配置，请等待宿主确认。" :
+    ui.settingsDirty ? "尚有未保存草稿；关闭此窗口不会使草稿生效。" :
+    ui.settingsForOverview ? "正在配置架构图使用的独立 API；节点解读方式由上方模型后端决定。" :
+    "API 地址、模型及本次输入的密钥会一起保存；不会自动调用模型。";
   $("settings-dialog").showModal();
   if (ui.settingsForOverview) $("config-endpoint").focus();
 }
@@ -2808,9 +2919,9 @@ function renderConfigMode() {
     $("config-endpoint").value.trim() || $("config-model").value.trim());
   // 总览已配置后隐藏快捷入口；普通设置仍可修改其 API，同时保留节点的 IDE Agent 配置。
   $("api-config").hidden = mode !== "compatible-api" && !ui.settingsForOverview && !(mode === "host-agent" && hasApi);
-  // 隐藏的 URL 字段不能阻止用户切换模型后端；再次显示时恢复原生校验。
   $("config-endpoint").disabled = $("api-config").hidden;
   $("disabled-config").hidden = mode !== "disabled";
+  renderSettingsDraft();
 }
 function readConfigForm() {
   return { ...state.workspace.config, schemaVersion: state.workspace.config.schemaVersion || 1,
@@ -2823,30 +2934,27 @@ function readConfigForm() {
 }
 function saveConfig(event) {
   event.preventDefault();
-  const config = readConfigForm();
-  const editingApi = !$("api-config").hidden && Boolean(config.ai.endpoint || config.ai.model);
-  if (config.ai.mode === "compatible-api" || ui.settingsForOverview || editingApi) {
+  if (isBusy("save-config")) return;
+  const config = readConfigForm(), secretValue = $("config-secret-value").value;
+  const editingApi = ! $("api-config").hidden && Boolean(config.ai.endpoint || config.ai.model);
+  if (config.ai.mode === "compatible-api" || secretValue || config.ai.mode !== "disabled" && (ui.settingsForOverview || editingApi)) {
     let url;
     try { url = new URL(config.ai.endpoint); } catch { $("settings-status").textContent = "请输入完整的模型 API 地址（Chat Completions 或 Responses）。"; return; }
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || !config.ai.model) {
-      $("settings-status").textContent = "请输入 HTTP(S) 地址和明确模型名称；密钥请点击「保存密钥」单独设置。"; return;
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+        (url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) || !config.ai.model) {
+      $("settings-status").textContent = "请输入 HTTPS 地址和明确模型名称；仅本机服务可使用 HTTP。地址中不能包含登录信息、查询参数或片段。"; return;
     }
+  }
+  if (secretValue && (!secretValue.trim() || new TextEncoder().encode(secretValue).byteLength > 16 * 1024 || /[\x00-\x1f\x7f]/.test(secretValue))) {
+    $("settings-status").textContent = "API 密钥必须为不超过 16 KiB 的单行文本；留空会保留已保存密钥。"; return;
   }
   const budgetError = validateAnalysisBudgetFields(config.analysis);
   if (budgetError) { $("settings-status").textContent = budgetError; return; }
-  send("save-config", { config, expectedRevision: revision() }, { fingerprint: configFingerprint(config) });
-}
-function setSecret() {
-  const value = $("config-secret-value").value;
-  if (!value.trim()) { $("settings-status").textContent = "请输入 API 密钥。"; return; }
-  const draft = readConfigForm();
-  const saved = state.workspace.config.ai;
-  if (!saved.endpoint?.trim() || !saved.model?.trim() || saved.endpoint !== draft.ai.endpoint ||
-    saved.model !== draft.ai.model || (saved.secretName || "atlas-model-key") !== draft.ai.secretName || ui.settingsDirty) {
-    $("settings-status").textContent = "请先保存 API 地址和模型名称，再保存密钥。"; return;
-  }
-  // 密钥只发送给宿主秘密服务，不进入配置 JSON、笔记、日志或前端持久存储。
-  send("set-secret", { value });
+  $("settings-status").textContent = secretValue ? "正在保存配置和 API 密钥…" : "正在保存配置；已有密钥保持不变…";
+  // 密钥独立于 config 传输，关联队列会剔除它；不写入项目文件、日志或浏览器存储。
+  const sent = send("save-config", { config, expectedRevision: revision(), ...(secretValue ? { secretValue } : {}) },
+    { fingerprint: configFingerprint(config), hasSecret: Boolean(secretValue), settingsEditVersion: ui.settingsEditVersion });
+  if (!sent) $("settings-status").textContent = "保存请求未发送成功，输入已保留。";
 }
 async function saveExport(data) {
   if (typeof host?.saveFile !== "function") {
@@ -3062,13 +3170,9 @@ function setupEvents() {
   $("reading-form").addEventListener("input", readReadingForm);
   $("reading-form").addEventListener("submit", saveReading);
   $("reading-capture").addEventListener("click", captureReadingAnchors);
-  $("settings-form").addEventListener("input", event => { if (event.target.id !== "config-secret-value") ui.settingsDirty = true; });
-  $("settings-form").addEventListener("change", event => {
-    if (event.target.id !== "config-secret-value") ui.settingsDirty = true;
-    renderConfigMode();
-  });
+  $("settings-form").addEventListener("input", editSettings);
+  $("settings-form").addEventListener("change", editSettings);
   $("settings-form").addEventListener("submit", saveConfig);
-  $("set-secret").addEventListener("click", setSecret);
   setupNodeMenu();
   setupGraphGestures();
   setupPanelResizing();
@@ -3194,17 +3298,23 @@ function setupPanelResizing() {
 }
 function setupGraphGestures() {
   const viewport = $("graph-viewport");
+  const marquee = element("div", "graph-selection-box");
+  marquee.id = "graph-selection-box"; marquee.hidden = true; marquee.setAttribute("aria-hidden", "true");
+  const selectionCount = element("span", "graph-selection-count");
+  selectionCount.id = "graph-selection-count"; selectionCount.hidden = true; selectionCount.setAttribute("aria-live", "polite");
+  viewport.append(marquee, selectionCount);
   let drag = null, suppressClickUntil = 0, nodeClicks = null, edgeClicks = null;
   const localPoint = event => {
     const rect = viewport.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
-  const moveNode = (id, position) => {
-    if (!ui.layout?.positions.has(id)) return;
-    ui.layout = positionLayout(ui.layout, { [id]: position });
-    const placed = ui.layout.positions.get(id);
-    ui.graphNodes.get(id)?.setAttribute("transform", "translate(" + placed.x + " " + placed.y + ")");
-    // 只重绘边与分区，保留节点 DOM 和指针捕获；连线立即跟随手工位置。
+  const moveNodes = positions => {
+    ui.layout = positionLayout(ui.layout, positions);
+    for (const id of Object.keys(positions)) {
+      const placed = ui.layout.positions.get(id);
+      if (placed) ui.graphNodes.get(id)?.setAttribute("transform", "translate(" + placed.x + " " + placed.y + ")");
+    }
+    // 一帧只更新一次连线与分区；整组节点的 DOM 和指针捕获保持稳定。
     renderSvgGeometry();
   };
   const finishDrag = (event, cancelled = false) => {
@@ -3212,25 +3322,37 @@ function setupGraphGestures() {
     const completed = drag;
     drag = null;
     suppressClickUntil = performance.now() + 500;
-    viewport.classList.remove("dragging", "node-dragging");
-    ui.graphNodes.get(completed.nodeId)?.classList.remove("dragging");
+    if (completed.modifier) ui.suppressGraphMenuUntil = suppressClickUntil;
+    viewport.classList.remove("dragging", "node-dragging", "selecting");
+    marquee.hidden = true;
+    for (const id of Object.keys(completed.positions)) ui.graphNodes.get(id)?.classList.remove("dragging");
     if (completed.moved && completed.nodeId) sourceComments.suppressAfterDrag(ui.graphNodes.get(completed.nodeId));
-    if (cancelled && completed.moved) {
-      if (completed.nodeId) {
-        if (completed.previous) Object.defineProperty(view.nodePositions, completed.nodeId,
-          { value: completed.previous, enumerable: true, writable: true, configurable: true });
-        else delete view.nodePositions[completed.nodeId];
-        moveNode(completed.nodeId, completed.position);
-      } else {
-        view.panX = completed.panX; view.panY = completed.panY; applyTransform();
+    if (cancelled) {
+      updateGraphSelection(completed.selection);
+      if (completed.moved) {
+        if (completed.nodeId) {
+          for (const [id, previous] of Object.entries(completed.previous)) {
+            if (previous) Object.defineProperty(view.nodePositions, id,
+              { value: previous, enumerable: true, writable: true, configurable: true });
+            else delete view.nodePositions[id];
+          }
+          moveNodes(completed.positions);
+        } else if (!completed.marquee) {
+          view.panX = completed.panX; view.panY = completed.panY; applyTransform();
+        }
       }
-    } else if (completed.moved) markViewDirty();
-    if (cancelled || completed.moved || !completed.nodeId) nodeClicks = null;
-    if (cancelled || completed.moved || !completed.edgeId) edgeClicks = null;
+    } else if (completed.moved && !completed.marquee) markViewDirty();
+    if (cancelled || completed.moved || completed.modifier || !completed.nodeId) nodeClicks = null;
+    if (cancelled || completed.moved || completed.modifier || !completed.edgeId) edgeClicks = null;
     // 先清空手势再释放捕获，避免 lostpointercapture 将正常结束误判为取消。
     if (viewport.hasPointerCapture(completed.pointer)) viewport.releasePointerCapture(completed.pointer);
     if (!cancelled && !completed.moved) {
       if (completed.nodeId) {
+        if (completed.modifier) {
+          toggleGraphSelection(completed.nodeId);
+          sourceComments.focusWithoutPreview(ui.graphNodes.get(completed.nodeId));
+          return;
+        }
         const key = currentProject(state) + ":" + snapshot(state), at = performance.now();
         const repeated = nodeClicks?.id === completed.nodeId && nodeClicks.key === key &&
           at - nodeClicks.at <= 500 && Math.hypot(completed.x - nodeClicks.x, completed.y - nodeClicks.y) < 8;
@@ -3239,28 +3361,24 @@ function setupGraphGestures() {
         const screen = !ui.canvasMaximized && !ui.inspectorOpen && !ui.inspectorPinned && position ?
           { x: position.x * view.zoom + view.panX, y: position.y * view.zoom + view.panY } : null;
         selectNode(completed.nodeId);
-        // 首击展开阅读栏时保持节点的屏幕锚点，第二击仍能落在原节点。
         if (screen) keepNodePosition(completed.nodeId, screen);
-        // selectNode 重绘会清理手势；在重绘后恢复本次有效点击，下一次才可确认双击。
         nodeClicks = nextClicks;
-        // 选中会替换 SVG 节点，原生 dblclick 的目标不稳定；在同一手势状态机确认双击。
         if (repeated) {
           if (ui.canvasMaximized) openNodeDetailDialog();
           else focusNode(completed.nodeId);
         }
         if (!ui.nodeDetailOpen) ui.graphNodes.get(completed.nodeId)?.focus({ preventScroll: true });
       } else {
+        updateGraphSelection(new Set());
         if (completed.edgeId) {
           const key = currentProject(state) + ":" + snapshot(state), at = performance.now();
           const repeated = edgeClicks?.id === completed.edgeId && edgeClicks.key === key &&
             at - edgeClicks.at <= 500 && Math.hypot(completed.x - edgeClicks.x, completed.y - edgeClicks.y) < 8;
           edgeClicks = repeated ? null : { id: completed.edgeId, key, at, x: completed.x, y: completed.y };
           selectEdge(completed.edgeId);
-          // 首次选择会替换 SVG path，不能依赖浏览器对旧 DOM 的原生 dblclick。
           if (ui.canvasMaximized && repeated) openRelationDetailDialog();
         } else selectEdge(null);
-        // 只在未移动的空白点击收起阅读栏；平移、拖节点、点连线均不会触发。
-        if (!completed.edgeId && !ui.inspectorPinned && !ui.canvasMaximized) setInspectorOpen(false);
+        if (!completed.edgeId && !completed.modifier && !ui.inspectorPinned && !ui.canvasMaximized) setInspectorOpen(false);
       }
     }
   };
@@ -3268,38 +3386,54 @@ function setupGraphGestures() {
   document.addEventListener("pointerdown", event => { if (!viewport.contains(event.target)) nodeClicks = null; }, true);
   viewport.addEventListener("pointerdown", event => {
     suppressClickUntil = 0;
-    // macOS 的 Ctrl + 单击会打开上下文菜单，不能先进入左键拖动/选择状态。
-    if (event.button !== 0 || event.ctrlKey || event.isPrimary === false || drag || event.target.closest("button,.node-expand")) {
+    if (event.button !== 0 || event.isPrimary === false || drag || event.target.closest("button,.node-expand")) {
       nodeClicks = null; return;
     }
     const nodeElement = event.target.closest(".graph-node"), nodeId = nodeElement?.dataset.nodeId;
     const edgeElement = event.target.closest(".graph-edge-hit"), edgeId = edgeElement?.dataset.edgeHit;
+    const modifier = event.ctrlKey || event.metaKey;
     const position = nodeId ? ui.layout?.positions.get(nodeId) : null;
     if (nodeId && !position) return;
-    const point = graphPoint(localPoint(event), view);
+    const selected = new Set(ui.graphSelection);
+    const ids = nodeId ? selected.has(nodeId) ? [...selected] : modifier ? [...selected, nodeId] : [nodeId] : [];
+    const positions = Object.fromEntries(ids.filter(id => ui.layout?.positions.has(id)).map(id =>
+      [id, { ...ui.layout.positions.get(id) }]));
+    const local = localPoint(event), point = graphPoint(local, view);
     drag = { x: event.clientX, y: event.clientY, panX: view.panX, panY: view.panY,
-      pointer: event.pointerId, nodeId, edgeId, position, moved: false,
-      previous: nodeId && Object.hasOwn(view.nodePositions, nodeId) ? { ...view.nodePositions[nodeId] } : null,
-      offset: position ? { x: point.x - position.x, y: point.y - position.y } : null };
-    suppressClickUntil = 0;
+      pointer: event.pointerId, nodeId, edgeId, moved: false, modifier, marquee: modifier && !nodeId && !edgeId,
+      selection: selected, additive: event.shiftKey, local, point, positions,
+      previous: Object.fromEntries(Object.keys(positions).map(id =>
+        [id, Object.hasOwn(view.nodePositions, id) ? { ...view.nodePositions[id] } : null])) };
+    sourceComments.hide(); closeNodeMenu();
+    if (modifier) { nodeClicks = null; edgeClicks = null; ui.suppressGraphMenuUntil = performance.now() + 1000; }
     event.preventDefault();
     try { viewport.setPointerCapture(event.pointerId); } catch { /* 非活动合成指针没有捕获权；取消监听仍有效。 */ }
-    (nodeElement || edgeElement || viewport).focus({ preventScroll: true });
+    sourceComments.focusWithoutPreview(nodeElement || edgeElement || viewport);
   });
   viewport.addEventListener("pointermove", event => {
     if (!drag || drag.pointer !== event.pointerId) return;
-    // 阈值使用屏幕像素，避免低缩放下轻微抖动被当作拖动；拖动从不触发选中或编辑器导航。
     if (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
     drag.moved = true;
     viewport.classList.add("dragging");
-    if (drag.nodeId) {
+    if (drag.marquee) {
+      viewport.classList.add("selecting");
+      const local = localPoint(event);
+      marquee.style.left = Math.min(drag.local.x, local.x) + "px";
+      marquee.style.top = Math.min(drag.local.y, local.y) + "px";
+      marquee.style.width = Math.abs(local.x - drag.local.x) + "px";
+      marquee.style.height = Math.abs(local.y - drag.local.y) + "px";
+      marquee.hidden = false;
+      const ids = nodesInSelectionRect(ui.layout.positions, drag.point, graphPoint(local, view));
+      updateGraphSelection(drag.additive ? new Set([...drag.selection, ...ids]) : new Set(ids));
+    } else if (drag.nodeId) {
       viewport.classList.add("node-dragging");
-      ui.graphNodes.get(drag.nodeId)?.classList.add("dragging");
-      // 从当前平移和 zoom 反算图坐标，并保留按下点在节点内的偏移。
-      const position = draggedNodePosition(localPoint(event), drag.offset, view);
-      Object.defineProperty(view.nodePositions, drag.nodeId,
+      updateGraphSelection(new Set(Object.keys(drag.positions)));
+      for (const id of Object.keys(drag.positions)) ui.graphNodes.get(id)?.classList.add("dragging");
+      const point = graphPoint(localPoint(event), view);
+      const positions = translatedNodePositions(drag.positions, { x: point.x - drag.point.x, y: point.y - drag.point.y });
+      for (const [id, position] of Object.entries(positions)) Object.defineProperty(view.nodePositions, id,
         { value: position, enumerable: true, writable: true, configurable: true });
-      moveNode(drag.nodeId, position);
+      moveNodes(positions);
     } else {
       view.panX = drag.panX + event.clientX - drag.x; view.panY = drag.panY + event.clientY - drag.y;
       applyTransform();
@@ -3351,6 +3485,9 @@ function setupGraphGestures() {
   }, { passive: false });
   viewport.addEventListener("keydown", event => {
     if (event.key === "Escape" && drag) { event.preventDefault(); finishDrag(null, true); return; }
+    if (event.key === "Escape" && ui.graphSelection.size > 1) {
+      event.preventDefault(); nodeClicks = null; updateGraphSelection(new Set()); sourceComments.hide(); return;
+    }
     if (event.key === "Escape" && ui.canvasMaximized) { event.preventDefault(); setCanvasMaximized(false); return; }
     if (event.key === "Escape" && ui.selectedEdgeId) { event.preventDefault(); selectEdge(null); return; }
     if (event.target !== viewport) return;

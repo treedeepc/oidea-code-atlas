@@ -141,6 +141,12 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .status-pill.partial .status-dot, .status-pill.limited .status-dot, .status-pill.stale .status-dot { background: var(--warning); }
 .status-pill.error .status-dot { background: var(--danger); }
 .status-pill.loading .status-dot { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.analysis-stop { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; flex: 0 0 24px; padding: 0; color: var(--danger); background: transparent; border: 1px solid transparent; border-radius: 4px; }
+.analysis-stop svg { width: 16px; height: 16px; stroke: none; }
+.analysis-stop .stop-sign { fill: currentColor; }
+.analysis-stop .stop-mark { fill: white; }
+.analysis-stop:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 12%, transparent); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
+.analysis-stop:disabled { cursor: wait; }
 @keyframes pulse { 50% { opacity: .25; } }
 .navigation-row { display: flex; justify-content: space-between; align-items: center; min-height: 36px; background: var(--surface); border-bottom: 1px solid var(--border); padding: 1px 6px; gap: 4px 10px; flex: 0 0 auto; }
 .workspace-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 0 0 auto; }
@@ -289,6 +295,9 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-archive-summary { flex: 0 0 auto; min-width: 0; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
 .graph-viewport { flex: 1; min-height: 180px; position: relative; background-color: var(--bg); overflow: hidden; touch-action: none; cursor: grab; background-image: radial-gradient(var(--border) .8px,transparent .8px); background-size: 18px 18px; }
 .graph-viewport.dragging { cursor: grabbing; }
+.graph-viewport.selecting { cursor: crosshair; }
+.graph-selection-box { position: absolute; z-index: 5; pointer-events: none; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.graph-selection-count { position: absolute; z-index: 5; left: 12px; top: 12px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--muted); font-size: 11px; pointer-events: none; }
 #graph { display: block; width: 100%; height: 100%; position: absolute; inset: 0; }
 #graph-transform { transform-origin: 0 0; }
 .graph-node { cursor: grab; outline: none; user-select: none; }
@@ -302,6 +311,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-node .node-box { fill: var(--surface); stroke: var(--border); stroke-width: 1; }
 .graph-node:hover .node-box { stroke: var(--accent); }
 .graph-node.selected .node-box { fill: var(--selected); stroke: var(--accent); stroke-width: 2; }
+.graph-node.multi-selected .node-box { stroke-width: 2.5; stroke-dasharray: 5 2; }
 .graph-node:focus-visible .node-box { stroke: var(--focus); stroke-width: 3; }
 .graph-node.external .node-box { stroke-dasharray: 4 3; }
 .graph-node.in-path .node-box { stroke: var(--accent); stroke-width: 2; }
@@ -605,6 +615,8 @@ dialog .field { margin: 15px 0; }
 @media (min-width: 1550px) { .overview-panel, .records-panel { padding: 20px 24px 24px; } }
 @media (max-width: 1100px) {
   .header-actions .status-pill { display: none; }
+  .header-actions .status-pill:has(.analysis-stop:not([hidden])) { display: inline-flex; }
+  .header-actions .status-pill > span:last-child { display: none; }
   .overview-panel, .records-panel { padding: 18px 16px 24px; }
   .overview-columns { gap: 14px; }
   .navigation-row { padding: 1px 6px; }

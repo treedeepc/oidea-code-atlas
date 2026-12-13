@@ -2,6 +2,7 @@
 //!
 //! 源码关系只提供语法候选；结构归属与 Cargo metadata 的依赖解析才标为已确认。
 mod cargo;
+mod evidence;
 #[cfg(test)]
 mod json_bytes_tests;
 mod rust;
@@ -13,6 +14,7 @@ mod web;
 use crate::language::{is_analysis_input, is_script_path, is_source_path, project_language};
 use crate::model::*;
 use source::{SourceFile, absolute_path, excluded, relative_path};
+pub(crate) use source::{parse_rust_file, parse_rust_item};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +32,80 @@ enum CargoGraphMode {
 /// 只分析调用方已经授权并提供的项目相对文件。
 pub fn analyze(input: &ProjectInput) -> Result<Graph, String> {
     analyze_inner(input, None, None, CargoGraphMode::Full)
+}
+
+/// 仅为已授权的有界代表源码建立原文证据，不运行任何源码 AST 分析器。
+/// 包身份来自已提供清单；不使用锁依赖闭包或 Cargo metadata。
+pub fn source_evidence(input: &ProjectInput) -> Result<Graph, String> {
+    let files: Vec<_> = input
+        .files
+        .iter()
+        .filter(|file| {
+            is_source_path(&file.path)
+                || matches!(
+                    file.path.rsplit('/').next(),
+                    Some("Cargo.toml" | "package.json")
+                )
+        })
+        .collect();
+    let source_count = files
+        .iter()
+        .filter(|file| is_source_path(&file.path))
+        .count();
+    if source_count == 0
+        || source_count > 16
+        || files.len() > 48
+        || files.iter().map(|file| file.text.len()).sum::<usize>() > 2 * 1024 * 1024
+    {
+        return Err("source-evidence-limit: provide 1–16 representative source files and at most 2 MiB including manifests".into());
+    }
+    let bounded = ProjectInput {
+        root: input.root.clone(),
+        project_id: input.project_id.clone(),
+        files: files.into_iter().cloned().collect(),
+        cargo_metadata: None,
+        git_commit: input.git_commit.clone(),
+        config: input.config.clone(),
+        initial_coverage: input.initial_coverage.clone(),
+    };
+    analyze_inner_with_targets(&bounded, None, None, CargoGraphMode::Demand, None, true)
+}
+
+/// 分批扫描只为本批目标输出内部关系；邻居提供真实声明和导出索引。
+pub fn analyze_batch(input: &ProjectInput, targets: &[String]) -> Result<Graph, String> {
+    analyze_batch_mode(input, targets, CargoGraphMode::Full)
+}
+
+pub fn analyze_demand_batch(input: &ProjectInput, targets: &[String]) -> Result<Graph, String> {
+    analyze_batch_mode(input, targets, CargoGraphMode::Demand)
+}
+
+fn analyze_batch_mode(
+    input: &ProjectInput,
+    targets: &[String],
+    mode: CargoGraphMode,
+) -> Result<Graph, String> {
+    let targets: BTreeSet<_> = targets.iter().cloned().collect();
+    if targets.is_empty()
+        || targets
+            .iter()
+            .any(|path| relative_path(path).as_ref() != Some(path) || !is_source_path(path))
+    {
+        return Err(
+            "invalid-input: batch targets must be supplied project-relative source files".into(),
+        );
+    }
+    if targets
+        .iter()
+        .any(|path| !input.files.iter().any(|file| &file.path == path))
+    {
+        return Err(budget_failure(
+            "batch-target-input-limit: a requested target was not admitted to the source input"
+                .into(),
+            &input.initial_coverage,
+        ));
+    }
+    analyze_inner_with_targets(input, None, None, mode, Some(targets), false)
 }
 
 /// 按当前文件优先安排图预算，源码身份仍由原来的 Cargo/module 上下文确定。
@@ -133,6 +209,17 @@ fn analyze_inner(
     focus: Option<Focus<'_>>,
     cargo_graph: CargoGraphMode,
 ) -> Result<Graph, String> {
+    analyze_inner_with_targets(input, external, focus, cargo_graph, None, false)
+}
+
+fn analyze_inner_with_targets(
+    input: &ProjectInput,
+    external: Option<&PackageIdentity>,
+    focus: Option<Focus<'_>>,
+    cargo_graph: CargoGraphMode,
+    batch_targets: Option<BTreeSet<String>>,
+    evidence_only: bool,
+) -> Result<Graph, String> {
     if input.root.trim().is_empty() {
         return Err("invalid-input: project root must not be empty".into());
     }
@@ -193,6 +280,15 @@ fn analyze_inner(
     ];
     if cargo_graph == CargoGraphMode::Demand {
         snapshot_parts.push("on-demand-direct-dependencies-v1".into());
+    }
+    if evidence_only {
+        snapshot_parts.push("source-evidence-only-v1".into());
+    }
+    if let Some(targets) = &batch_targets {
+        snapshot_parts.push(format!(
+            "batch-target-relations-v1\0{}",
+            targets.iter().cloned().collect::<Vec<_>>().join("\0")
+        ));
     }
     if let Some(focus) = focus {
         snapshot_parts.push(match focus {
@@ -297,6 +393,7 @@ fn analyze_inner(
         input,
         external: external.cloned(),
         cargo_graph,
+        batch_targets,
         graph: Graph {
             schema_version: SCHEMA_VERSION,
             snapshot_id,
@@ -341,6 +438,9 @@ fn analyze_inner(
     };
     if has_rust && cargo_graph == CargoGraphMode::Demand {
         cargo::restrict_to_input_dependencies(&mut engine, &mut catalog);
+    }
+    if evidence_only {
+        return evidence::build(engine, catalog);
     }
     let requested_focus = focus;
     let focus = focus
@@ -427,7 +527,17 @@ fn analyze_inner(
     );
     engine.graph.packages.sort_by(|a, b| a.id.cmp(&b.id));
     engine.graph.packages.dedup_by(|a, b| a.id == b.id);
-    engine.graph.coverage.files_analyzed = engine.analyzed.len();
+    engine.prune_batch_context();
+    engine.graph.coverage.files_analyzed = engine
+        .analyzed
+        .iter()
+        .filter(|path| {
+            engine
+                .batch_targets
+                .as_ref()
+                .is_none_or(|targets| targets.contains(path.as_str()))
+        })
+        .count();
     if engine.excerpt_limited.get() {
         engine.limitation("preview-text-limit: UTF-8-safe source previews are at most 2048 bytes on nodes and 256 bytes on relationships; complete ranges and whole-file hashes are retained; signatures/docs also have bounded previews");
     }
@@ -561,6 +671,7 @@ pub(super) struct Engine<'a> {
     input: &'a ProjectInput,
     external: Option<PackageIdentity>,
     cargo_graph: CargoGraphMode,
+    batch_targets: Option<BTreeSet<String>>,
     graph: Graph,
     files: BTreeMap<String, SourceFile>,
     analyzed: BTreeSet<String>,
@@ -573,6 +684,61 @@ pub(super) struct Engine<'a> {
 }
 
 impl Engine<'_> {
+    fn is_batch_context(&self, path: &str) -> bool {
+        is_source_path(path)
+            && self
+                .batch_targets
+                .as_ref()
+                .is_some_and(|targets| !targets.contains(path))
+    }
+
+    fn prune_batch_context(&mut self) {
+        if self.batch_targets.is_none() {
+            return;
+        }
+        // 上下文只保留被本批引用的符号及真实父级，不冒充这些邻居的完整分析。
+        let mut keep: BTreeSet<String> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.source
+                    .as_ref()
+                    .is_none_or(|source| !self.is_batch_context(&source.path))
+            })
+            .map(|node| node.id.clone())
+            .collect();
+        for edge in &self.graph.edges {
+            if edge.kind != "contains" {
+                keep.insert(edge.from.clone());
+                keep.insert(edge.to.clone());
+            }
+        }
+        let parents: BTreeMap<_, _> = self
+            .graph
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                node.parent_id
+                    .as_ref()
+                    .map(|parent| (node.id.clone(), parent.clone()))
+            })
+            .collect();
+        let mut queue: Vec<_> = keep.iter().cloned().collect();
+        while let Some(id) = queue.pop() {
+            if let Some(parent) = parents.get(&id)
+                && keep.insert(parent.clone())
+            {
+                queue.push(parent.clone());
+            }
+        }
+        self.graph.nodes.retain(|node| keep.contains(&node.id));
+        self.graph
+            .edges
+            .retain(|edge| keep.contains(&edge.from) && keep.contains(&edge.to));
+        self.limitation("batch-target-relations: only batch targets emit internal relationships; supplied neighbor declarations resolve cross-file references and are analyzed fully in their own batches");
+    }
+
     fn add_package(&mut self, record: &cargo::Package) {
         let source = record
             .manifest
@@ -664,6 +830,12 @@ impl Engine<'_> {
     }
 
     fn add_node(&mut self, mut node: GraphNode) -> Option<String> {
+        if node.kind == "file" && self.batch_targets.is_some() {
+            node.analysis_context_only = node
+                .source
+                .as_ref()
+                .is_some_and(|source| self.is_batch_context(&source.path));
+        }
         if self.node_ids.contains(&node.id) {
             return Some(node.id);
         }
@@ -725,6 +897,14 @@ impl Engine<'_> {
     }
 
     fn add_edge(&mut self, mut edge: GraphEdge) -> bool {
+        if edge.kind != "contains"
+            && edge
+                .source
+                .as_ref()
+                .is_some_and(|source| self.is_batch_context(&source.path))
+        {
+            return true;
+        }
         if !self.node_ids.contains(&edge.from) || !self.node_ids.contains(&edge.to) {
             return false;
         }

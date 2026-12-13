@@ -139,6 +139,24 @@ export function draggedNodePosition(point, offset, view) {
   return { x: clamp(location.x - offset.x, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT),
     y: clamp(location.y - offset.y, -NODE_POSITION_LIMIT, NODE_POSITION_LIMIT) };
 }
+export function translatedNodePositions(positions, delta) {
+  const entries = Object.entries(positions || {}).filter(([, position]) => validPosition(position));
+  if (!entries.length || !Number.isFinite(delta?.x) || !Number.isFinite(delta?.y)) return {};
+  // 在整组选中节点的交集边界内限制同一个位移，触边时也不能压缩节点之间的间距。
+  const dx = clamp(delta.x, Math.max(...entries.map(([, p]) => -NODE_POSITION_LIMIT - p.x)),
+    Math.min(...entries.map(([, p]) => NODE_POSITION_LIMIT - p.x)));
+  const dy = clamp(delta.y, Math.max(...entries.map(([, p]) => -NODE_POSITION_LIMIT - p.y)),
+    Math.min(...entries.map(([, p]) => NODE_POSITION_LIMIT - p.y)));
+  return Object.fromEntries(entries.map(([id, p]) => [id, { x: p.x + dx, y: p.y + dy }]));
+}
+export function nodesInSelectionRect(positions, start, end) {
+  if (![start?.x, start?.y, end?.x, end?.y].every(Number.isFinite)) return [];
+  const left = Math.min(start.x, end.x), right = Math.max(start.x, end.x);
+  const top = Math.min(start.y, end.y), bottom = Math.max(start.y, end.y);
+  if (left === right || top === bottom) return [];
+  return [...positions].filter(([, p]) => p.x < right && p.x + p.width > left &&
+    p.y < bottom && p.y + p.height > top).map(([id]) => id);
+}
 // 最大描边 3.5 × 原有 7 单位箭头 = 24.5；末段保留 32 世界单位，让线从箭尾中心接入。
 const EDGE_TIP_GAP = 3, EDGE_END_STRAIGHT = 32, EDGE_START_STRAIGHT = 12, EDGE_CORNER = 28;
 function edgeRouteBox(value) {
@@ -1327,13 +1345,18 @@ export function validateBundle(content) {
 
 /** 请求绑定发送时的项目和源码快照，旧响应不能越过当前阅读上下文。 */
 export class RequestGate {
-  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; this.latestOverviewRequest = null; }
+  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; this.latestOverviewRequest = null; this.latestSettingsRequest = null; }
   begin(type, state, payload = {}) {
     const id = "ui-" + Date.now().toString(36) + "-" + (++this.sequence).toString(36);
     if (["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current"].includes(type)) this.latestSnapshotRequest = id;
     if (type === "select-node") this.latestSelectionRequest = id;
     if (type === "overview-request") this.latestOverviewRequest = id;
-    this.pending.set(id, { id, type, payload, projectId: currentProject(state),
+    if (type === "save-config") this.latestSettingsRequest = id;
+    // 传输使用调用方原值；关联队列不留存密钥，后续回执只需要公开设置与提交版本。
+    const retainedPayload = { ...payload };
+    if (type === "save-config") delete retainedPayload.secretValue;
+    if (type === "set-secret") delete retainedPayload.value;
+    this.pending.set(id, { id, type, payload: retainedPayload, projectId: currentProject(state),
       root: text(state?.projectRoot), snapshot: snapshot(state), startedAt: Date.now() });
     return id;
   }
@@ -1348,7 +1371,8 @@ export class RequestGate {
     // 同节点与同快照也会重取预览，只接受最近一次请求，避免旧历史摘录晚到覆盖。
     if (entry?.type === "select-node" && entry.id !== this.latestSelectionRequest) return false;
     if (entry?.type === "overview-request" && entry.id !== this.latestOverviewRequest) return false;
-    if (!entry && message.requestId && ["select-node", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "overview-request"]
+    if (entry?.type === "save-config" && entry.id !== this.latestSettingsRequest) return false;
+    if (!entry && message.requestId && ["select-node", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "overview-request", "ai-request", "save-config", "set-secret"]
       .includes(message.responseType || message.type)) return false;
     if (entry?.projectId && projectId && entry.projectId !== projectId) return false;
     if (entry?.root && root && entry.root !== root) return false;
@@ -1359,8 +1383,18 @@ export class RequestGate {
       data.snapshotId === currentSnapshot && data.request.graphSnapshotId === currentSnapshot && data.projectId === projectId;
     const preparedScope = entry?.type === "analyze-scope" && message.type === "state" &&
       data.graph?.snapshotId === currentSnapshot && typeof data.selectedNodeId === "string";
+    // 目录 AI 准备会先发布真实文件证据快照；仅原范围的明确回执可越过旧发送快照。
+    const requestedScopes = new Set(array(entry?.payload.nodeIds));
+    const returnedScopes = array(data.request?.scopeBinding?.scopes);
+    const preparedAiScope = entry?.type === "ai-request" && requestedScopes.size > 0 &&
+      returnedScopes.length === requestedScopes.size && returnedScopes.every(scope => requestedScopes.has(scope.nodeId)) &&
+      new Set(returnedScopes.map(scope => scope.nodeId)).size === requestedScopes.size &&
+      data.request?.kind === entry.payload.kind && data.snapshotId === currentSnapshot &&
+      data.request.graphSnapshotId === currentSnapshot && data.projectId === projectId &&
+      data.request.projectId === projectId && array(data.request.anchors).length > 0 &&
+      array(data.request.anchors).every(anchor => anchor.projectId === projectId && anchor.snapshotId === currentSnapshot);
     if (entry && SOURCE_BOUND_REQUESTS.has(entry.type) && message.ok !== false && !message.error &&
-      entry.snapshot && currentSnapshot && entry.snapshot !== currentSnapshot && !preparedOverview && !preparedScope) return false;
+      entry.snapshot && currentSnapshot && entry.snapshot !== currentSnapshot && !preparedOverview && !preparedScope && !preparedAiScope) return false;
     if (entry?.type === "select-node" && entry.payload.nodeId !== selectedNode) return false;
     if (message.type === "progress" && data.snapshotId && data.snapshotId !== currentSnapshot) return false;
     if (message.type === "state") {

@@ -142,6 +142,7 @@ fn batch<'a>(graph: &'a Graph, inputs: &'a [ArchiveInput], previous: u64) -> Arc
         config_hash: "saved-config".into(),
         graph,
         inputs,
+        completed_files: None,
         progress: ArchiveProgress {
             completed: (previous + 1) as usize,
             retained: (previous + 1) as usize,
@@ -152,6 +153,55 @@ fn batch<'a>(graph: &'a Graph, inputs: &'a [ArchiveInput], previous: u64) -> Arc
         limits: ArchiveLimits::from(&AnalysisConfig::default()),
     }
 }
+#[test]
+fn context_only_batch_cannot_replace_a_fully_analyzed_file_index() {
+    let files = MemoryFiles::default();
+    let store = AtlasStore::new(&files, "/repo");
+    let input = project("typescript", "a");
+    let credentials = credentials(&input);
+    let targets = vec!["src/a.ts".to_owned()];
+    let graph = crate::analysis::analyze_batch(&input, &targets).unwrap();
+    let mut first = batch(&graph, &credentials, 0);
+    first.completed_files = Some(&targets);
+    store.append_archive_batch("run", &first).unwrap();
+    assert!(
+        store
+            .archive_file("run", "src/index.ts", &working_config())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .archive_file("run", "src/a.ts", &working_config())
+            .unwrap()
+            .is_some()
+    );
+    let shared = vec!["src/index.ts".to_owned()];
+    let complete = crate::analysis::analyze_batch(&input, &shared).unwrap();
+    let mut second = batch(&complete, &credentials, 1);
+    second.completed_files = Some(&shared);
+    store.append_archive_batch("run", &second).unwrap();
+    let before = store
+        .archive_file("run", "src/index.ts", &working_config())
+        .unwrap()
+        .unwrap();
+    let mut third = batch(&graph, &credentials, 2);
+    third.completed_files = Some(&targets);
+    store.append_archive_batch("run", &third).unwrap();
+    let after = store
+        .archive_file("run", "src/index.ts", &working_config())
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.graph.edges.len(), after.graph.edges.len());
+    assert!(after.graph.edges.iter().any(|edge| {
+        edge.kind == "exports"
+            && edge
+                .source
+                .as_ref()
+                .is_some_and(|source| source.path == "src/index.ts")
+    }));
+}
+
 fn append(store: &AtlasStore<'_>, input: &ProjectInput, previous: u64) -> ArchiveSummary {
     let graph = analyze(input).unwrap();
     store

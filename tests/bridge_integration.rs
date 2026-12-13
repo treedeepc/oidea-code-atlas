@@ -20,6 +20,7 @@ const CAPS: &[&str] = &[
     "agents",
     "code.semantics",
     "vcs.read",
+    "storage",
 ];
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 
@@ -390,7 +391,8 @@ fn writes_append_notes_conflicts_preserve_and_restart_restores() {
 #[test]
 fn denied_save_never_changes_in_memory_revision_or_notes() {
     let (host, mut plugin, state) = setup();
-    let host = host.with_capabilities(&["project.read", "editor.read", "events"]);
+    // 只拒绝项目写入；全局模型读取不属于本用例的拒绝目标。
+    let host = host.with_capabilities(&["project.read", "editor.read", "events", "storage"]);
     let reply = send(&mut plugin, &host, "save-note", note_payload(&state));
     assert_eq!(reply["ok"], false);
     assert_eq!(reply["error"]["code"], "PERMISSION_DENIED");
@@ -597,6 +599,7 @@ fn compatible(
         "events",
         "net:model.example",
         "secrets",
+        "storage",
     ]);
     host.declare_secret(ai::SECRET_NAME);
     host.set_secret(ai::SECRET_NAME, "test-only-not-a-real-credential");
@@ -1084,7 +1087,14 @@ fn switching_project_with_same_revision_rejects_queued_source_write() {
 fn failed_ai_launch_broadcasts_committed_revision_before_next_user_save() {
     let (host, mut plugin, state) = setup();
     let state = host_ai(&mut plugin, &host, &state);
-    let host = host.with_capabilities(&["project.read", "project.write", "editor.read", "events"]);
+    // 允许配置读取与请求落盘，只拒绝真正的 Agent 交接。
+    let host = host.with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "events",
+        "storage",
+    ]);
     let failed = send(
         &mut plugin,
         &host,
@@ -1094,6 +1104,13 @@ fn failed_ai_launch_broadcasts_committed_revision_before_next_user_save() {
         }),
     );
     assert_eq!(failed["error"]["code"], "PERMISSION_DENIED");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("agents"),
+        "{failed}"
+    );
     let current: Value = host
         .view_messages()
         .iter()
@@ -3134,16 +3151,15 @@ fn api_authorization_pending_ticket_survives_reload_without_sending() {
 fn api_authorization_fingerprint_rejects_external_config_change_after_reload() {
     let (host, mut plugin, _, request) = api_pending_fixture();
     plugin.deactivate();
-    let project = host.invocation().project().unwrap();
-    let path = "/project/.atlas/config.toml";
-    let saved = project.read_file(path).unwrap();
+    // 模拟另一窗口更改实际生效的插件级公开配置，不修改已退为旧项目副本的模型字段。
+    let key = "code-atlas/global-model/v1";
+    let saved = openidea_plugin::host::storage::get(key).unwrap().unwrap();
     assert!(saved.contains("mock-only-model"));
-    project
-        .write_file(
-            path,
-            &saved.replace("mock-only-model", "changed-after-reload"),
-        )
-        .unwrap();
+    openidea_plugin::host::storage::set(
+        key,
+        &saved.replace("mock-only-model", "changed-after-reload"),
+    )
+    .unwrap();
     let host = api_network_capabilities(host, true);
     let mut reloaded = Main::default();
     reloaded.activate(&host.context("treedeep.atlas")).unwrap();

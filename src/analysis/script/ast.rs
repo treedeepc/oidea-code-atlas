@@ -374,7 +374,7 @@ impl Extractor<'_, '_> {
         Some(inserted)
     }
     fn relation(&mut self, path: Vec<String>, kind: &'static str, span: Span) {
-        if path.is_empty() {
+        if path.is_empty() || self.engine.is_batch_context(&self.file.path) {
             return;
         }
         let estimated = path.iter().map(String::len).sum::<usize>() + self.owner.len() + 192;

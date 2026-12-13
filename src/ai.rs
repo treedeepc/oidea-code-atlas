@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod overview;
 mod responses;
+pub mod scope;
 mod stream_limits;
 use responses::{ApiProtocol, ResponseDecoder};
 use stream_limits::{MAX_JSON_RESPONSE_BYTES, SseBudget};
@@ -283,7 +284,7 @@ pub fn request_context(graph: &Graph, request: &AiRequest) -> Result<Value, Stri
             json!({"citation":anchor_key(anchor),"anchor":reference,"excerpt":excerpt})
         })
         .collect();
-    let context = json!({
+    let mut context = json!({
         "projectId":request.project_id,"requestId":request.id,"graphSnapshotId":request.graph_snapshot_id,
         "kind":request.kind,"question":request.question,
         "nodes":nodes.iter().map(|n| json!({
@@ -302,6 +303,7 @@ pub fn request_context(graph: &Graph, request: &AiRequest) -> Result<Value, Stri
             "This is static source explanation, never a claim that a runtime trace was observed."
         ]
     });
+    scope::add_context(graph, request, &mut context)?;
     if context.to_string().len() > 96 * 1024 {
         return Err("AI_CONTEXT_LIMIT: 引用元数据超过 96 KiB，请缩小选择范围".into());
     }
@@ -422,6 +424,7 @@ pub fn make_request(
         host_agent: None,
         api_authorization: None,
         overview_binding: None,
+        scope_binding: None,
     })
 }
 
@@ -561,6 +564,7 @@ pub fn parse_submission(
 }
 
 pub fn validate_result(result: &AiResult, request: &AiRequest) -> Result<(), String> {
+    scope::validate_request(request)?;
     if result.title.trim().is_empty()
         || result.title.len() > 300
         || result.markdown.trim().is_empty()

@@ -301,7 +301,11 @@ pub(super) fn analyze_sources(
             module
                 .exports
                 .insert("default".into(), Export::Direct(id.clone()));
-            for (tag, range) in super::web::component_references(&path, &file.text) {
+            let context_only = engine.is_batch_context(&path);
+            for (tag, range) in super::web::component_references(&path, &file.text)
+                .into_iter()
+                .filter(|_| !context_only)
+            {
                 let names: BTreeSet<_> = module
                     .bindings
                     .keys()
@@ -382,10 +386,15 @@ pub(super) fn analyze_sources(
         modules: &parsed,
         known: &known,
         configs: &configs,
+        export_steps: std::cell::Cell::new(65_536),
+        export_limited: std::cell::Cell::new(false),
     };
     let mut unresolved_imports = 0usize;
     let mut unresolved_relations = 0usize;
     for module in parsed.values() {
+        if engine.is_batch_context(&module.path) {
+            continue;
+        }
         let file = &engine.files[&module.path].clone();
         for import in &module.imports {
             let target = resolver
@@ -448,6 +457,9 @@ pub(super) fn analyze_sources(
                 unresolved_relations += 1;
             }
         }
+    }
+    if resolver.export_limited.get() {
+        engine.limitation("script-export-resolution-limit: recursive re-export traversal reached its depth/work budget; unresolved targets remain unknown");
     }
     if unresolved_imports > 0 {
         engine.limitation(format!("script-import-unresolved: {unresolved_imports} module imports could not be linked within supplied files/configuration; unresolved imports do not prove missing code"));
@@ -554,12 +566,12 @@ fn add_relation(
     });
 }
 
-struct Catalog {
+pub(super) struct Catalog {
     packages: Vec<PackageIdentity>,
     dependencies: BTreeMap<(String, String), PackageIdentity>,
 }
 impl Catalog {
-    fn build(engine: &mut Engine<'_>) -> Self {
+    pub(super) fn build(engine: &mut Engine<'_>) -> Self {
         let mut packages = Vec::new();
         let mut dependencies = BTreeMap::new();
         let manifests: Vec<_> = engine
@@ -674,7 +686,7 @@ impl Catalog {
             dependencies,
         }
     }
-    fn owner(&self, path: &str) -> &PackageIdentity {
+    pub(super) fn owner(&self, path: &str) -> &PackageIdentity {
         self.packages
             .iter()
             .find(|package| {
@@ -683,7 +695,7 @@ impl Catalog {
             })
             .expect("script root owner")
     }
-    fn add_package(&self, engine: &mut Engine<'_>, package: &PackageIdentity) {
+    pub(super) fn add_package(&self, engine: &mut Engine<'_>, package: &PackageIdentity) {
         let external = !package.workspace;
         let source = engine
             .files
@@ -772,6 +784,9 @@ struct Resolver<'a> {
     modules: &'a BTreeMap<String, Module>,
     known: &'a BTreeSet<String>,
     configs: &'a [modules::Config],
+    // A path-local cycle guard does not bound repeated diamond-shaped export paths.
+    export_steps: std::cell::Cell<usize>,
+    export_limited: std::cell::Cell<bool>,
 }
 impl Resolver<'_> {
     fn module(&self, importer: &str, specifier: &str) -> Option<String> {
@@ -784,10 +799,41 @@ impl Resolver<'_> {
         seen: &mut BTreeSet<(String, String)>,
         depth: usize,
     ) -> Option<String> {
-        if depth > 32 || !seen.insert((path.into(), name.into())) {
+        let mut remaining = 4096;
+        let mut limited = false;
+        let target = self.export_inner(path, name, seen, depth, &mut remaining, &mut limited);
+        if limited {
+            self.export_limited.set(true);
+            // An unexplored branch might export another binding: never guess a unique target.
+            None
+        } else {
+            target
+        }
+    }
+    fn export_inner(
+        &self,
+        path: &str,
+        name: &str,
+        seen: &mut BTreeSet<(String, String)>,
+        depth: usize,
+        remaining: &mut usize,
+        limited: &mut bool,
+    ) -> Option<String> {
+        if *limited {
             return None;
         }
         let module = self.modules.get(path)?;
+        let key = (path.to_owned(), name.to_owned());
+        if seen.contains(&key) {
+            return None;
+        }
+        if depth > 32 || *remaining == 0 || self.export_steps.get() == 0 {
+            *limited = true;
+            return None;
+        }
+        *remaining -= 1;
+        self.export_steps.set(self.export_steps.get() - 1);
+        seen.insert(key.clone());
         let target = match module.exports.get(name) {
             Some(Export::Direct(id)) => Some(id.clone()),
             Some(Export::Local(local)) => match module.root_binding(local) {
@@ -795,25 +841,27 @@ impl Resolver<'_> {
                 Some(Binding::Import {
                     module: specifier,
                     name,
-                }) => self
-                    .module(path, specifier)
-                    .and_then(|path| self.export(&path, name, seen, depth + 1)),
+                }) => self.module(path, specifier).and_then(|path| {
+                    self.export_inner(&path, name, seen, depth + 1, remaining, limited)
+                }),
                 _ => None,
             },
             Some(Export::From {
                 module: specifier,
                 name,
-            }) => self
-                .module(path, specifier)
-                .and_then(|path| self.export(&path, name, seen, depth + 1)),
+            }) => self.module(path, specifier).and_then(|path| {
+                self.export_inner(&path, name, seen, depth + 1, remaining, limited)
+            }),
             None if name != "default" => {
                 let mut choices = BTreeSet::new();
                 for specifier in &module.stars {
-                    if let Some(target) = self
-                        .module(path, specifier)
-                        .and_then(|path| self.export(&path, name, &mut seen.clone(), depth + 1))
-                    {
+                    if let Some(target) = self.module(path, specifier).and_then(|path| {
+                        self.export_inner(&path, name, seen, depth + 1, remaining, limited)
+                    }) {
                         choices.insert(target);
+                    }
+                    if *limited {
+                        break;
                     }
                 }
                 (choices.len() == 1)
@@ -822,7 +870,7 @@ impl Resolver<'_> {
             }
             _ => None,
         };
-        seen.remove(&(path.into(), name.into()));
+        seen.remove(&key);
         target
     }
     fn reference(&self, module: &Module, relation: &Relation) -> Option<String> {

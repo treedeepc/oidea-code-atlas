@@ -56,6 +56,8 @@ pub struct ArchiveBatch<'a> {
     pub config_hash: String,
     pub graph: &'a Graph,
     pub inputs: &'a [ArchiveInput],
+    /// 仅完整处理的目标可更新文件读取索引；None 兼容非分批调用。
+    pub completed_files: Option<&'a [String]>,
     pub progress: ArchiveProgress,
     pub limits: ArchiveLimits,
 }

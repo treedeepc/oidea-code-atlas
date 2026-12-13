@@ -34,6 +34,7 @@ fn discovery_query_saturated(found: usize, configured_limit: usize) -> bool {
 }
 
 mod agent_results;
+mod ai_scope;
 mod analysis_notes;
 mod api_authorization;
 mod archive;
@@ -42,6 +43,7 @@ mod global_ai;
 mod incremental;
 mod overview;
 mod scope;
+mod settings;
 mod small_record;
 
 #[derive(Clone, Debug, Serialize)]
@@ -51,6 +53,8 @@ pub struct BridgeError {
     pub message: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub budget_exceeded: Vec<BudgetExceeded>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_update: Option<Value>,
 }
 type Result<T> = std::result::Result<T, BridgeError>;
 
@@ -62,6 +66,7 @@ impl BridgeError {
             code: code.into(),
             message,
             budget_exceeded,
+            settings_update: None,
         }
     }
 }
@@ -160,6 +165,8 @@ struct Session {
     warnings: Vec<String>,
     status: String,
     dirty: bool,
+    // 设置已提交但目录尚未按新分析参数刷新；与普通源码变动的 dirty 分开。
+    settings_refresh_pending: bool,
     progress: Option<incremental::AnalysisProgress>,
     // 后台新图与当前展示的完整地图隔离：未完成前不破坏现有上下游关系。
     staging_graph: Option<Graph>,
@@ -366,13 +373,25 @@ impl AtlasBridge {
             {
                 let task = analysis_task.as_mut().expect("checked task");
                 task.mode = Some("full".into());
+                // Checkpoint counts describe committed work; the matching terminal task keeps
+                // the stop reason and attempted/budget evidence across a plugin reload.
+                let previous = progress
+                    .task
+                    .as_ref()
+                    .filter(|record| record.id == task.id)
+                    .and(task.result.as_ref());
                 task.result = Some(incremental::ScopeResult {
                     completed: progress.cursor,
-                    attempted: progress.cursor,
+                    attempted: previous.map_or(progress.cursor, |result| {
+                        result.attempted.max(progress.cursor).min(progress.total)
+                    }),
                     total: progress.total,
-                    retained_files: 0,
+                    retained_files: previous
+                        .map_or(0, |result| result.retained_files.min(progress.cursor)),
                     unread: progress.total - progress.cursor,
-                    budget_exceeded: vec![],
+                    budget_exceeded: previous
+                        .map(|result| result.budget_exceeded.clone())
+                        .unwrap_or_default(),
                 });
             }
         } else if let Some(task) = &mut analysis_task {
@@ -398,6 +417,7 @@ impl AtlasBridge {
                 status,
                 // 首次 ready 只列出目录；旧大图留在磁盘，避免握手读取及重复序列化。
                 dirty,
+                settings_refresh_pending: false,
                 progress: None,
                 staging_graph: None,
                 analysis_task,
@@ -491,7 +511,7 @@ impl AtlasBridge {
                 "resumable":scope_state.is_none(),
             })),
             "analysisBudgetDefaults":AnalysisConfig::default(),
-            "projectId":session.workspace.config.project_id,"status":session.status,
+            "projectId":session.workspace.config.project_id,"status":if session.settings_refresh_pending { "stale" } else { session.status.as_str() },
             "warnings":session.warnings.iter().chain(
                 self.config_upgrade_notices.get(&session.root)
                     .filter(|(project_id, revision, _)| project_id == &session.workspace.config.project_id && *revision == session.workspace.revision)
@@ -803,13 +823,44 @@ impl AtlasBridge {
             // 每次调用都以插件级存储为准，避免切换已打开的项目时使用旧模型。
             if self.grants.iter().any(|grant| grant == "storage")
                 && let Some(config) = global_ai::get()?
-            {
-                if serde_json::to_value(&config).ok()
+                && serde_json::to_value(&config).ok()
                     != serde_json::to_value(&session.workspace.config.ai).ok()
-                {
+            {
+                let active = session.workspace.requests.iter().any(|request| {
+                    matches!(
+                        request.status.as_str(),
+                        "pending" | "handed-off" | "streaming"
+                    )
+                });
+                if active {
+                    let mut next = session.workspace.clone();
+                    for request in &mut next.requests {
+                        if matches!(
+                            request.status.as_str(),
+                            "pending" | "handed-off" | "streaming"
+                        ) {
+                            request.status = "cancelled".into();
+                            request.api_authorization = None;
+                            request.error = Some("AI 配置已更改，旧请求停止接收。".into());
+                        }
+                    }
+                    next.config.ai = config;
+                    let revision = session.workspace.revision;
+                    // 先保存终态及新修订，再关闭处理器；写入失败不得留下无处理器的活动请求。
+                    self.commit(&mut session, &project, next, revision)?;
+                    let posted = self.post(None, "state", self.state(&session));
                     self.streams.cancel_project(&session.root);
+                    self.host_receivers
+                        .retain(|(root, _), _| root != &session.root);
+                    host::cancel_schedule(&ai::stream_timer(&session.workspace.config.project_id));
+                    host::cancel_schedule(&ai::host_result_timer(
+                        &session.workspace.config.project_id,
+                    ));
+                    posted?;
+                } else {
+                    // 没有旧请求需要保存时，纯读取只同步生效配置，不额外创建成果修订。
+                    session.workspace.config.ai = config;
                 }
-                session.workspace.config.ai = config;
             }
             action(self, &mut session, &project)
         })();
@@ -846,11 +897,13 @@ impl AtlasBridge {
             self.cancel_bounded_refresh(session, project, &task_id)?;
         }
         session.scope_analysis = None;
-        self.refresh_demand(session, project, true)
+        self.refresh_demand(session, project, true)?;
+        session.settings_refresh_pending = false;
+        Ok(())
     }
 
     fn current_graph<'a>(&self, session: &'a Session) -> Result<&'a Graph> {
-        if session.dirty {
+        if session.dirty || session.settings_refresh_pending {
             return Err(BridgeError::new(
                 "STALE_SOURCE",
                 "源码已变化，请等待重新分析或点击刷新",
@@ -965,6 +1018,24 @@ impl AtlasBridge {
             .analyses
             .iter()
             .filter_map(|record| {
+                if record.scope_binding.as_ref().is_some_and(|binding| {
+                    ai::scope::descriptor(&node)
+                        .is_some_and(|scope| binding.scopes.contains(&scope))
+                }) {
+                    let mut displayed = record.clone();
+                    if session
+                        .graph
+                        .as_ref()
+                        .is_none_or(|graph| graph.snapshot_id != record.graph_snapshot_id)
+                        || record
+                            .anchors
+                            .iter()
+                            .any(|anchor| self.verify_anchor(session, project, anchor).is_err())
+                    {
+                        displayed.status = "historical".into();
+                    }
+                    return Some(displayed);
+                }
                 let anchor = node.source.as_ref()?;
                 if !record
                     .anchors
@@ -1037,6 +1108,7 @@ impl AtlasBridge {
                         session.analysis_mode = "on-demand".into();
                         session.demand = demand::DemandState::default();
                         session.scope_analysis = None;
+                        session.settings_refresh_pending = false;
                     }
                     session.workspace = latest;
                     session.dirty = true;
@@ -1341,58 +1413,7 @@ impl AtlasBridge {
                 self.post(None, "state", self.state(session))?;
                 Ok(self.state(session))
             }
-            "save-config" => {
-                let config: AtlasConfig =
-                    decode(payload.get("config").cloned().unwrap_or(Value::Null))?;
-                if config.project_id != session.workspace.config.project_id
-                    || config.schema_version != SCHEMA_VERSION
-                {
-                    return Err(BridgeError::new(
-                        "PROJECT_MISMATCH",
-                        "配置不能改变当前项目标识或数据版本",
-                    ));
-                }
-                validate_analysis_config(&config.analysis)?;
-                if !matches!(
-                    config.ai.mode.as_str(),
-                    "host-agent" | "compatible-api" | "disabled"
-                ) {
-                    return Err(BridgeError::new("AI_CONFIG", "未知 AI 后端"));
-                }
-                let mut next = session.workspace.clone();
-                let backend_changed = serde_json::to_value(&config.ai).ok()
-                    != serde_json::to_value(&next.config.ai).ok();
-                if backend_changed {
-                    for request in &mut next.requests {
-                        if matches!(
-                            request.status.as_str(),
-                            "pending" | "handed-off" | "streaming"
-                        ) {
-                            request.status = "cancelled".into();
-                            request.api_authorization = None;
-                            request.error = Some("AI 配置已更改，旧请求停止接收。".into());
-                        }
-                    }
-                }
-                next.config = config;
-                // 先校验本地修订，避免过期窗口覆盖全局模型。提交项目后同步
-                // 插件级配置；失败须报告，绝不把尚未写入的全局值冒充已保存。
-                self.commit(session, project, next, revision(payload)?)?;
-                if self.grants.iter().any(|grant| grant == "storage")
-                    && (backend_changed
-                        || global_ai::get()?.is_some()
-                        || global_ai::is_legacy_config(&session.workspace.config.ai))
-                {
-                    global_ai::set(&session.workspace.config.ai)?;
-                }
-                if backend_changed {
-                    self.streams.cancel_project(&session.root);
-                }
-                session.dirty = true;
-                self.refresh(session, project)?;
-                self.post(None, "state", self.state(session))?;
-                Ok(self.state(session))
-            }
+            "save-config" => self.save_settings(session, project, payload),
             "export" => self.export(session, project),
             "import" => {
                 let mut next = session.workspace.clone();
@@ -1747,17 +1768,47 @@ impl AtlasBridge {
         let overview_task =
             (kind == ai::overview::KIND).then(|| host::begin_task("Atlas：准备项目架构图", true));
         let ai_config = ai::request_config(&session.workspace.config.ai, kind)?;
+        if !matches!(
+            kind,
+            "explain" | "architecture" | "pattern" | "learn" | "summary" | "flow"
+        ) && kind != ai::overview::KIND
+        {
+            return Err(BridgeError::new("INVALID_REQUEST", "不支持的 AI 解读类型"));
+        }
+        if text(payload, "question").len() > 8000 {
+            return Err(BridgeError::new(
+                "INVALID_REQUEST",
+                "问题不能超过 8000 字节",
+            ));
+        }
+        if ai_config.mode == "compatible-api" && !host::secret_is_set(ai::SECRET_NAME) {
+            return Err(BridgeError::new(
+                "AI_SECRET_MISSING",
+                "请先在宿主秘密服务中配置兼容 API 密钥",
+            ));
+        }
+        let node_ids = if kind == ai::overview::KIND {
+            Vec::new()
+        } else {
+            strings(payload, "nodeIds")?
+        };
+        let (scope_discovered, scope_limitations) = if kind == ai::overview::KIND {
+            (None, Vec::new())
+        } else {
+            self.prepare_ai_scope(session, project, &node_ids)?
+        };
         let graph = self.current_graph(session)?;
         let mut request = if kind == ai::overview::KIND {
             self.prepare_overview_request(session, &ai_config, &time_text(payload))?
         } else {
-            ai::make_request(
+            ai::scope::make_request(
                 graph,
-                &strings(payload, "nodeIds")?,
+                &node_ids,
                 kind,
                 &text(payload, "question"),
                 &time_text(payload),
                 session.workspace.requests.len(),
+                (scope_discovered, &scope_limitations),
             )?
         };
         for anchor in &request.anchors {
@@ -2060,6 +2111,7 @@ impl AtlasBridge {
             .filter(|anchor| citations.contains(&ai::anchor_key(anchor)))
             .cloned()
             .collect();
+        ai::scope::validate_graph(graph, &request)?;
         let overview =
             self.overview_cache(session, &request, &submission.result, &anchors, origin)?;
         if overview_task
@@ -2084,6 +2136,7 @@ impl AtlasBridge {
             status: "saved".into(),
             created_at: request.created_at.clone(),
             overview,
+            scope_binding: request.scope_binding.clone(),
         };
         let mut next = session.workspace.clone();
         next.analyses.push(record.clone());
@@ -3934,7 +3987,7 @@ fn semantic_position_inner(source: &str, node: &GraphNode) -> openidea_plugin::P
             }
         }
     }
-    if let (Ok(file), Some(anchor)) = (syn::parse_file(source), &node.source) {
+    if let (Ok(file), Some(anchor)) = (analysis::parse_rust_file(source), &node.source) {
         let mut search = DeclarationSearch {
             source,
             name: &node.name,
@@ -4046,6 +4099,7 @@ mod host_boundary_tests {
                 warnings: vec![],
                 status: "ready".into(),
                 dirty: false,
+                settings_refresh_pending: false,
                 progress: None,
                 staging_graph: None,
                 analysis_task: None,
@@ -4204,6 +4258,7 @@ mod host_boundary_tests {
                 warnings: vec![],
                 status: "ready".into(),
                 dirty: false,
+                settings_refresh_pending: false,
                 progress: None,
                 staging_graph: None,
                 analysis_task: None,
@@ -4466,6 +4521,7 @@ mod host_boundary_tests {
                     warnings: vec![],
                     status: "ready".into(),
                     dirty: false,
+                    settings_refresh_pending: false,
                     progress: None,
                     staging_graph: None,
                     analysis_task: None,

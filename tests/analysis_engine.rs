@@ -1039,6 +1039,8 @@ fn relation_budgets_reserve_late_files_and_callers_without_growing_the_graph() {
     files.push(file("src/lib.rs", &root));
     let mut input = input(files);
     input.config.max_file_bytes = 2 * 1024 * 1024;
+    // 候选池为关系输出预算的四倍；固定 2 MiB 候选压力，持续覆盖公平回收路径。
+    input.config.max_edge_bytes = 512 * 1024;
     let graph = analyze(&input).unwrap();
     for name in
         std::iter::once("last_in_file".to_owned()).chain((0..8).map(|i| format!("caller_{i}")))

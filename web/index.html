@@ -20,7 +20,13 @@
       </div>
       <div class="project-ident"><strong id="project-name">源码阅读工作区</strong><span id="project-path">等待项目上下文</span></div>
       <div class="header-actions">
-        <span class="status-pill" id="connection-status"><span class="status-dot"></span><span>正在连接</span></span>
+        <span class="status-pill" id="connection-status">
+          <span class="status-dot" id="analysis-status-dot" aria-hidden="true"></span>
+          <button class="analysis-stop" id="analysis-cancel" type="button" title="停止当前分析" aria-label="停止当前分析" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path class="stop-sign" d="M8 2h8l6 6v8l-6 6H8l-6-6V8Z"/><rect class="stop-mark" x="8" y="8" width="8" height="8" rx="1"/></svg>
+          </button>
+          <span>正在连接</span>
+        </span>
         <button class="icon-button" id="settings-open" title="分析与 AI 设置" aria-label="分析与 AI 设置">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg>
         </button>
@@ -32,7 +38,6 @@
             <button id="analysis-restart" role="menuitem" type="button">重新分析 <small>清空本次断点，从头分析</small></button>
           </div>
         </div>
-        <button class="button compact" id="analysis-cancel" hidden>停止分析</button>
       </div>
     </header>
 
@@ -257,14 +262,15 @@
         <p class="help-text">模型后端在所有项目间通用；分析预算仅属于当前项目。IDE Agent 使用宿主配置，独立 API 密钥由 OpenIDEA 安全保存，所有项目通用。</p>
         <div class="settings-permissions"><span class="help-text">授权范围由 IDE 管理。</span><button class="text-button" id="plugin-permissions" type="button">插件权限</button></div>
         <label class="field"><span>模型后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
+        <p id="settings-draft-status" class="inline-notice" role="status" aria-live="polite">设置修改在保存后生效。</p>
         <div id="host-config">
           <label class="field"><span>宿主提供方 ID</span><input id="config-provider" list="builtin-agent-providers" placeholder="选择内置 Agent 或填写自定义 provider ID" aria-describedby="provider-help" autocomplete="off"></label>
           <datalist id="builtin-agent-providers"><option value="claude" label="Claude Code"></option><option value="codex" label="Codex"></option><option value="deepseek-harness" label="DeepSeek Harness"></option><option value="opencode" label="OpenCode"></option><option value="hermes" label="Hermes Agent"></option></datalist>
           <p id="provider-help" class="help-text">内置选项；自定义 Agent 可填写 ID。此列表不表示 Agent 已安装或已登录。</p>
           <p class="inline-notice">使用 IDE 已配置的 Agent，无需另填 API key。将所选代码和问题带入新任务，请在 IDE 中确认后发送；分析结果回写后会显示在 Atlas。</p>
         </div>
-        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><div class="secret-row"><label class="field"><span>API 密钥</span><input type="password" id="config-secret-value" placeholder="密钥由 OpenIDEA 安全保存，不写入项目文件" autocomplete="new-password"></label><button type="button" id="set-secret" class="button small">保存密钥</button></div><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。先保存 API 地址和模型名称，再点击「保存密钥」。密钥由 OpenIDEA 安全管理，切换项目无需重复填写。</p></div>
-        <div id="disabled-config" class="inline-notice" hidden>本项目关闭 AI。源码地图、笔记与阅读记录仍可使用。</div>
+        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><label class="field"><span>API 密钥</span><input type="password" id="config-secret-value" placeholder="留空保留已保存密钥；填写后随配置一起保存" autocomplete="new-password" aria-describedby="api-endpoint-help"></label><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。点击底部「保存配置」一起保存地址、模型和本次输入的密钥；密钥留空会保留已有值。密钥由 OpenIDEA 安全管理，切换项目无需重复填写。</p></div>
+        <div id="disabled-config" class="inline-notice" hidden>AI 已关闭（所有项目通用）。源码地图、笔记与阅读记录仍可使用。</div>
         <details class="analysis-config" id="analysis-budget-settings">
           <summary>分析范围与预算</summary>
           <label class="check"><input type="checkbox" id="config-metadata"><span>显式启用 Cargo metadata</span></label>
@@ -284,7 +290,7 @@
           <p class="help-text analysis-budget-note" id="analysis-budget-help">源码和关系图按任务累计，分批保存；画布按当前阅读范围加载。实际用量与触限原因见预算详情。节点数据与关系数据的预算之和不能超过关系图总量；保存前会检查这项约束。</p>
         </details>
       </div>
-      <div class="form-actions"><span class="help-text" id="settings-status">不会自动调用模型</span><button type="submit" class="button primary" id="save-config">保存配置</button></div>
+      <div class="form-actions"><span class="help-text" id="settings-status" role="status" aria-live="polite">不会自动调用模型</span><button type="submit" class="button primary" id="save-config">保存配置</button></div>
     </form>
   </dialog>
 

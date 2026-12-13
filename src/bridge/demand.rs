@@ -27,6 +27,11 @@ pub(super) struct DemandState {
 }
 
 impl DemandState {
+    pub(super) fn register_ai_sources(&mut self, sources: &[String]) {
+        self.paths.extend(sources.iter().cloned());
+        self.paths.sort();
+        self.paths.dedup();
+    }
     pub(super) fn known_paths(&self) -> BTreeSet<String> {
         self.paths
             .iter()
@@ -95,7 +100,7 @@ fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize> {
 
 // 仅测本次真实输入和分析片；目录骨架不是已解析源码，不能混入这组预算用量。
 // 结果绑定来源快照后保存在 DemandState，普通 state/selection 更新不重新遍历图。
-fn measure_usage(input: &ProjectInput, graph: &Graph) -> Result<Value> {
+pub(super) fn measure_usage(input: &ProjectInput, graph: &Graph) -> Result<Value> {
     Ok(json!({
         "projectId": graph.project.id,
         "snapshotId": graph.snapshot_id,
@@ -1265,6 +1270,7 @@ impl AtlasBridge {
         session.analysis_mode = "on-demand".into();
         session.status = "catalog".into();
         session.dirty = false;
+        session.settings_refresh_pending = false;
         session.warnings = warnings;
         Ok(())
     }

@@ -105,7 +105,7 @@ export async function verifyDirectoryTask(page, check, screenshots) {
   check(await count() === 1 && (await snap()).includes("dir-one") && await page.locator("#analysis-cancel").isVisible() &&
     (await page.locator("#source-notice").textContent()).includes("已完成 16 / 64") &&
     (await page.locator("#source-notice").textContent()).includes("尚未读取 48") &&
-    (await page.locator("#graph-info").textContent()).includes("目录范围 · 后台分批读取") &&
+    (await page.locator("#graph-info").textContent()).includes("目录范围 · 后台读取") &&
     !(await page.locator("#graph-info").textContent()).includes("源码分析已截断") &&
     !(await page.locator("#toast-region").textContent()).includes("宿主回执"),
     "首批自动呈现且任务解除45秒回执等待，完成/尝试/剩余与停止入口同时可见");
@@ -176,7 +176,12 @@ export async function verifyDirectoryTask(page, check, screenshots) {
   check((await snap()).includes("sync-new") && (await page.locator("#inspector-title").textContent()).includes("first.rs") &&
     await page.locator("#note-body").inputValue() === "累计批次期间保留的未保存草稿",
     "关联ready恢复累计图后继续保持当前选择与草稿");
-  await page.locator("#analysis-cancel").click();
+  await page.locator("#analysis-cancel").focus();
+  await page.keyboard.press("Enter");
+  check(await page.locator("#analysis-cancel").isDisabled() &&
+    (await page.locator("#connection-status").textContent()).includes("正在停止…") &&
+    await page.evaluate(() => window.__ATLAS_TEST__.scopeHeld.at(-1).payload.taskId === "scope-task-a"),
+    "目录任务可用Enter停止，状态图标绑定当前目录任务并等待宿主确认");
   await page.evaluate(() => {
     const m = window.__ATLAS_TEST__, cancel = m.scopeHeld.at(-1);
     m.taskA.status = "cancelled"; m.emitScope(m.taskA, cancel); m.terminal(m.taskA);

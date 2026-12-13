@@ -215,7 +215,7 @@ pub(super) fn plan_scope(
     }
     let mut terms = FocusTerms::default();
     for selected in &selected_paths {
-        if let Ok(ast) = syn::parse_file(&engine.files[selected].text) {
+        if let Ok(ast) = super::parse_rust_file(&engine.files[selected].text) {
             terms.visit_file(&ast);
         }
     }
@@ -794,7 +794,7 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
         };
         self.linked.insert(file.path.clone());
         // 逐文件解析并立即消费 AST，避免先缓存全项目语法树再复制，放大 WASM 内存。
-        let ast = match syn::parse_file(&file.text) {
+        let ast = match super::parse_rust_file(&file.text) {
             Ok(ast) => {
                 // syn 会剥离 BOM/脚本首行；补回字节偏移后再转 UTF-16，保留原始行列。
                 file.span_offset = usize::from(file.text.starts_with('\u{feff}'))
@@ -804,6 +804,10 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
                 Some(ast)
             }
             Err(error) => {
+                if error.to_string().starts_with("syntax-depth-limit:") {
+                    self.engine.graph.coverage.truncated = true;
+                    self.engine.limitation(error.to_string());
+                }
                 let position = error.span().start();
                 self.engine.graph.coverage.errors.push(format!(
                     "rust-parse: {}:{}:{}: {error}; file structure retained, items unavailable",
@@ -982,6 +986,13 @@ impl<'a, 'b> RustAnalyzer<'a, 'b> {
         file: &SourceFile,
         stack: &mut Vec<String>,
     ) {
+        // 文件栈不包含内联模块；按完整模块作用域限制混合嵌套，避免同文件递归绕过深度保护。
+        if context.scope.len() >= 128 {
+            self.engine.graph.coverage.truncated = true;
+            self.engine
+                .limitation("module-depth-limit: maximum nesting of 128 modules reached");
+            return;
+        }
         for item in items {
             if matches!(self.pass, Pass::Structure | Pass::Skeleton)
                 && !matches!(item, Item::Mod(_))

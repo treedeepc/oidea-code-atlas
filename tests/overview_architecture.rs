@@ -19,6 +19,7 @@ const CAPS: &[&str] = &[
     "agents",
     "code.semantics",
     "vcs.read",
+    "storage",
     "secrets",
     "net:ask",
     "net:model.example",
@@ -480,20 +481,17 @@ fn overview_rejects_changed_source_before_commit_and_preserves_old_cache() {
 
 #[test]
 fn overview_rejects_configuration_changes_without_replacing_previous_cache() {
-    use openidea_plugin_treedeep_atlas::{bridge::HostFiles, store::AtlasStore};
-    for via_disk in [false, true] {
+    for via_global_store in [false, true] {
         let (host, mut plugin, state) = completed_overview();
         let saved = cache(&state).clone();
         let pending = start(&mut plugin, &host);
         let after_start = success(&mut plugin, &host, "ready", json!({}));
-        if via_disk {
-            let project = host.invocation().project().unwrap();
-            let files = HostFiles { project: &project };
-            let store = AtlasStore::new(&files, ROOT);
-            let mut data = store.load().unwrap();
-            let revision = data.revision;
-            data.config.ai.model = "mock-overview-changed".into();
-            store.save(&mut data, revision).unwrap();
+        if via_global_store {
+            // 模拟另一窗口改动实际生效的全局模型配置；来源/结果仍保留当前项目身份。
+            let mut config = after_start["workspace"]["config"]["ai"].clone();
+            config["model"] = json!("mock-overview-changed");
+            openidea_plugin::host::storage::set("code-atlas/global-model/v1", &config.to_string())
+                .unwrap();
             success(&mut plugin, &host, "ready", json!({}));
         } else {
             let mut config = after_start["workspace"]["config"].clone();
@@ -512,6 +510,11 @@ fn overview_rejects_configuration_changes_without_replacing_previous_cache() {
             request(&state, &pending["request"]["id"])["status"].as_str(),
             Some("failed" | "cancelled")
         ));
+        assert_eq!(
+            state["workspace"]["revision"].as_u64().unwrap(),
+            after_start["workspace"]["revision"].as_u64().unwrap() + 1
+        );
+        assert!(request(&state, &pending["request"]["id"])["apiAuthorization"].is_null());
         assert_eq!(cache(&state), &saved);
         assert!(
             state["overview"]["staleReasons"]
@@ -521,6 +524,63 @@ fn overview_rejects_configuration_changes_without_replacing_previous_cache() {
         );
         assert_eq!(state["workspace"]["analyses"].as_array().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn overview_global_config_sync_without_active_requests_does_not_create_revisions() {
+    let (host, mut plugin, state) = completed_overview();
+    let saved = cache(&state).clone();
+    let mut config = state["workspace"]["config"]["ai"].clone();
+    config["model"] = json!("mock-overview-changed");
+    openidea_plugin::host::storage::set("code-atlas/global-model/v1", &config.to_string()).unwrap();
+    for _ in 0..2 {
+        let current = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(current["workspace"]["config"]["ai"], config);
+        assert_eq!(
+            current["workspace"]["revision"],
+            state["workspace"]["revision"]
+        );
+        assert_eq!(cache(&current), &saved);
+    }
+}
+
+#[test]
+fn overview_global_config_sync_write_denial_keeps_active_stream_recoverable() {
+    let (host, mut plugin, _) = completed_overview();
+    let pending = start(&mut plugin, &host);
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    let original = state["workspace"]["config"]["ai"].clone();
+    let mut changed = original.clone();
+    changed["model"] = json!("mock-overview-changed");
+    openidea_plugin::host::storage::set("code-atlas/global-model/v1", &changed.to_string())
+        .unwrap();
+    let restricted: Vec<_> = CAPS
+        .iter()
+        .copied()
+        .filter(|grant| *grant != "project.write")
+        .collect();
+    let host = host.with_capabilities(&restricted);
+    let failed = send(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["error"]["code"], "PERMISSION_DENIED");
+    // 取消终态未写成时，不关闭处理器或假装保存；恢复原配置后原请求仍能完成。
+    openidea_plugin::host::storage::set("code-atlas/global-model/v1", &original.to_string())
+        .unwrap();
+    let host = host.with_capabilities(CAPS);
+    let restored = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(
+        restored["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    assert_eq!(
+        request(&restored, &pending["request"]["id"])["status"],
+        "streaming"
+    );
+    let finished = finish(&mut plugin, &host, &pending["request"]["id"]);
+    assert_eq!(
+        request(&finished, &pending["request"]["id"])["status"],
+        "completed"
+    );
 }
 
 #[test]
@@ -611,7 +671,7 @@ fn overview_native_authorization_uses_effective_api_configuration_under_host_age
 
 #[test]
 fn overview_sampling_retains_major_source_partitions_when_adapters_dominate() {
-    let (host, mut plugin, state) = setup();
+    let (host, mut plugin, _) = setup();
     for index in 0..20 {
         host.add_file(
             &format!("src/adapters/adapter_{index:02}/mod.rs"),
@@ -621,6 +681,8 @@ fn overview_sampling_retains_major_source_partitions_when_adapters_dominate() {
     host.add_file("src/foundation/core.rs", "pub fn support() {}\n");
     host.add_file("src/modules/domain/mod.rs", "pub fn apply() {}\n");
     host.add_file("tests/integration.rs", "#[test] fn smoke() {}\n");
+    // 新文件通过目录刷新进入清单；只改 AI 配置不会触发源码重扫。
+    let state = success(&mut plugin, &host, "refresh", json!({}));
     add_mock_secret(&host);
     mock_success(&host);
     configure(&mut plugin, &host, &state, "host-agent");

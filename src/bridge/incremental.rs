@@ -329,12 +329,12 @@ pub(super) fn stitch_cross_batch_calls(graph: &mut Graph, fresh_ids: &BTreeSet<S
         }
         let mut calls = Calls(Vec::new());
         if caller.kind == "method" {
-            let Ok(item) = syn::parse_str::<syn::ImplItemFn>(&anchor.excerpt) else {
+            let Ok(item) = analysis::parse_rust_item::<syn::ImplItemFn>(&anchor.excerpt) else {
                 continue;
             };
             calls.visit_block(&item.block);
         } else {
-            let Ok(item) = syn::parse_str::<syn::ItemFn>(&anchor.excerpt) else {
+            let Ok(item) = analysis::parse_rust_item::<syn::ItemFn>(&anchor.excerpt) else {
                 continue;
             };
             calls.visit_block(&item.block);
@@ -1336,7 +1336,7 @@ impl AtlasBridge {
             progress.total = page.total;
             progress.listing_hash.clone_from(&page.signature);
             session.progress = Some(progress.clone());
-            let analyzed = analysis::analyze(&input);
+            let analyzed = analysis::analyze_batch(&input, &page.targets);
             proc_macro2::extra::invalidate_current_thread_spans();
             let mut part = match analyzed {
                 Ok(graph) => graph,
@@ -1464,8 +1464,14 @@ impl AtlasBridge {
                     + retained_count,
                 discovery_limited: warnings.iter().any(|line| truncation_warning(line)),
             };
-            let archived = match archive::append(session, project, &input, &part, archive_progress)
-            {
+            let archived = match archive::append(
+                session,
+                project,
+                &input,
+                &part,
+                &page.targets,
+                archive_progress,
+            ) {
                 Ok(archive) => archive,
                 Err(error) if error.code == "ARCHIVE_BUDGET" && selected_count > 1 => {
                     session.warnings = warnings;
@@ -1955,7 +1961,7 @@ impl AtlasBridge {
                     "本批没有可读取的目录目标，已保留此前结果",
                 ));
             }
-            let analyzed = analysis::analyze_demand_directory(&batch.input, &selection.path);
+            let analyzed = analysis::analyze_demand_batch(&batch.input, &batch.targets);
             proc_macro2::extra::invalidate_current_thread_spans();
             let part = match analyzed {
                 Ok(graph) => graph,
@@ -2082,22 +2088,28 @@ impl AtlasBridge {
                 listing_hash: batch.listing_hash.clone(),
                 discovery_limited: next_run.listing_truncated,
             };
-            let archived =
-                match archive::append(session, project, &batch.input, &part, archive_progress) {
-                    Ok(archive) => archive,
-                    Err(error) if error.code == "ARCHIVE_BUDGET" && batch.targets.len() > 1 => {
-                        return self.defer_analysis_batch(
-                            session,
-                            progress,
-                            batch.targets.len().div_ceil(2),
-                            batch.attempted,
-                        );
-                    }
-                    Err(error) if error.code == "ARCHIVE_BUDGET" => {
-                        return self.stop_scope_budget(session, project, error.budget_exceeded);
-                    }
-                    Err(error) => return Err(error),
-                };
+            let archived = match archive::append(
+                session,
+                project,
+                &batch.input,
+                &part,
+                &batch.targets,
+                archive_progress,
+            ) {
+                Ok(archive) => archive,
+                Err(error) if error.code == "ARCHIVE_BUDGET" && batch.targets.len() > 1 => {
+                    return self.defer_analysis_batch(
+                        session,
+                        progress,
+                        batch.targets.len().div_ceil(2),
+                        batch.attempted,
+                    );
+                }
+                Err(error) if error.code == "ARCHIVE_BUDGET" => {
+                    return self.stop_scope_budget(session, project, error.budget_exceeded);
+                }
+                Err(error) => return Err(error),
+            };
             (batch, part, next_run, archived)
         };
         let completed = archived.summary.progress.completed;

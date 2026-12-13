@@ -453,6 +453,7 @@ mod tests {
             warnings: vec![],
             status: "ready".into(),
             dirty: false,
+            settings_refresh_pending: false,
             progress: None,
             staging_graph: None,
             analysis_task: None,

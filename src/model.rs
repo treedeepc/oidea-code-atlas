@@ -103,6 +103,12 @@ pub struct GraphNode {
     pub source: Option<SourceAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_source: Option<PendingSource>,
+    /// 原文取样节点不代表完成了源码符号或关系分析。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_evidence_only: bool,
+    /// 分批邻居仅提供声明上下文，其内部关系尚未作为目标完整分析。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub analysis_context_only: bool,
     #[serde(default)]
     pub visibility: String,
     #[serde(default)]
@@ -531,6 +537,32 @@ pub struct AnalysisRecord {
     /// 总览架构的独立缓存；旧解读记录缺省为 None，沿用同一个项目成果事务。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview: Option<ArchitectureOverview>,
+    /// 范围身份独立于源码锚点；目录本身不是可跳转的源码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_binding: Option<AiScopeBinding>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiScope {
+    pub node_id: String,
+    pub kind: String,
+    pub name: String,
+    pub path: String,
+    pub package_id: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiScopeBinding {
+    pub scopes: Vec<AiScope>,
+    pub selected_node_ids: Vec<String>,
+    /// 已发现文件数；清单截断时仅为下界，limitations 会明确说明。
+    pub files_discovered: usize,
+    pub source_files: usize,
+    #[serde(default)]
+    pub analyzed_files: usize,
+    pub evidence_files: usize,
+    pub sampled: bool,
+    pub limitations: Vec<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -565,6 +597,8 @@ pub struct AiRequest {
     /// 总览请求绑定公开 API 配置和取样覆盖；不保存或读取真实密钥。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview_binding: Option<ArchitectureBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_binding: Option<AiScopeBinding>,
     pub created_at: String,
     #[serde(default)]
     pub result_id: Option<String>,
