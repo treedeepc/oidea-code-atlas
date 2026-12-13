@@ -3,14 +3,24 @@
  * JSON 字段与 model.rs 一致；未知节点类型仍可显示，避免扩展语法导致空白页。
  */
 export const NODE_LABELS = {
-  project: "项目", package: "包", target: "目标", directory: "目录", module: "模块", file: "文件",
+  project: "项目", package: "包", target: "目标", directory: "目录", module: "模块", file: "文件", configuration: "配置文件",
   struct: "结构体", enum: "枚举", trait: "Trait", impl: "实现", function: "函数",
-  method: "方法", constant: "常量", type: "类型", macro: "宏", union: "联合"
+  method: "方法", component: "组件", class: "类", interface: "接口", element: "元素", selector: "选择器",
+  "style-variable": "样式变量", constant: "常量 / 变量", type: "类型", macro: "宏", union: "联合"
 };
 export const EDGE_LABELS = {
   contains: "包含", "declares-dependency": "声明依赖", "resolves-dependency": "解析依赖",
-  "locks-dependency": "锁文件依赖", calls: "调用", references: "引用", implements: "实现", "uses-type": "使用类型"
+  "locks-dependency": "锁文件依赖", calls: "调用", renders: "组件渲染", imports: "导入", exports: "导出",
+  references: "引用", implements: "实现", extends: "继承", "uses-type": "使用类型"
 };
+/** 图例颜色互斥：候选关系优先着色，避免同一条线同时匹配两种图例。 */
+export function relationLegendType(edge) {
+  if (edge?.confidence === "candidate") return "candidate";
+  if (edge?.kind === "contains") return "structure";
+  if (["calls", "renders"].includes(edge?.kind)) return "call";
+  if (String(edge?.kind || "").endsWith("dependency")) return "dependency";
+  return "reference";
+}
 export const AI_LABELS = {
   explain: "源码解读", architecture: "架构梳理", pattern: "模式分析",
   learn: "随读学习", summary: "阅读摘要", flow: "静态流程讲解"
@@ -426,9 +436,10 @@ export function matchesQuery(node, query) {
 export function kindMatches(node, kind) {
   if (!kind || kind === "all") return true;
   if (kind === "entry") return Boolean(node.entryPoint);
-  if (kind === "function") return ["function", "method"].includes(node.kind);
-  if (kind === "type") return ["struct", "enum", "trait", "type", "union", "impl"].includes(node.kind);
-  if (kind === "module") return ["directory", "module", "file", "target"].includes(node.kind);
+  if (kind === "function") return ["function", "method", "component"].includes(node.kind);
+  if (kind === "type") return ["struct", "enum", "trait", "type", "union", "impl", "class", "interface"].includes(node.kind);
+  if (kind === "module") return ["directory", "module", "file", "target", "configuration"].includes(node.kind);
+  if (kind === "style") return ["selector", "style-variable"].includes(node.kind);
   return node.kind === kind;
 }
 export function relations(graph, id, direction = "both", options = {}) {
@@ -541,7 +552,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
     }
   }
   const externalUsersEnabled = options.showExternalUsers !== false, externalUsers = new Set();
-  const usageKinds = new Set(["calls", "references", "uses-type", "implements"]);
+  const usageKinds = new Set(["calls", "renders", "imports", "exports", "extends", "references", "uses-type", "implements"]);
   const direction = options.direction || "both";
   const accepts = edge => !legacyDependencyContainment(edge, index.nodes) &&
     (options.candidates !== false || edge.confidence !== "candidate") &&
@@ -768,8 +779,8 @@ export function edgeVisibleByDefault(edge, index, options = {}) {
   const inPath = array(options.path).some((id, n) => id === edge.from && options.path[n + 1] === edge.to);
   if (inPath || edge.from === options.selectedNode || edge.to === options.selectedNode) return true;
   const from = index.nodes.get(edge.from), to = index.nodes.get(edge.to);
-  if (edge.kind === "calls" && (["function", "method"].includes(from?.kind) &&
-    ["function", "method"].includes(to?.kind) || sameLocalScope(from, to, index))) return true;
+  if (["calls", "renders"].includes(edge.kind) && (["function", "method", "component", "class"].includes(from?.kind) &&
+    ["function", "method", "component", "class"].includes(to?.kind) || sameLocalScope(from, to, index))) return true;
   return Boolean(edge.kind === "contains" && from && to && from.external === to.external &&
     (!from.external || from.packageId === to.packageId) && (index.children.get(edge.from)?.length || 0) <= 6);
 }

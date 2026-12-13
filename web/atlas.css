@@ -17,8 +17,9 @@
   --warning: var(--openidea-warning, #9d6a1c);
   --success: var(--openidea-success, #247450);
   --info: var(--openidea-info, #426b9b);
-  --edge-structure: color-mix(in srgb,var(--info) 65%,var(--border));
-  --edge-call: #7a58b4; --edge-dependency: var(--warning); --edge-reference: var(--accent);
+  /* 互斥色相：结构蓝、调用紫、依赖橙、候选绿；其他引用使用中性灰。 */
+  --edge-structure: #176ec5; --edge-call: #9239bd; --edge-dependency: #c46605;
+  --edge-candidate: #008968; --edge-reference: #62758b;
   --type-file: #506b87; --type-module: #7c663b; --type-function: #7054a5;
   --type-struct: #27736f; --type-enum: #965630; --type-trait: #98526e;
   --type-impl: #5b733b; --type-macro: #8c603f; --type-constant: #7d702d;
@@ -42,7 +43,9 @@
     --border: var(--openidea-border, #3c434c); --accent: var(--openidea-accent, #7fc6a2);
     --on-accent: var(--openidea-fg-on-accent, #102e20); --focus: var(--openidea-focus-ring, #90d2b4);
     --danger: var(--openidea-danger, #ef8d85); --warning: var(--openidea-warning, #ddb779);
-    --success: var(--openidea-success, #86c9a6); --info: var(--openidea-info, #8fbae5); --edge-call: #baa0ed;
+    --success: var(--openidea-success, #86c9a6); --info: var(--openidea-info, #8fbae5);
+    --edge-structure: #52b8ff; --edge-call: #d59bff; --edge-dependency: #ffb257;
+    --edge-candidate: #45d8a5; --edge-reference: #9aaabb;
     --type-file: #a1bdd4; --type-module: #cbb27a; --type-function: #bba3e2;
     --type-struct: #83bdb4; --type-enum: #d3a276; --type-trait: #ce9eb8;
     --type-impl: #a5bc83; --type-macro: #c8a386; --type-constant: #c5b87e;
@@ -58,7 +61,9 @@
   --border: var(--openidea-border, #3c434c); --accent: var(--openidea-accent, #7fc6a2);
   --on-accent: var(--openidea-fg-on-accent, #102e20); --focus: var(--openidea-focus-ring, #90d2b4);
   --danger: var(--openidea-danger, #ef8d85); --warning: var(--openidea-warning, #ddb779);
-  --success: var(--openidea-success, #86c9a6); --info: var(--openidea-info, #8fbae5); --edge-call: #baa0ed;
+  --success: var(--openidea-success, #86c9a6); --info: var(--openidea-info, #8fbae5);
+  --edge-structure: #52b8ff; --edge-call: #d59bff; --edge-dependency: #ffb257;
+  --edge-candidate: #45d8a5; --edge-reference: #9aaabb;
   --type-file: #a1bdd4; --type-module: #cbb27a; --type-function: #bba3e2;
   --type-struct: #83bdb4; --type-enum: #d3a276; --type-trait: #ce9eb8;
   --type-impl: #a5bc83; --type-macro: #c8a386; --type-constant: #c5b87e;
@@ -258,15 +263,17 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .node-label { font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
 /* 类型色只作用于标签、图标和小标记；选中卡片继续使用宿主选择色。 */
 [data-node-kind] { --node-type-color: var(--muted); }
-[data-node-kind="file"], [data-node-kind="target"] { --node-type-color: var(--type-file); }
+[data-node-kind="file"], [data-node-kind="target"], [data-node-kind="configuration"] { --node-type-color: var(--type-file); }
 [data-node-kind="directory"], [data-node-kind="module"], [data-node-kind="package"] { --node-type-color: var(--type-module); }
-[data-node-kind="function"], [data-node-kind="method"] { --node-type-color: var(--type-function); }
-[data-node-kind="struct"], [data-node-kind="type"] { --node-type-color: var(--type-struct); }
+[data-node-kind="function"], [data-node-kind="method"], [data-node-kind="component"] { --node-type-color: var(--type-function); }
+[data-node-kind="struct"], [data-node-kind="type"], [data-node-kind="class"] { --node-type-color: var(--type-struct); }
 [data-node-kind="enum"], [data-node-kind="union"] { --node-type-color: var(--type-enum); }
-[data-node-kind="trait"] { --node-type-color: var(--type-trait); }
+[data-node-kind="trait"], [data-node-kind="interface"] { --node-type-color: var(--type-trait); }
 [data-node-kind="impl"] { --node-type-color: var(--type-impl); }
 [data-node-kind="macro"] { --node-type-color: var(--type-macro); }
-[data-node-kind="constant"], [data-node-kind="static"] { --node-type-color: var(--type-constant); }
+[data-node-kind="constant"], [data-node-kind="static"], [data-node-kind="style-variable"] { --node-type-color: var(--type-constant); }
+[data-node-kind="element"] { --node-type-color: var(--type-file); }
+[data-node-kind="selector"] { --node-type-color: var(--type-trait); }
 .node-type { color: var(--node-type-color, var(--muted)); font-size: 10px; font-weight: 400; margin-left: auto; flex: 0 0 auto; max-width: 58px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-location { display: block; font: 11px/1.5 var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-kind-icon { display: inline-flex; align-items: center; justify-content: center; width: 23px; height: 25px; color: var(--node-type-color, var(--muted)); flex: 0 0 auto; }
@@ -315,6 +322,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-edge.edge-call { stroke: var(--edge-call); }
 .graph-edge.edge-call, .graph-arrow.edge-call { stroke-width: 1.7; }
 .graph-edge.edge-dependency { stroke: var(--edge-dependency); }
+.graph-edge.edge-candidate { stroke: var(--edge-candidate); }
 .graph-edge.candidate { stroke-dasharray: 5 4; }
 .graph-edge.selected-edge, .graph-arrow.selected-edge { stroke-width: 2.3; }
 .graph-edge.in-path, .graph-arrow.in-path { stroke-width: 3; }
@@ -323,17 +331,19 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .edge-summary { fill: var(--muted); font: 9px var(--sans); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 /* 统计和图例参与正常布局，长文字换行也不会覆盖画布或相互叠压。 */
 .graph-statusbar { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; min-height: 28px; padding: 4px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex: 0 0 auto; min-width: 0; }
-/* 右下角浮动图例：小圆角细边框、透明底，不占画布布局也不拦截拖动/节点点击。 */
-.graph-legend { position: absolute; z-index: 2; right: 28px; bottom: 28px; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 2px 10px; max-width: min(calc(100% - 56px), 420px); padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: transparent; box-shadow: none; pointer-events: none; color: var(--muted); font-size: 11px; line-height: 1.6; }
+/* 图例是交互按钮；仅自身区域接收点击，画布其他区域仍可正常平移、选中。 */
+.graph-legend { position: absolute; z-index: 2; right: 28px; bottom: 28px; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 2px 4px; max-width: min(calc(100% - 56px), 430px); padding: 5px 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); box-shadow: none; pointer-events: none; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .edge-selection { display: flex; align-items: center; justify-content: space-between; gap: 2px 8px; flex: 1 0 100%; flex-wrap: wrap; padding-top: 3px; border-top: 1px solid var(--border); color: var(--strong); font-size: 11px; }
 .edge-selection > span { min-width: 0; overflow-wrap: anywhere; flex: 1 1 180px; }
 .edge-selection .text-button { color: var(--fg); }
-.graph-legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.graph-legend .legend-choice { display: inline-flex; align-items: center; gap: 5px; padding: 3px 5px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: inherit; pointer-events: auto; white-space: nowrap; line-height: inherit; font-size: inherit; }
+.graph-legend .legend-choice:hover { background: var(--hover); color: var(--strong); }
+.graph-legend .legend-choice[aria-pressed="true"] { background: var(--selected); border-color: var(--border); color: var(--strong); font-weight: 600; }
 .graph-legend i { display: inline-block; width: 17px; border-top: 2px solid; }
 .graph-legend .structure { border-color: var(--edge-structure); }
 .graph-legend .call { border-color: var(--edge-call); }
 .graph-legend .dependency { border-color: var(--edge-dependency); }
-.graph-legend .candidate { border-top-style: dashed; border-color: var(--muted); }
+.graph-legend .candidate { border-top-style: dashed; border-color: var(--edge-candidate); }
 .graph-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 28px; pointer-events: none; }
 .graph-empty h2 { margin-top: 8px; font-size: 16px; font-weight: 500; }
 .graph-empty p { font-size: 11px; max-width: 260px; color: var(--muted); margin-top: 9px; }
@@ -344,7 +354,7 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-group text { fill: var(--muted); font: 12px var(--sans); letter-spacing: .02em; }
 /* 节点动作与缩放共享一条工具带；窄面板按可用宽度换行，不缩小可点击控件。 */
 .graph-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 0 2px; min-height: 36px; padding: 1px 6px 2px; background: var(--surface); border-top: 1px solid var(--border); flex: 0 0 auto; min-width: 0; }
-.graph-relation { opacity: .65; }
+.graph-relation { opacity: .82; }
 .graph-edge { pointer-events: none; }
 .graph-edge-hit { fill: none; stroke: transparent; stroke-width: 14px; vector-effect: non-scaling-stroke; pointer-events: stroke; cursor: pointer; outline: none; }
 /* SVG 路径的原生 outline 是外接矩形，会被误读为连线；以实线加粗和两端高亮显示键盘焦点。 */
@@ -358,6 +368,11 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .graph-node.relationship-dimmed { opacity: .55; }
 .graph-relation.in-path, .graph-relation.selected-edge { opacity: .95; }
 .graph-relation:focus-within { opacity: 1; }
+.graph-relation.legend-matched { opacity: 1; }
+.graph-edge.legend-matched { stroke-width: 2.7; }
+.graph-relation.legend-dimmed { opacity: .12; }
+.graph-edge.edge-focused.legend-matched { stroke-width: 3.3; }
+.edge-summary.legend-dimmed { opacity: .15; }
 .graph-zoom { margin-left: auto; display: flex; align-items: center; flex: 0 0 auto; border: 0; background: var(--surface); }
 .graph-zoom button { display: inline-flex; align-items: center; justify-content: center; border: 0; width: var(--control-height); height: var(--control-height); background: transparent; color: var(--fg); font-size: 16px; border-radius: 0; }
 .graph-zoom button:hover { background: var(--hover); }

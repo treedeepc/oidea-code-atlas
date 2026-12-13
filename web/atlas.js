@@ -4,7 +4,7 @@ import {
   normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily,
   visibleGraph, layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, draggedNodePosition, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
-  relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines,
+  relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines, relationLegendType,
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
 import { projectLanguages } from "./atlas-languages.js";
@@ -28,7 +28,7 @@ let graphIndex = indexGraph(null);
 const ui = {
   tab: "overview", inspector: "source", kind: "all", edgeKind: "all", candidates: true, showExternalUsers: true,
   stagedFullTaskId: null, stagedFullPaths: new Set(),
-  direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, nodeDetailOpen: false, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null,
+  direction: null, scopeMode: null, analysisScope: null, inspectorPinned: false, inspectorOpen: false, canvasMaximized: false, nodeDetailOpen: false, focusHistory: [], fileFocusCommands: new Set(), detail: null, sourceLoading: false, sourceError: "", allEdges: false, drawnEdges: 0, layoutAnchorId: null, selectedEdgeId: null, highlightEdgeKind: null,
   layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), analysisBinding: null, retiredAnalysisTasks: new Set(), initialProject: null, commandSelection: null,
@@ -157,6 +157,8 @@ const ICON_PATHS = {
   project: ["M3 7h7l2 3h9v10H3V7Z", "M3 7V4h7l2 3h7v3"],
   module: ["M4 4h7v7H4zM15 4h5v5h-5zM15 15h5v5h-5zM4 15h7v5H4z", "M11 7h4M11 18h4M7 11v4"],
   function: ["M9 5C6.5 5 6 6.5 6 9v6c0 2.5-.5 4-3 4", "M3 12h7", "M14 8l6 8M20 8l-6 8"],
+  component: ["M9 3h6v6H9zM3 15h6v6H3zM15 15h6v6h-6z", "M12 9v3M6 15v-3h12v3"],
+  style: ["M9 3 7 21M17 3l-2 18M4 8h16M3 16h16"],
   target: ["M5 3v18", "M5 4h13l-3 5 3 5H5", "M8 18h12"],
   type: ["M12 3 3 8v8l9 5 9-5V8l-9-5Z", "M3 8l9 5 9-5M12 13v8"],
   macro: ["m13 2-8 12h6l-1 8 9-12h-6l1-8Z"],
@@ -184,9 +186,9 @@ function icon(name, className = "") {
   return svg;
 }
 function nodeIcon(kind) {
-  return ({ project: "project", directory: "project", package: "package", target: "target", file: "file", module: "module",
-    function: "function", method: "function", macro: "macro", struct: "type", enum: "type", trait: "type",
-    impl: "type", type: "type", union: "type", constant: "code" })[kind] || "code";
+  return ({ project: "project", directory: "project", package: "package", target: "target", file: "file", configuration: "file", module: "module",
+    function: "function", method: "function", component: "component", class: "type", interface: "type", macro: "macro", struct: "type", enum: "type", trait: "type",
+    element: "code", selector: "style", "style-variable": "style", impl: "type", type: "type", union: "type", constant: "code" })[kind] || "code";
 }
 function installActionIcons() {
   const actions = { "save-view": "save", "restore-view": "restore", "open-window": "window", "dock-window": "dock",
@@ -1398,6 +1400,13 @@ function selectEdge(id) {
   const target = [...document.querySelectorAll(".graph-edge-hit")].find(hit => hit.dataset.edgeHit === ui.selectedEdgeId);
   (target || $("graph-viewport")).focus({ preventScroll: true });
 }
+function renderLegendSelection() {
+  for (const choice of $$(".graph-legend .legend-choice")) {
+    const selected = ui.highlightEdgeKind === choice.dataset.legendEdge;
+    choice.setAttribute("aria-pressed", String(selected));
+    choice.title = selected ? "取消突出显示，恢复全部关系线" : "突出显示此类关系线，其他连线变暗";
+  }
+}
 function strokeRouteBeforeArrow(route) {
   // routeGraphEdge 保证末段是轴向直线。6 单位处已在最细 7×1.1 箭身内，
   // 也足以容纳最粗 3.5 单位描边；尖端仍由完整路径上的 marker 定位，不移动箭头。
@@ -1425,17 +1434,18 @@ function renderSvgGeometry() {
     const a = positions.get(edge.from), b = positions.get(edge.to);
     if (!a || !b) continue;
     const inPath = view.path.some((id, i) => id === edge.from && view.path[i + 1] === edge.to);
-    // 两端函数/方法已显示时，真实 calls 默认保留（包括跨文件）；其它远端关系按选择展开。
+    // 两端函数/方法/组件已显示时，已记录的调用和渲染关系默认保留（包括跨文件）。
+    const relationStyle = relationLegendType(edge);
     if (!edgeVisibleByDefault(edge, graphIndex, { allEdges: ui.allEdges, nodeCount: ui.visible.nodes.length,
-      selectedNode: view.selectedNode, path: view.path }) && edge.id !== ui.selectedEdgeId) continue;
+      selectedNode: view.selectedNode, path: view.path }) && edge.id !== ui.selectedEdgeId &&
+      ui.highlightEdgeKind !== relationStyle) continue;
     // 点击带和箭头保留完整几何；可见描边只缩短末端，收在箭身内部以免露出尖端。
     const route = routeGraphEdge(edge, positions);
     if (!route) continue;
     ui.drawnEdges++;
-    const relationStyle = edge.kind === "contains" ? "structure" : edge.kind === "calls" ? "call" :
-      text(edge.kind).endsWith("dependency") ? "dependency" : "reference";
     const classes = ["graph-edge", "edge-" + relationStyle, edge.projected ? "projected" : "",
       edge.confidence === "candidate" ? "candidate" : "", edge.id === ui.selectedEdgeId ? "edge-focused" : "",
+      ui.highlightEdgeKind ? (ui.highlightEdgeKind === relationStyle ? "legend-matched" : "legend-dimmed") : "",
       inPath ? "in-path" : edge.from === view.selectedNode || edge.to === view.selectedNode ? "selected-edge" : ""].join(" ");
     const path = svgElement("path", { d: strokeRouteBeforeArrow(route), class: classes, "data-edge-id": edge.id });
     const arrow = svgElement("path", { d: route, class: classes.replace("graph-edge", "graph-arrow"),
@@ -1458,7 +1468,7 @@ function renderSvgGeometry() {
     relation.append(hit, path, arrow);
     edges.append(relation);
     if (edge.projected || edge.sourceEdges?.length > 1) edges.append(svgElement("text",
-      { class: "edge-summary", x: (a.x + a.width / 2 + b.x + b.width / 2) / 2,
+      { class: "edge-summary" + (ui.highlightEdgeKind && ui.highlightEdgeKind !== relationStyle ? " legend-dimmed" : ""), x: (a.x + a.width / 2 + b.x + b.width / 2) / 2,
         y: (a.y + a.height / 2 + b.y + b.height / 2) / 2 - 5, "text-anchor": "middle" },
       "汇总 " + edge.sourceEdges.length));
   }
@@ -1489,7 +1499,7 @@ function renderSvg() {
     const expandable = expansion.expandable, pinned = view.pinned.includes(node.id);
     const directoryLabel = context.directory || "路径未记录";
     const directoryScope = ({ package: "包内目录", project: "项目目录", source: "源码目录" })[context.directoryScope] || "目录";
-    const sourceContext = (context.packageLabel ? "所属 Cargo 包：" + context.packageLabel : isFile ? "包信息未记录" : "") +
+    const sourceContext = (context.packageLabel ? "所属包：" + context.packageLabel : isFile ? "包信息未记录" : "") +
       (isFile ? "；" + directoryScope + "：" + directoryLabel : "");
     const className = "graph-node" + (node.id === view.selectedNode ? " selected" : "") +
       (node.external ? " external" : "") + (view.path.includes(node.id) ? " in-path" : "") +
@@ -1722,7 +1732,7 @@ function openNodeMenu(event, nodeElement, surface, keyboard = false) {
     node.pendingSource?.kind === "file" || !!node.source?.path);
   analyze.disabled = !connected || !canAnalyze || analysisBusy();
   analyze.title = analyze.disabled ? "当前节点不可解析或有分析任务正在进行" :
-    ["project", "directory"].includes(node.kind) ? "仅解析当前目录与直接下一层 .rs 文件，子目录不递归" :
+    ["project", "directory"].includes(node.kind) ? "仅解析当前目录与直接下一层支持的源码文件，子目录不递归" :
       "解析当前源码文件，并复用和合并已解析的其它文件与关系";
   const trigger = surface === "graph" ? nodeElement : nodeElement.querySelector(".node-select");
   const anchor = trigger.getBoundingClientRect();
@@ -2687,6 +2697,16 @@ function setupEvents() {
   $("kind-filter").addEventListener("change", () => { ui.kind = $("kind-filter").value; markViewDirty(); renderMap(); fitGraph(); });
   $("edge-filter").addEventListener("change", () => { ui.edgeKind = $("edge-filter").value; markViewDirty(); renderMap(); });
   $("show-candidates").addEventListener("change", () => { ui.candidates = $("show-candidates").checked; markViewDirty(); renderMap(); });
+  for (const choice of $$(".graph-legend .legend-choice")) {
+    choice.addEventListener("click", event => {
+      event.stopPropagation();
+      const kind = choice.dataset.legendEdge;
+      ui.highlightEdgeKind = ui.highlightEdgeKind === kind ? null : kind;
+      renderLegendSelection();
+      if (ui.layout && ui.visible) renderSvgGeometry();
+    });
+  }
+  renderLegendSelection();
   $("show-all-edges").addEventListener("change", () => { ui.allEdges = $("show-all-edges").checked; markViewDirty(); renderMap(); });
   $("show-external-users").addEventListener("change", () => {
     ui.showExternalUsers = $("show-external-users").checked;

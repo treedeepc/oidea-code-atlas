@@ -59,7 +59,7 @@
 
     <main class="workspace">
       <section id="overview-panel" class="page-panel overview-panel" aria-label="项目总览">
-        <div class="section-heading"><div><h1>项目总览</h1><p id="overview-intro">从当前 Rust 项目建立可追溯的阅读地图。</p></div><span class="snapshot-chip" id="overview-snapshot">尚未分析</span></div>
+        <div class="section-heading"><div><h1>项目总览</h1><p id="overview-intro">从当前项目建立可追溯的源码阅读地图。</p></div><span class="snapshot-chip" id="overview-snapshot">尚未分析</span></div>
         <div id="empty-overview" class="empty-overview">
           <div class="empty-map-glyph" aria-hidden="true"><svg viewBox="0 0 160 120"><path d="m22 85 38-64 39 64Zm38-64 41 7 37 65-39-8M22 85l40 20 37-20m-39-64 2 84m0 0 39-77" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="60" cy="21" r="4"/><circle cx="62" cy="105" r="4"/><circle cx="138" cy="93" r="4"/></svg></div>
           <h2>从第一张源码地图开始</h2>
@@ -83,8 +83,8 @@
       <section id="map-panel" class="page-panel map-panel" aria-label="地图探索" hidden>
         <div class="map-commandbar">
           <div class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="node-search" type="search" placeholder="搜索符号、包或路径…" aria-label="搜索符号、包或路径" autocomplete="off"><kbd>/</kbd></div>
-          <label class="compact-field"><span class="sr-only">节点类型</span><select id="kind-filter"><option value="all">全部节点</option><option value="entry">入口</option><option value="package">包</option><option value="module">目录 / 模块 / 文件</option><option value="function">函数 / 方法</option><option value="type">类型 / 实现</option><option value="macro">宏</option></select></label>
-          <label class="compact-field"><span class="sr-only">关系类型</span><select id="edge-filter"><option value="all">全部关系</option><option value="contains">结构包含</option><option value="calls">调用</option><option value="references">引用</option><option value="implements">实现</option><option value="declares-dependency">声明依赖</option><option value="resolves-dependency">解析依赖</option><option value="locks-dependency">锁文件依赖</option><option value="uses-type">使用类型</option></select></label>
+          <label class="compact-field"><span class="sr-only">节点类型</span><select id="kind-filter"><option value="all">全部节点</option><option value="entry">入口</option><option value="package">包</option><option value="module">目录 / 模块 / 文件</option><option value="function">函数 / 方法 / 组件</option><option value="component">组件</option><option value="element">元素</option><option value="style">样式 / 变量</option><option value="type">类型 / 实现</option><option value="macro">宏</option></select></label>
+          <label class="compact-field"><span class="sr-only">关系类型</span><select id="edge-filter"><option value="all">全部关系</option><option value="contains">结构包含</option><option value="calls">调用</option><option value="renders">组件渲染</option><option value="imports">导入</option><option value="exports">导出</option><option value="extends">继承</option><option value="references">引用</option><option value="implements">实现</option><option value="declares-dependency">声明依赖</option><option value="resolves-dependency">解析依赖</option><option value="locks-dependency">锁文件依赖</option><option value="uses-type">使用类型</option></select></label>
           <label class="check compact-check"><input id="show-candidates" type="checkbox" checked><span>候选关系</span></label>
           <label class="check compact-check" title="大型图默认收起部分跨包连线，选中节点可查看对应关系"><input id="show-all-edges" type="checkbox"><span>全部连线</span></label>
           <label class="check compact-check" id="external-users-filter"><input id="show-external-users" type="checkbox" checked disabled><span>外部使用者</span><span id="external-user-count" class="count" hidden>0</span></label>
@@ -106,9 +106,14 @@
               <div class="edge-selection" id="edge-selection" hidden><span id="edge-selection-text"></span><button class="text-button" id="clear-edge-selection" aria-label="取消连线选择">取消选择</button></div>
             </div>
             <div class="graph-viewport" id="graph-viewport" tabindex="0" aria-label="结构地图。拖动节点可调整位置，Escape 取消拖动；单击节点在 Atlas 中阅读，右键节点选择「跳转 Source」可在编辑器定位。拖动空白或触控板双指滚动可上下左右平移；捏合或 Ctrl / Command 加滚轮缩放；加减键缩放，0 适应，方向键平移。">
-              <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
+              <svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="源码结构关系图"><defs><marker id="edge-arrow-structure" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-structure)"/></marker><marker id="edge-arrow-call" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-call)"/></marker><marker id="edge-arrow-dependency" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-dependency)"/></marker><marker id="edge-arrow-candidate" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-candidate)"/></marker><marker id="edge-arrow-reference" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7" fill="var(--edge-reference)"/></marker></defs><g id="graph-transform"><g id="graph-groups"></g><g id="graph-edges"></g><g id="graph-nodes"></g></g></svg>
               <div class="graph-empty" id="graph-empty"><h2>地图将在分析后出现</h2><p>这里仅展示项目的真实结构和证据。</p></div>
-              <div class="graph-legend" aria-label="关系图例"><span><i class="structure" aria-hidden="true"></i>结构</span><span><i class="call" aria-hidden="true"></i>调用 → 被调</span><span><i class="dependency" aria-hidden="true"></i>依赖</span><span><i class="candidate" aria-hidden="true"></i>候选关系</span></div>
+              <div class="graph-legend" role="group" aria-label="关系图例 · 点击突出相应连线">
+                <button class="legend-choice" type="button" data-legend-edge="structure" aria-pressed="false"><i class="structure" aria-hidden="true"></i>结构</button>
+                <button class="legend-choice" type="button" data-legend-edge="call" aria-pressed="false"><i class="call" aria-hidden="true"></i>调用 / 渲染 → 目标</button>
+                <button class="legend-choice" type="button" data-legend-edge="dependency" aria-pressed="false"><i class="dependency" aria-hidden="true"></i>依赖</button>
+                <button class="legend-choice" type="button" data-legend-edge="candidate" aria-pressed="false"><i class="candidate" aria-hidden="true"></i>候选关系</button>
+              </div>
             </div>
             <div class="graph-footer" aria-label="地图操作">
               <div class="selection-actions" id="selection-actions">
@@ -134,12 +139,12 @@
                     <div class="guide-start-identity"><span class="guide-label">从这里开始</span><strong id="guide-start-label">尚未选择节点</strong></div>
                     <div class="guide-start-actions"><button type="button" class="text-button" id="guide-use-selected">使用当前节点</button><button type="button" class="text-button" id="guide-refresh" aria-label="刷新推荐路线">刷新</button></div>
                   </div>
-                  <p class="help-text guide-mode-help">选择一条路线，按步骤了解调用来源、关键调用或外部依赖。</p>
+                  <p class="help-text guide-mode-help">选择一条路线，按步骤了解函数调用、组件渲染或外部依赖。</p>
                   <div id="guide-routes" class="guide-routes" aria-label="推荐阅读路线"></div>
-                  <p id="guide-routes-empty" class="guide-empty">在地图中选择函数或方法，或在「自定义路线」中搜索起点。</p>
+                  <p id="guide-routes-empty" class="guide-empty">在地图中选择函数、方法或组件，或在「自定义路线」中搜索起点。</p>
                 </section>
                 <section id="guide-custom-panel" class="guide-mode-panel" role="tabpanel" aria-labelledby="guide-custom-tab" hidden>
-                  <p class="help-text guide-mode-help">搜索函数名、完整名称或文件路径，再从结果中选择起点与终点。</p>
+                  <p class="help-text guide-mode-help">搜索函数或组件名称、完整名称或文件路径，再选择起点与终点。</p>
                   <div class="guide-endpoints">
                     <div class="guide-search-field">
                       <label for="path-source" class="guide-label">起点</label>
@@ -155,7 +160,7 @@
                       <datalist id="path-targets"></datalist>
                     </div>
                   </div>
-                  <div class="guide-custom-actions"><button type="button" class="button small primary" id="find-path" disabled>生成阅读路线</button><span class="help-text">沿起点到终点的调用方向查找</span></div>
+                  <div class="guide-custom-actions"><button type="button" class="button small primary" id="find-path" disabled>生成阅读路线</button><span class="help-text">沿起点到终点的调用或渲染方向查找</span></div>
                 </section>
                 <p id="guide-status" class="guide-status" role="status" aria-live="polite"></p>
                 <section id="guide-active-route" class="guide-active-route" aria-label="当前阅读路线" hidden>
@@ -169,7 +174,7 @@
                   </div>
                   <div class="guide-step-actions"><button type="button" class="button small" id="flow-open-source" disabled>打开源码</button><button type="button" class="text-button" id="flow-explain-step" disabled>AI 讲解本步</button><button type="button" class="text-button" id="flow-explain" disabled>AI 讲解路线</button><button type="button" class="text-button" id="path-to-reading" disabled>写阅读摘要</button></div>
                 </section>
-                <p class="help-text guide-evidence-note">路线来自已分析的静态调用关系；候选关系需核对源码，不能代表实际运行顺序。推荐路线无需配置 AI。</p>
+                <p class="help-text guide-evidence-note">路线来自已分析的调用或组件渲染关系；候选关系需核对源码，不能代表实际运行顺序。推荐路线无需配置 AI。</p>
               </div>
             </details>
           </div>
@@ -305,7 +310,7 @@
   </dialog>
 
   <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="节点操作" tabindex="-1" hidden>
-    <button id="node-context-analyze" type="button" role="menuitem" tabindex="-1" title="只解析当前文件，或当前目录及其直接子级 Rust 源码；其它目录保持待解析">解析当前</button>
+    <button id="node-context-analyze" type="button" role="menuitem" tabindex="-1" title="只解析当前文件，或当前目录及其直接子级支持的源码；其它目录保持待解析">解析当前</button>
     <button id="node-context-source" type="button" role="menuitem" tabindex="-1">跳转 Source</button>
   </div>
 
