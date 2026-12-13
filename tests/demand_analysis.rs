@@ -313,6 +313,77 @@ fn file_scope_reads_only_target_and_ancestors_reuses_cache_and_invalidates_chang
 }
 
 #[test]
+fn previous_analysis_semantics_are_not_merged_from_the_saved_preview() {
+    use openidea_plugin_treedeep_atlas::model::{AnalysisConfig, stable_id};
+
+    for legacy in [true, false] {
+        let (host, mut plugin, state) = setup();
+        success(
+            &mut plugin,
+            &host,
+            "analyze-current",
+            json!({"nodeId":pending_id(&state,"src/alpha.rs")}),
+        );
+        let project = host.invocation().project().unwrap();
+        let fragments = project
+            .find_files(".atlas/cache/demand-*.json", 20)
+            .unwrap();
+        assert_eq!(fragments.len(), 1);
+        let record: Value =
+            serde_json::from_str(&project.read_file(&fragments[0]).unwrap()).unwrap();
+        let mut cached = record["graph"].clone();
+        let config: AnalysisConfig = serde_json::from_value(cached["config"].clone()).unwrap();
+        let legacy_fingerprint =
+            stable_id("analysis-config", &serde_json::to_string(&config).unwrap());
+        let mut marked = false;
+        for field in ["nodes", "edges"] {
+            for record in cached[field].as_array_mut().unwrap() {
+                if legacy && record["source"].is_object() {
+                    record["source"]["analysisConfig"] = json!(legacy_fingerprint);
+                }
+                if field == "nodes" && record["name"] == "alpha" {
+                    record["name"] = json!("legacy_analysis_marker");
+                    marked = true;
+                }
+            }
+        }
+        assert!(
+            marked,
+            "the old preview must contain a parsed alpha declaration"
+        );
+        let legacy_text = cached.to_string();
+        project
+            .write_file(".atlas/cache/graph.json", &legacy_text)
+            .unwrap();
+        host.add_file("fresh.js", "export function fresh() { return 1; }\n");
+        plugin.deactivate();
+        let mut restarted = Main::default();
+        restarted.activate(&host.context("treedeep.atlas")).unwrap();
+        let catalog = success(&mut restarted, &host, "ready", json!({}));
+        assert_eq!(catalog["graph"]["coverage"]["filesAnalyzed"], 0);
+        assert_eq!(
+            project.read_file(".atlas/cache/graph.json").unwrap(),
+            legacy_text
+        );
+        let current = success(
+            &mut restarted,
+            &host,
+            "analyze-current",
+            json!({"nodeId":pending_id(&catalog,"fresh.js")}),
+        );
+        let nodes = current["graph"]["nodes"].as_array().unwrap();
+        assert!(nodes.iter().any(|node| node["name"] == "fresh"));
+        assert_eq!(
+            nodes
+                .iter()
+                .any(|node| node["name"] == "legacy_analysis_marker"),
+            !legacy,
+            "only current analysis semantics may reuse the saved preview"
+        );
+    }
+}
+
+#[test]
 fn small_scope_cache_survives_restart_without_restoring_a_large_graph() {
     let (host, mut plugin, state) = setup();
     let first = success(
@@ -559,7 +630,7 @@ fn analysis_usage_measures_only_the_current_fragment_and_clears_on_catalog_refre
         .unwrap();
     assert_eq!(caches.len(), 1);
     let cached: Value = serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-    assert_eq!(cached["version"], 4);
+    assert_eq!(cached["version"], 5);
     let fragment = &cached["graph"];
     assert_eq!(fragment["snapshotId"], usage["snapshotId"]);
     assert_eq!(
@@ -689,8 +760,8 @@ fn discovered_inputs_include_read_lockfiles_and_correct_reused_fragment_counts()
 
 #[test]
 fn legacy_demand_cache_version_is_reparsed_without_reusing_old_dependency_graphs() {
-    // v1 的依赖图和 v3 的候选预算都可能留下旧片段；显式重读必须重新解析。
-    for version in [1, 3] {
+    // 旧依赖图、候选预算和 v4 工作区身份可能留下旧片段；显式重读必须重新解析。
+    for version in [1, 3, 4] {
         let (host, mut plugin, state) = setup();
         let first = success(
             &mut plugin,
@@ -720,7 +791,7 @@ fn legacy_demand_cache_version_is_reparsed_without_reusing_old_dependency_graphs
         );
         let replaced: Value =
             serde_json::from_str(&project.read_file(&caches[0]).unwrap()).unwrap();
-        assert_eq!(replaced["version"], 4);
+        assert_eq!(replaced["version"], 5);
         let cached = success(
             &mut plugin,
             &host,

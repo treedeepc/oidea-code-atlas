@@ -13,8 +13,8 @@ const WORKING_GRAPH_BYTES: usize = 12 * 1024 * 1024;
 // Cache records wrap a bounded graph; this allowance must not enlarge the graph itself.
 const CACHE_RECORD_BYTES: usize = WORKING_GRAPH_BYTES + 4 * 1024;
 const CACHE_SLOTS: usize = 4;
-// 候选关系缓冲策略变化后重建按需片段，避免复用旧候选池截断的结果。
-const CACHE_VERSION: u32 = 4;
+// 分批上下文与工作区身份规则变化后重建片段，避免混用旧版包名与覆盖结果。
+const CACHE_VERSION: u32 = 5;
 
 #[derive(Default)]
 pub(super) struct DemandState {
@@ -121,7 +121,7 @@ fn config_hash(config: &AnalysisConfig) -> String {
     stable_id(
         "demand-config",
         &format!(
-            "multilanguage-inputs-v1\0{}",
+            "multilanguage-inputs-v2\0{}",
             serde_json::to_string(config).unwrap_or_default()
         ),
     )
@@ -512,6 +512,11 @@ pub(super) fn reusable_cache(project: &Project, session: &Session) -> Option<Gra
     {
         return None;
     }
+    // 两种合法工作窗口都可来自当前规则；旧规则的锚点仅保留为历史证据。
+    let current_configs = [
+        analysis::config_fingerprint(&effective_config(&session.workspace.config.analysis)),
+        analysis::config_fingerprint(&cumulative_config(&session.workspace.config.analysis)),
+    ];
     // 旧片的哈希和 unsaved 来源都必须再次核验；避免重载后静默把历史源码当成当前快照。
     let open: BTreeSet<_> = host::open_editors()
         .unwrap_or_default()
@@ -525,7 +530,9 @@ pub(super) fn reusable_cache(project: &Project, session: &Session) -> Option<Gra
         .filter_map(|node| node.source.as_ref())
         .chain(graph.edges.iter().filter_map(|edge| edge.source.as_ref()))
     {
-        if anchor.project_id != graph.project.id {
+        if anchor.project_id != graph.project.id
+            || !current_configs.contains(&anchor.analysis_config)
+        {
             return None;
         }
         if anchor.unsaved && !open.contains(&anchor.path) {
@@ -1309,10 +1316,7 @@ fn cache_valid(graph: &Graph, input: &ProjectInput) -> bool {
         .iter()
         .map(|file| (file.path.as_str(), (content_hash(&file.text), file.unsaved)))
         .collect();
-    let config = stable_id(
-        "analysis-config",
-        &serde_json::to_string(&input.config).unwrap_or_default(),
-    );
+    let config = analysis::config_fingerprint(&input.config);
     graph
         .nodes
         .iter()
@@ -1506,7 +1510,12 @@ impl AtlasBridge {
             return Ok(());
         }
         let mut paths = BTreeSet::new();
-        let mut warnings = Vec::new();
+        // 首次目录清单保留 bind 阶段的升级/恢复提示；后续刷新重新计算当前告警。
+        let mut warnings = if session.demand.initialized {
+            Vec::new()
+        } else {
+            session.warnings.clone()
+        };
         let mut listing_clipped = false;
         for glob in language::SOURCE_GLOBS {
             let found = project.find_files(glob, (CATALOG_FILES + 1) as u32)?;

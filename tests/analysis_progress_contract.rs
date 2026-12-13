@@ -1172,6 +1172,78 @@ fn full_scan_explicit_resume_uses_saved_cursor_after_stop_and_plugin_restart() {
 }
 
 #[test]
+fn older_analysis_rules_require_a_new_run_without_deleting_saved_records() {
+    use openidea_plugin_treedeep_atlas::model::AnalysisConfig;
+
+    let (host, mut plugin) = fixture(10);
+    let initial = success(&mut plugin, &host, "ready", json!({}));
+    let started = success(&mut plugin, &host, "analyze-project", json!({}));
+    tick(&mut plugin, &host, &timer(&started));
+    success(
+        &mut plugin,
+        &host,
+        "analysis-cancel",
+        json!({"taskId":started["analysisTask"]["id"]}),
+    );
+    let project = host.invocation().project().unwrap();
+    let config: AnalysisConfig =
+        serde_json::from_value(initial["workspace"]["config"]["analysis"].clone()).unwrap();
+    let legacy = stable_id(
+        "atlas-analysis-config",
+        &format!(
+            "multilanguage-inputs-v1\0{}",
+            serde_json::to_string(&config).unwrap()
+        ),
+    );
+    let mut progress: Value = serde_json::from_str(&cached_text(&host, PROGRESS)).unwrap();
+    assert_eq!(progress["cursor"], 8);
+    progress["configHash"] = json!(legacy);
+    let old_run = progress["archive"]["runId"].as_str().unwrap().to_owned();
+    let legacy_progress = progress.to_string();
+    project.write_file(PROGRESS, &legacy_progress).unwrap();
+    let pointer_path = ".atlas/cache/archive-current.json";
+    let mut pointer: Value = serde_json::from_str(&cached_text(&host, pointer_path)).unwrap();
+    pointer["configHash"] = json!(legacy);
+    let legacy_pointer = pointer.to_string();
+    project.write_file(pointer_path, &legacy_pointer).unwrap();
+    let files = MockFiles(&host);
+    let store = AtlasStore::new(&files, ROOT);
+    let old_summary = serde_json::to_value(store.archive_summary(&old_run).unwrap()).unwrap();
+    let old_workspace = serde_json::to_value(store.load().unwrap()).unwrap();
+    plugin.deactivate();
+
+    let mut restarted = Main::default();
+    restarted.activate(&host.context("treedeep.atlas")).unwrap();
+    let ready = success(&mut restarted, &host, "ready", json!({}));
+    assert!(ready["analysisResume"].is_null());
+    assert!(ready["analysisArchive"].is_null());
+    assert_eq!(ready["graph"]["coverage"]["filesAnalyzed"], 0);
+    assert!(ready["warnings"].to_string().contains("分析规则已升级"));
+    assert!(!host.timers().contains_key(&timer(&started)));
+    let (blocked, _) = call(&mut restarted, &host, "analysis-resume", json!({}));
+    assert_eq!(blocked["ok"], false);
+    assert!(blocked.to_string().contains("分析规则已升级"));
+    assert_eq!(cached_text(&host, PROGRESS), legacy_progress);
+    assert_eq!(cached_text(&host, pointer_path), legacy_pointer);
+    assert_eq!(
+        serde_json::to_value(store.load().unwrap()).unwrap(),
+        old_workspace
+    );
+
+    let fresh = success(&mut restarted, &host, "analyze-project", json!({}));
+    assert_ne!(fresh["analysisTask"]["id"], started["analysisTask"]["id"]);
+    let complete = drain_archive_task(&mut restarted, &host, &fresh);
+    assert_eq!(complete["analysisTask"]["status"], "completed");
+    assert_eq!(complete["analysisArchive"]["completed"], 11);
+    assert_ne!(complete["analysisArchive"]["runId"], json!(old_run));
+    assert_eq!(
+        serde_json::to_value(store.archive_summary(&old_run).unwrap()).unwrap(),
+        old_summary,
+        "the incompatible historical archive must remain untouched"
+    );
+}
+
+#[test]
 fn status_heartbeat_detects_old_wasm_instance_without_restarting_the_scan() {
     let (host, mut plugin) = fixture(22);
     let ready = success(&mut plugin, &host, "ready", json!({}));

@@ -614,7 +614,7 @@ impl Catalog {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| {
                     if root.is_empty() {
-                        &engine.graph.project.name
+                        &engine.workspace_name
                     } else {
                         root
                     }
@@ -668,7 +668,7 @@ impl Catalog {
         {
             packages.push(PackageIdentity {
                 id: stable_id("script-workspace", &engine.graph.project.id),
-                name: engine.graph.project.name.clone(),
+                name: engine.workspace_name.clone(),
                 version: "unversioned".into(),
                 source: "javascript-workspace:.".into(),
                 workspace: true,

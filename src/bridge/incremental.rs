@@ -133,7 +133,7 @@ pub(super) fn config_hash(config: &AnalysisConfig) -> String {
     stable_id(
         "atlas-analysis-config",
         &format!(
-            "multilanguage-inputs-v1\0{}",
+            "multilanguage-inputs-v2\0{}",
             serde_json::to_string(config).unwrap_or_default()
         ),
     )
@@ -167,6 +167,20 @@ pub(super) fn resumable_checkpoint(
     let Some(mut progress) = load_progress(files)? else {
         return Ok(None);
     };
+    // 身份/上下文语义升级后，旧归档保留为历史记录，禁止向旧 run 续写新规则结果。
+    let legacy_config = stable_id(
+        "atlas-analysis-config",
+        &format!(
+            "multilanguage-inputs-v1\0{}",
+            serde_json::to_string(config).unwrap_or_default()
+        ),
+    );
+    if progress.project_id == project_id && progress.config_hash == legacy_config {
+        return Err(BridgeError::new(
+            "ANALYSIS_CHECKPOINT",
+            "分析规则已升级，请重新分析一次；旧分析缓存、配置、笔记与阅读记录已保留。",
+        ));
+    }
     if progress.project_id != project_id
         || progress.config_hash != config_hash(config)
         || progress.scope.is_some()

@@ -22,6 +22,14 @@ use std::{
 
 const MAX_EXCERPT_BYTES: usize = 2048;
 const MAX_RELATION_EXCERPT_BYTES: usize = 256;
+const ANALYSIS_SEMANTICS: &str = "atlas-multilanguage-oxc-0.162-v2";
+
+/// Source anchors identify both the configured limits and the analysis semantics.
+pub(crate) fn config_fingerprint(config: &AnalysisConfig) -> String {
+    // AnalysisConfig contains only integers, strings, booleans and string vectors.
+    let json = serde_json::to_string(config).expect("serializable analysis configuration");
+    stable_id("analysis-config", &format!("{ANALYSIS_SEMANTICS}\0{json}"))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CargoGraphMode {
@@ -264,7 +272,7 @@ fn analyze_inner_with_targets(
     }
     coverage.files_discovered = coverage.files_discovered.max(eligible.len());
     let mut snapshot_parts = vec![
-        "atlas-multilanguage-oxc-0.162-v1".into(),
+        ANALYSIS_SEMANTICS.into(),
         input.root.clone(),
         input.project_id.clone(),
         config_json.clone(),
@@ -391,6 +399,7 @@ fn analyze_inner_with_targets(
         .to_owned();
     let mut engine = Engine {
         input,
+        workspace_name: name.clone(),
         external: external.cloned(),
         cargo_graph,
         batch_targets,
@@ -415,7 +424,7 @@ fn analyze_inner_with_targets(
         // 边预算对应整个JSON数组，包含空数组括号与后续分隔逗号。
         edge_bytes: 2,
         excerpt_limited: Cell::new(false),
-        config_id: stable_id("analysis-config", &config_json),
+        config_id: config_fingerprint(&input.config),
     };
     let has_rust = engine.files.keys().any(|path| {
         path.ends_with(".rs")
@@ -459,8 +468,8 @@ fn analyze_inner_with_targets(
     if external.is_none() {
         let node = GraphNode {
             id: stable_id("project-node", &engine.graph.project.id),
-            name: engine.graph.project.name.clone(),
-            qualified_name: engine.graph.project.name.clone(),
+            name: engine.workspace_name.clone(),
+            qualified_name: engine.workspace_name.clone(),
             kind: "project".into(),
             summary: "已提供源码的静态结构；语法关系尚未经类型或运行时解析".into(),
             ..Default::default()
@@ -669,6 +678,8 @@ pub(super) fn package_node_id(package_id: &str) -> String {
 
 pub(super) struct Engine<'a> {
     input: &'a ProjectInput,
+    // Stable workspace identity; graph.project.name may display a supplied Cargo package name.
+    workspace_name: String,
     external: Option<PackageIdentity>,
     cargo_graph: CargoGraphMode,
     batch_targets: Option<BTreeSet<String>>,

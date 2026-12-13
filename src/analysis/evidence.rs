@@ -4,8 +4,8 @@ use super::*;
 pub(super) fn build(mut engine: Engine<'_>, catalog: cargo::Catalog) -> Result<Graph, String> {
     engine.add_node(GraphNode {
         id: stable_id("project-node", &engine.graph.project.id),
-        name: engine.graph.project.name.clone(),
-        qualified_name: engine.graph.project.name.clone(),
+        name: engine.workspace_name.clone(),
+        qualified_name: engine.workspace_name.clone(),
         kind: "project".into(),
         summary: "有限代表源码的原文证据；未进行符号与调用关系分析".into(),
         ..Default::default()
