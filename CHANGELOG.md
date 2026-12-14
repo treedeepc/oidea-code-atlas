@@ -18,7 +18,7 @@
 - Fixed an empty default mode in global configuration on first use. Missing keys and read failures now produce clear messages while preserving valid configuration and drafts for retry.
 - Fixed ordinary AI explanations and requests resumed after authorization being interrupted by the normal invocation budget of approximately 5 seconds while waiting for response headers. Connections now use the public background-task API with a 30-second wait limit, preserving existing streaming, cancellation, and result-saving constraints.
 - AI prompts now follow the actual source languages instead of treating non-Rust projects as Rust. Actual component tests have passed for global configuration readback across processes and for slow Chat / Responses connections, streamed results, disk persistence, and project isolation. Authentication with a real model service still requires a valid key.
-- Expanded recommendation declarations to 123 entries. Complete recommendation matching requires the accompanying OpenIDEA host patch. Objective-C++ currently covers the Objective-C/C subset; see the project's support documentation for other static semantic limitations.
+- Expanded the local recommendation candidate to 123 entries. Full marketplace recommendation matching requires both expanded official registry rules and the accompanying OpenIDEA host patch. As of 2026-12-14, the official registry accepts at most eight exact paths and no glob patterns; Atlas's official entry lists only the Rust markers `Cargo.toml` and `Cargo.lock`. Objective-C++ currently covers the Objective-C/C subset; see the project's support documentation for other static semantic limitations.
 
 ## 0.1.36 — Compatibility with Standalone Window Message Routing Fixes
 

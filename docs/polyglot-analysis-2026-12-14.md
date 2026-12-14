@@ -97,13 +97,15 @@ Tree-sitter 的 ERROR 或 missing 节点都会导致该文件显式记录语法�
 
 ## 插件推荐范围与宿主版本
 
-源码支持、右键入口和市场推荐是三个不同的入口。插件清单 `plugin.toml` 没有 `suggest` 或 `recommendations` 顶级字段；市场推荐由 `marketplace/treedeep.atlas.toml` 的 `suggest` 列表提供，`activation = ["on-view:atlas"]` 仍表示按需激活。
+源码支持、右键入口和市场推荐是三个不同的入口。插件清单 `plugin.toml` 没有 `suggest` 或 `recommendations` 顶级字段；`marketplace/treedeep.atlas.toml` 的 `suggest` 列表是本地推荐候选，正式市场推荐取自官方 registry 已接受的条目。`activation = ["on-view:atlas"]` 仍表示按需激活。
 
-推荐列表现有 **123 项**。原先八个匹配项保持原顺序：`Cargo.toml`、`Cargo.lock`、`package.json`、`tsconfig.json`、`jsconfig.json`、`index.html`、`style.css`、`styles.css`。追加内容覆盖受支持的项目清单、源码扩展名以及 Jenkinsfile / Rakefile 根路径。
+本地候选列表现有 **123 项**。前八个匹配项保持原顺序：`Cargo.toml`、`Cargo.lock`、`package.json`、`tsconfig.json`、`jsconfig.json`、`index.html`、`style.css`、`styles.css`。追加内容覆盖受支持的项目清单、源码扩展名以及 Jenkinsfile / Rakefile 根路径。
 
-扩展推荐需要配套的宿主匹配协议：最多 128 项，支持精确项目相对路径和 `**/*.ext` 形式的简单扩展名条件。扩展名条件查询宿主已有文件索引，不新增任意递归 glob 扫描；`.c++`、`.h++` 与大写 C / H 后缀可被接受，宿主索引按不区分大小写统计扩展名。Jenkinsfile / Rakefile 保持精确根路径，不使用未定义的 `**/文件名` 模式。
+扩展推荐的宿主侧需要配套匹配协议：最多 128 项，支持精确项目相对路径和 `**/*.ext` 形式的简单扩展名条件。扩展名条件查询宿主已有文件索引，不新增任意递归 glob 扫描；`.c++`、`.h++` 与大写 C / H 后缀可被接受，宿主索引按不区分大小写统计扩展名。Jenkinsfile / Rakefile 保持精确根路径，不使用未定义的 `**/文件名` 模式。
 
-旧宿主只接受最多八个精确路径，因此继续保留原推荐行为。Atlas 已具备新语言分析能力，不表示旧宿主的推荐列表已扩大；需要更新配套宿主后才能按新增标记推荐插件。此处不修改历史发行版本、下载地址或 SHA，也不表示已发布到市场。
+完整 123 项市场推荐需要官方 registry 扩展规则与宿主补丁共同支持。截至 2026-12-14，[官方校验规则](https://github.com/l0ng-ai/openidea-plugins/blob/7a33267a3af2d054acabc2097097e15cdd378173/scripts/registry.py)仍限制 `MAX_SUGGEST = 8`，只允许精确项目相对路径，禁止 glob；[Atlas 官方条目](https://github.com/l0ng-ai/openidea-plugins/blob/7a33267a3af2d054acabc2097097e15cdd378173/plugins/treedeep.atlas.toml)实际只有 `Cargo.toml`、`Cargo.lock` 两个 Rust 标记。仅更新宿主不会扩展这份官方列表。registry 协议需要官方维护者单独支持，本轮版本追加应保留已接受的推荐列表，不修改官方策略或绕过 base 分支 CI 校验。
+
+旧宿主最多保留前八个有效精确路径，不支持新增扩展名条件。Atlas 已具备新语言分析能力，不表示市场推荐已扩大；本地候选和宿主提交也不代表官方索引或用户已安装的宿主已经更新。此处不修改历史发行版本、下载地址或 SHA，也不表示已发布到市场。
 
 ## 回归入口
 
@@ -129,13 +131,13 @@ Tree-sitter 的 ERROR 或 missing 节点都会导致该文件显式记录语法�
 | 最大连续 fuel 消耗 | 150,883,664 |
 | 单个线性内存峰值 | 40,960,000 字节（39.06 MiB） |
 | 菜单 / 语言 / 推荐契约测试 | 对应两组 Bun 测试通过；`.c++` / `.h++` 的 when 比较值使用引号，符合宿主词法 |
-| 最终推荐记录 | 123 项：47 个精确项目标记、76 个扩展名条件；旧 8 项仍排在最前 |
+| 本地推荐候选 | 123 项：47 个精确项目标记、76 个扩展名条件；前 8 项精确路径保持原顺序，未表示官方 registry 已接受 |
 
 本轮 `cargo test --all-targets --locked --offline --no-fail-fast` 退出码 0，57 个测试目标汇总 **752 通过、0 失败、2 默认忽略**。两个忽略项为需要显式指定真实用户项目的检查，以及需要手动参数的性能诊断。最后的 Odin 重名调用回归 9 / 9、Xcode 等按需桥接 9 / 9 和清单回归 15 / 15 另行通过。
 
 前端 Bun 单元测试 **274 / 274** 通过。Chromium 对最终自包含页面的全局模型保存检查 **35 / 35** 通过；相关项目预算 **44 / 44**、总览配置 **17 / 17** 和 AI 范围 **16 / 16** 通过，没有未捕获 JavaScript 错误。这些页面测试使用合成密钥和内存宿主；没有使用真实密钥或调用外部模型。
 
-配套宿主推荐修改的前端定向测试 **43 / 43**、类型检查及新增 Rust 纯筛选模块 **4 / 4** 通过；Atlas 当前 **123 / 123** 推荐标记通过两端实际契约校验。宿主的桌面端操作与整套构建仍应在发行集成时验证。
+配套宿主推荐修改的前端定向测试 **43 / 43**、类型检查及新增 Rust 纯筛选模块 **4 / 4** 通过；Atlas 本地候选的 **123 / 123** 推荐标记通过两端实际契约校验。这些检查覆盖本地候选与配套宿主，不代表通过官方 registry 当前的 8 项精确路径规则。宿主的桌面端操作与整套构建仍应在发行集成时验证。
 
 宿主现有门禁来自 `crates/ide-host/src/plugins/market.rs`、`crates/ide-extension/src/package.rs`、`crates/ide-extension/src/point.rs` 及 `crates/ide-plugin/src/types.rs`：市场下载上限 256 MiB，解包总量上限 512 MiB / 10,000 文件，普通调用 5,000,000,000 fuel / 5 秒，后台调用 60 秒，线性内存上限 256 MiB。task 检查点使用 60,000,000,000 的连续 fuel 预算。
 

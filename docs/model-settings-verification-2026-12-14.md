@@ -128,13 +128,15 @@
 
 本轮再次运行菜单 / 语言 / 推荐契约测试：26 项通过，709 条断言。既有十五语言 Wasm fixture 已核对组件哈希和运行证据，15 / 15 文件完成，归档错误 0。未改变分析器所声明的静态语义边界。
 
-Atlas 推荐列表为 123 项，旧 8 项保持在前。配套宿主修改已本地提交：
+Atlas 本地推荐候选为 123 项，前 8 项精确路径保持原顺序；这不是官方市场当前接受的列表。配套宿主修改已本地提交：
 
 `7d6f76327a565a09f77615e97d056551b0d82c45 feat(plugins): 扩展多语言项目推荐匹配范围`
 
 宿主前端定向测试本次 41 / 41 通过，既有 Rust 筛选模块 4 / 4、123 项两端契约校验通过。`cargo clippy -p ide-host -p ide-extension --all-targets --locked --offline -- -D warnings` 完成，耗时 8 分 53 秒。
 
-推荐扩大需包含此宿主补丁的版本。旧宿主继续只处理前 8 项精确路径；本次本地提交不代表用户正在运行的宿主已经更新。
+完整 123 项市场推荐需要官方 registry 扩展规则与包含此补丁的宿主共同支持。截至 2026-12-14，[官方校验规则](https://github.com/l0ng-ai/openidea-plugins/blob/7a33267a3af2d054acabc2097097e15cdd378173/scripts/registry.py)仍只接受最多 8 个精确项目相对路径，禁止 glob；[Atlas 官方条目](https://github.com/l0ng-ai/openidea-plugins/blob/7a33267a3af2d054acabc2097097e15cdd378173/plugins/treedeep.atlas.toml)实际仅有 `Cargo.toml`、`Cargo.lock` 两个 Rust 标记。本轮版本追加应保留这两项，扩展协议需官方维护者单独支持，不修改官方策略或绕过 base 分支 CI 校验。
+
+旧宿主最多保留前 8 个有效精确路径，不支持新增扩展名条件。上述 123 项本地契约校验不等于官方 registry 已接受，单独更新宿主也不会扩大官方条目；本次本地提交不代表用户正在运行的宿主已经更新。
 
 ## 真实环境边界
 
