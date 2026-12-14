@@ -50,6 +50,12 @@ pub(super) fn set(config: &AiConfig) -> Result<()> {
         ));
     }
     host::storage::set(KEY, &raw)?;
+    if host::storage::get(KEY)?.as_deref() != Some(raw.as_str()) {
+        return Err(BridgeError::new(
+            "GLOBAL_MODEL_CONFIG",
+            "写入后未能核对全局模型配置",
+        ));
+    }
     Ok(())
 }
 

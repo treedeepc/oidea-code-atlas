@@ -161,6 +161,14 @@ impl AtlasBridge {
             return Err(self.settings_failure(session, "CONFIG_SAVED_SECRET_FAILED",
                 format!("公开配置已保存，但密钥未保存：{reason}。输入已保留，再次点击保存配置即可重试；已保存密钥未被清除。"), false));
         }
+        if secret.is_some() && !host::secret_is_set(ai::SECRET_NAME) {
+            return Err(self.settings_failure(
+                session,
+                "CONFIG_SECRET_UNCONFIRMED",
+                "公开配置已保存，但宿主未确认密钥可用。输入已保留，请检查密钥服务后重试。".into(),
+                false,
+            ));
+        }
         if session.settings_refresh_pending
             && let Err(error) = self.refresh(session, project)
         {

@@ -4251,6 +4251,8 @@ fn runtime_view_payload(state: &Value, client: &str, sequence: u64, selected: &s
         "runtimeClientId":client,"viewSequence":sequence,"view":view,"viewDirty":true,
         "ui":{"selectedEdgeId":state["graph"]["edges"][0]["id"],"highlightEdgeKind":"calls",
             "inspector":"analysis","inspectorOpen":true,"canvasMaximized":false,
+            "listOverride":false,"navigationCollapsed":["dependencies"],
+            "readingId":"record-1","activeNoteId":"note-1",
             "graphSelection":[node(state,selected)["id"]]}
     })
 }

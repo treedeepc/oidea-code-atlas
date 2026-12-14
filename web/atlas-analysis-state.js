@@ -1,3 +1,19 @@
+// pendingSource 表示当前图没有加载详情。只对同一归档的完整递归任务标记覆盖。
+export function archivedDirectory(task, archive) {
+  const result = task?.result, path = task?.scope?.path;
+  if (!archive || !task?.id || task.id !== archive.taskId || task.mode !== "scope" ||
+      task.scope?.kind !== "directory" || task.status !== "completed" || typeof path !== "string" ||
+      archive.discoveryLimited || !(result?.total > 0) || result.unread !== 0 ||
+      result.completed !== result.total || result.retainedFiles !== result.total ||
+      archive.completed !== result.total || archive.total !== result.total || archive.retainedFiles !== result.total)
+    return null;
+  const root = path.replace(/\/+$/, "");
+  return node => {
+    const target = node?.pendingSource?.path;
+    return !node?.external && typeof target === "string" && (!root || target === root || target.startsWith(root + "/"));
+  };
+}
+
 // 内部单批工作窗口与用户配置的累计归档容量是两种边界。
 export function analysisWorkingSetNotice(state) {
   const task = state?.analysisTask;

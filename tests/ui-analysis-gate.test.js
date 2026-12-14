@@ -1,6 +1,29 @@
 import { describe, expect, test } from "bun:test";
 import { RequestGate, boundPayload } from "../web/atlas-core.js";
+import { archivedDirectory } from "../web/atlas-analysis-state.js";
+import { analysisBudgetNotice } from "../web/atlas-budgets.js";
 import { makeFixture } from "./ui-fixture.js";
+
+test("目录递归归档在单批关系受限时仍显示覆盖，拒绝未完成、同名前缀及旧任务", () => {
+  const state = makeFixture();
+  const task = state.analysisTask = { id: "dir", status: "completed", mode: "scope",
+    scope: { kind: "directory", path: "backend/src" }, result: { completed: 4, retainedFiles: 4, total: 4, unread: 0 } };
+  const archive = state.analysisArchive = { taskId: "dir", projectId: state.projectId, projectRoot: state.projectRoot,
+    workingSnapshotId: state.graph.snapshotId, snapshotId: "stored", runId: "run", generation: 1,
+    completed: 4, total: 4, retainedFiles: 4, limits: { maxEdgeBytes: 100000000 }, errorCount: 1 };
+  state.analysisMode = "scope";
+  state.graph.coverage.limitations = ["graph-byte-limit: maxEdgeBytes=4194304; observed>=5349271; budget exceeded (bytes)"];
+  expect(analysisBudgetNotice(state).workingWindow).toBe(true);
+  const match = archivedDirectory(task, archive);
+  for (const path of ["backend/src", "backend/src/tests", "backend/src/modules/mod.rs"])
+    expect(match({ pendingSource: { path } })).toBe(true);
+  expect(match({ pendingSource: { path: "backend/src2" } })).toBe(false);
+  expect(archivedDirectory(task, { ...archive, taskId: "other" })).toBeNull();
+  expect(archivedDirectory(task, { ...archive, discoveryLimited: true })).toBeNull();
+  expect(archivedDirectory({ ...task, status: "cancelled" }, archive)).toBeNull();
+  task.scope.kind = "layer";
+  expect(archivedDirectory(task, archive)).toBeNull();
+});
 
 describe("按需与全量请求门禁", () => {
   test("手动全量和按需范围参与同一快照请求顺序", () => {

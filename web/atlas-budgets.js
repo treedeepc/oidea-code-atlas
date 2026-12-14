@@ -206,7 +206,8 @@ export function analysisBudgetNotice(state) {
   // 全项目工作图只是归档的阅读窗口。表格使用同一任务的累计读数；
   // 窗口触限仍单独保留在 entries，不能拿累计用量去比较单批上限。
   const cumulativeArchive = archive?.taskId === task?.id &&
-    (taskStopped || state?.analysisMode === "full" && task?.mode === "full") ? archive : null;
+    (taskStopped || state?.analysisMode === "full" && task?.mode === "full" ||
+      task?.mode === "scope" && task.status === "completed" && !archive?.loadedForReading) ? archive : null;
   const archivedWindow = Boolean(cumulativeArchive && !scopeStopped && !fullStopped && !archiveStopped);
   const unknownEntries = taskStopped ? taskLimits.filter(entry => entry && typeof entry.code === "string" && !FIELDS.has(entry.code)) : [];
   const scopeDetails = taskStopped ? { entries: structuredBudgetEntries(taskLimits), structured: true,
@@ -415,7 +416,9 @@ export function installAnalysisBudgetUI({ root = document, onAdjust = () => {}, 
         const limits = currentNotice.entries.slice(0, 2).map(entry =>
           FIELDS.get(entry.code).label + "上限 " + formatAnalysisBudgetValue(entry.code, entry.limit)).join("、");
         const evidence = limits ? "（" + limits + (currentNotice.entries.length > 2 ? "等" : "") + "）" : "";
-        message.textContent = currentNotice.scopeStopped ?
+        message.textContent = currentNotice.workingWindow && !currentNotice.taskStopped ?
+          "本批工作窗口达到上限" + evidence + "。归档文件数见地图，部分关系可能不完整。" :
+          currentNotice.scopeStopped ?
           "目录分析因预算停止" + evidence + "。被拒批次未纳入，已保留结果仍可阅读。" : currentNotice.failed ?
           "按需范围分析未完成" + evidence + "。" + (currentNotice.hasGraph ? "已有地图仍可阅读，" : "") + "请查看限制详情。" :
           lastState?.status === "loading" || lastState?.analysisProgress ?

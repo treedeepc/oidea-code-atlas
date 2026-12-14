@@ -21,7 +21,42 @@ export async function verifyAiScope(page, check, screenshots) {
   await page.locator('[data-inspector="analysis"]').click();
   check(await page.locator("#ai-send").isEnabled(), "无源码锚点的真实目录可发起AI解读");
   await page.evaluate(() => {
+    const m = window.__ATLAS_TEST__;
+    m.state.capabilities.apiSecretSet = false;
+    Object.assign(m.state.workspace.config.ai, { mode: "compatible-api", model: "fixture", endpoint: "https://model.example/v1" });
+    m.pushState();
+  });
+  await page.locator("#ai-send").click();
+  check(await page.locator("#settings-dialog").isVisible() &&
+    (await page.locator("#api-secret-status").textContent()).includes("尚未保存") &&
+    !await page.evaluate(() => window.__ATLAS_TEST__.messages.some(m => m.type === "ai-request")),
+    "未保存密钥时明确引导设置，未发模型请求");
+  await page.locator("#settings-dialog [data-close-dialog]").click();
+  await page.evaluate(() => {
+    const m = window.__ATLAS_TEST__, original = window.openidea.postMessage;
+    m.state.capabilities.apiSecretSet = true;
+    m.pushState();
+    window.openidea.postMessage = raw => {
+      const message = JSON.parse(raw);
+      if (message.type !== "ai-request") return original.call(window.openidea, raw);
+      m.heldAi = message;
+      window.openidea.postMessage = original;
+    };
+  });
+  await page.locator("#ai-send").click();
+  check(await page.locator("#ai-send").isDisabled() &&
+    (await page.locator("#ai-feedback").textContent()).includes("等待宿主"), "请求延迟时立即显示等待状态");
+  await page.evaluate(() => {
+    const m = window.__ATLAS_TEST__;
+    m.emit({ requestId: m.heldAi.requestId, type: "ai-request", ok: false,
+      error: { code: "AI_HTTP", message: "模型服务返回 HTTP 401" } });
+  });
+  check(await page.locator("#ai-send").isEnabled() &&
+    (await page.locator("#ai-feedback").textContent()).includes("HTTP 401"), "请求失败后面板保留错误且可重试");
+  await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, original = window.openidea.postMessage.bind(window.openidea);
+    memory.state.workspace.config.ai.mode = "host-agent";
+    memory.pushState();
     window.openidea.postMessage = raw => {
       const message = JSON.parse(raw);
       if (message.type !== "ai-request") return original(raw);
@@ -91,4 +126,24 @@ export async function verifyAiScope(page, check, screenshots) {
   });
   check(await page.locator("#ai-send").isDisabled(), "目录能力不会绕过已经生效的关闭AI设置");
   await page.screenshot({ path: screenshots + "/ai-scope.png", fullPage: true });
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, s = memory.state;
+    s.analysisMode = "scope";
+    s.analysisTask = { id: "recursive", mode: "scope", status: "completed",
+      scope: { kind: "directory", path: "src", label: "src" },
+      result: { completed: 20, total: 20, attempted: 20, unread: 0, retainedFiles: 20 } };
+    s.analysisArchive = { taskId: "recursive", runId: "recursive", status: "completed",
+      projectId: s.projectId, projectRoot: s.projectRoot, snapshotId: "archive-1", generation: 1,
+      workingSnapshotId: s.graph.snapshotId, completed: 20, total: 20, retainedFiles: 20, errorCount: 2,
+      usage: { maxFiles: 20 }, limits: { maxEdgeBytes: 100000000 } };
+    s.graph.coverage.limitations = ["graph-byte-limit: maxEdgeBytes=4194304; observed>=5349271; budget exceeded (bytes)"];
+    memory.pushState();
+  });
+  await page.locator('[data-inspector="source"]').click();
+  const coverage = await page.evaluate(() => ["graph-nodes", "connection-status", "graph-archive-summary", "graph-info", "source-notice"]
+    .map(id => document.getElementById(id).textContent));
+  check(coverage[0].includes("已归档") && coverage[1].includes("20 / 20") &&
+    coverage[2].includes("2 条诊断") && coverage[3].includes("本批工作窗口受限") &&
+    coverage[4].includes("归档范围"),
+    "递归目录归档后子目录、源码提示、关系预算和诊断分别反映真实状态");
 }

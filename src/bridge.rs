@@ -542,6 +542,8 @@ impl AtlasBridge {
                 "hostAgentResultFile":true,"hostAgentResultImport":true,"compatibleApi":true,
                 "semantic":true,"externalSources":true,"cargoMetadata":true,"streaming":true,"cancel":true,
                 "runtimeViewCheckpoint":true,
+                "apiSecretSet":self.grants.iter().any(|grant| grant == "secrets")
+                    .then(|| host::secret_is_set(ai::SECRET_NAME)),
                 "windowModeRequests":true,"windowModes":["window","float","dockPinned"],
                 "windowModeStatus":"host-command-required",
                 "backend":session.workspace.config.ai.mode,"granted":self.grants

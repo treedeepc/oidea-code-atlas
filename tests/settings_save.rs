@@ -82,6 +82,7 @@ fn payload(state: &Value, config: Value, secret: Option<&str>) -> Value {
 #[test]
 fn one_submit_saves_public_fields_and_secret_without_disclosing_it() {
     let (host, mut plugin, state) = fixture(CAPS);
+    assert_eq!(state["capabilities"]["apiSecretSet"], false);
     let fake = "fixture-only-sensitive-value";
     let saved = reply(
         &mut plugin,
@@ -96,6 +97,12 @@ fn one_submit_saves_public_fields_and_secret_without_disclosing_it() {
         "compatible-api"
     );
     assert!(host::secret_is_set(SECRET));
+    let reopened = ready(&mut plugin, &host);
+    assert_eq!(reopened["capabilities"]["apiSecretSet"], true);
+    assert_eq!(
+        reopened["workspace"]["config"]["ai"],
+        saved["data"]["workspace"]["config"]["ai"]
+    );
     assert_eq!(host.fetches(), 0);
     assert!(host.requests().is_empty());
     assert!(host.storage().values().all(|value| !value.contains(fake)));

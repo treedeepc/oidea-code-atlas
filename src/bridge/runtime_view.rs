@@ -12,6 +12,10 @@ pub(super) struct UiState {
     pub inspector_open: bool,
     pub canvas_maximized: bool,
     pub graph_selection: Vec<String>,
+    pub list_override: Option<bool>,
+    pub navigation_collapsed: Vec<String>,
+    pub reading_id: Option<String>,
+    pub active_note_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,6 +148,10 @@ impl Cache {
         validate_view(&view)?;
         let ui: UiState = decode(payload.get("ui").cloned().unwrap_or_else(|| json!({})))?;
         if !["", "source", "analysis", "notes"].contains(&ui.inspector.as_str())
+            || ui.navigation_collapsed.len() > 32
+            || !ui.navigation_collapsed.iter().all(|id| valid_id(id))
+            || ui.reading_id.as_ref().is_some_and(|id| !valid_id(id))
+            || ui.active_note_id.as_ref().is_some_and(|id| !valid_id(id))
             || ui.graph_selection.len() > 6000
             || !ui.graph_selection.iter().all(|id| valid_id(id))
             || ui.selected_edge_id.as_ref().is_some_and(|id| !valid_id(id))
