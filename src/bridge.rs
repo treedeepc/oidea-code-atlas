@@ -58,6 +58,8 @@ pub struct BridgeError {
     pub budget_exceeded: Vec<BudgetExceeded>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings_update: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_ai_update: Option<Value>,
 }
 type Result<T> = std::result::Result<T, BridgeError>;
 
@@ -70,6 +72,7 @@ impl BridgeError {
             message,
             budget_exceeded,
             settings_update: None,
+            global_ai_update: None,
         }
     }
 }
@@ -272,19 +275,26 @@ pub struct AtlasBridge {
 impl AtlasBridge {
     pub fn activate(&mut self, context: &Context) -> std::result::Result<(), Error> {
         self.grants = context.capabilities.clone();
-        host::subscribe_paths_with_options(
-            "files-changed",
-            &openidea_plugin::SubscriptionOptions {
-                globs: language::ANALYSIS_GLOBS
-                    .iter()
-                    .map(|glob| (*glob).into())
-                    .collect(),
-                debounce_ms: Some(500),
-            },
-        )?;
-        host::subscribe_paths("document-changed", language::ANALYSIS_GLOBS)?;
-        for kind in [EventKind::FileSaved, EventKind::ProjectClosed] {
-            host::subscribe(kind)?;
+        let granted = |capability: &str| self.grants.iter().any(|grant| grant == capability);
+        // Global settings work without an open project or project/editor/event grants.
+        if !granted("events") {
+            return Ok(());
+        }
+        host::subscribe(EventKind::ProjectClosed)?;
+        if granted("project.read") {
+            // SDK path subscriptions accept at most 64 filters. The event handler
+            // applies language::is_analysis_input and excludes .atlas/build outputs.
+            host::subscribe_paths_with_options(
+                "files-changed",
+                &openidea_plugin::SubscriptionOptions {
+                    globs: vec!["**/*".into()],
+                    debounce_ms: Some(500),
+                },
+            )?;
+            host::subscribe(EventKind::FileSaved)?;
+            if granted("editor.read") {
+                host::subscribe_paths("document-changed", &["**/*"])?;
+            }
         }
         Ok(())
     }
@@ -652,6 +662,18 @@ impl AtlasBridge {
                 Ok(None) => return Ok(()),
                 Err(error) => return self.post_error(Some(&request_id), "error", &error),
             }
+        }
+        // Model connections belong to plugin storage, independently of any project or graph.
+        if matches!(message.kind.as_str(), "get-ai-config" | "save-ai-config") {
+            let result = if message.kind == "get-ai-config" {
+                self.global_model_settings()
+            } else {
+                self.save_global_model_settings(&message.payload)
+            };
+            return match result {
+                Ok(data) => self.post(Some(&message.request_id), &message.kind, data),
+                Err(error) => self.post_error(Some(&message.request_id), &message.kind, &error),
+            };
         }
         let result = self.with_session(ctx, |this, session, project| {
             if let Err(error) = validate_ui_context(session, &message) {
@@ -3009,7 +3031,7 @@ fn selected_analysis_scope(
     } else {
         return Err(BridgeError::new(
             "INVALID_FILE_SELECTION",
-            "请选择支持的源码、真实目录、Cargo/npm/Maven/Gradle 包清单；不支持符号链接",
+            "请选择支持的源码、真实目录或项目构建清单；不支持符号链接",
         ));
     };
     let label = if directory.is_empty() {
@@ -3127,7 +3149,9 @@ fn excluded(path: &str, config: &AnalysisConfig) -> bool {
             !prefix.is_empty()
                 && (path == prefix
                     || path.starts_with(&format!("{prefix}/"))
-                    || (!prefix.contains('/') && path.split('/').any(|part| part == prefix)))
+                    || (!pattern.ends_with("/**")
+                        && !prefix.contains('/')
+                        && path.split('/').any(|part| part == prefix)))
         })
 }
 
@@ -3381,6 +3405,15 @@ fn collect_project(
             focus.path.clone()
         };
         loop {
+            let named_manifests: Vec<_> = paths
+                .iter()
+                .filter(|path| {
+                    language::is_named_manifest(path)
+                        && path.rsplit_once('/').map_or("", |(parent, _)| parent) == directory
+                })
+                .cloned()
+                .collect();
+            context_paths.extend(named_manifests);
             for name in language::CONTEXT_NAMES {
                 let candidate = if directory.is_empty() {
                     name.to_string()

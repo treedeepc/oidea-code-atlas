@@ -48,8 +48,8 @@ export async function verifyAnalysisBudgets(page, { check, includes, screenshots
   await page.locator("#config-max-node-mib").fill("600");
   await page.locator("#config-max-edge-mib").fill("500");
   const beforeInvalid = await saveCount();
-  await page.locator("#save-config").click();
-  await includes(page, "settings-status", "预算之和不能超过");
+  await page.locator("#save-analysis-config").click();
+  await includes(page, "analysis-settings-status", "预算之和不能超过");
   check(await saveCount() === beforeInvalid && await settings.isVisible(),
     "节点与关系数据预算之和超过图总量时阻止发送保存");
   await page.locator("#restore-analysis-budgets").click();
@@ -57,16 +57,17 @@ export async function verifyAnalysisBudgets(page, { check, includes, screenshots
     "config-max-nodes": "13000", "config-max-edges": "70000", "config-max-node-mib": "6",
     "config-max-edge-mib": "2", "config-max-graph-mib": "10" };
   for (const [id, number] of Object.entries(fields)) await page.locator("#" + id).fill(number);
-  await page.locator("#save-config").click();
-  await settings.waitFor({ state: "hidden" });
+  await page.locator("#save-analysis-config").click();
+  await page.waitForFunction(() => document.getElementById("analysis-settings-status").dataset.state === "success");
+  await settings.locator("[data-close-dialog]").click();
   check(await page.evaluate(() => {
     const config = window.__ATLAS_TEST__.state.workspace.config, a = config.analysis;
     return a.maxFiles === 2100 && a.maxFileBytes === 768 * 1024 && a.maxTotalBytes === 40 * 1048576 &&
       a.maxNodes === 13000 && a.maxEdges === 70000 && a.maxNodeBytes === 6 * 1048576 &&
       a.maxEdgeBytes === 2 * 1048576 && a.maxGraphBytes === 10 * 1048576 &&
       a.features.join() === "keep-feature" && a.exclude.includes("keep-folder") && a.target === "keep-target" &&
-      a.useCargoMetadata && config.ai.providerId === "keep-provider";
-  }), "八项预算按字节与整数正确保存，保留features/exclude/target和模型设置");
+      a.useCargoMetadata && config.ai.providerId !== "keep-provider";
+  }), "八项预算按字节与整数正确保存，保留features/exclude/target，不提交尚未保存的模型草稿");
   check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message =>
     ["refresh", "analyze-project", "analyze-scope", "ai-request", "overview-request"].includes(message.type))),
     "保存预算只提交save-config更新目录，不隐式启动全量、按需解析或模型请求");
@@ -101,10 +102,10 @@ export async function verifyAnalysisBudgets(page, { check, includes, screenshots
     const dialog = document.getElementById("settings-dialog").getBoundingClientRect();
     const body = document.getElementById("settings-body").getBoundingClientRect();
     const last = document.getElementById("config-max-graph-mib").getBoundingClientRect();
-    const save = document.getElementById("save-config"), box = save.getBoundingClientRect();
-    return last.top >= body.top && last.bottom <= body.bottom && box.top >= body.bottom &&
+    const save = document.getElementById("save-analysis-config"), box = save.getBoundingClientRect();
+    return last.top >= body.top && last.bottom <= body.bottom && box.top >= body.top &&
       box.bottom <= dialog.bottom && document.activeElement === save;
-  }), "下部预算字段可滚入视区，Tab可达固定保存按钮，隐藏滚动条没有截断表单");
+  }), "下部预算字段可滚入视区，Tab可达分析保存按钮，隐藏滚动条没有截断表单");
   await page.screenshot({ path: screenshots + "/analysis-budget-settings-narrow.png", fullPage: false });
   await page.setViewportSize({ width: 1360, height: 900 });
   await page.locator("#settings-dialog [data-close-dialog]").click();
@@ -200,7 +201,8 @@ export async function verifyAnalysisBudgets(page, { check, includes, screenshots
     s.status = "ready";
     window.__ATLAS_TEST__.pushState();
   });
-  check(await dialog.isHidden() && await settings.isHidden(), "切换项目清除旧预算等待提示与旧设置弹窗");
+  check(await dialog.isHidden() && await settings.isVisible(), "切换项目清除旧预算提示，保留全局模型设置弹窗");
+  await settings.locator("[data-close-dialog]").click();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, s = memory.state;
     memory.savedGraph = structuredClone(s.graph);

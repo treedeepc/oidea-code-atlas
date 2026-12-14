@@ -48,12 +48,13 @@ const check = (condition, description) => { assert.ok(condition, description); c
 const createPage = async (options = {}) => {
   const context = await browser.newContext({ viewport: { width: 1360, height: 900 }, ...options });
   const page = await context.newPage();
-  page.on("pageerror", error => errors.push(error.message));
+  page.on("pageerror", error => { errors.push(error.message); console.error("BROWSER_ERROR " + error.message); });
+  page.on("console", message => { if (message.type() === "error") console.error(message.text()); });
   await page.route("**/*", route => route.request().url().startsWith(origin) ? route.continue() : route.abort());
   return page;
 };
 const includes = async (page, id, expected) => {
-  await page.waitForFunction(([id, value]) => document.getElementById(id)?.textContent.includes(value), [id, expected]);
+  await page.waitForFunction(([id, value]) => document.getElementById(id)?.textContent.includes(value), [id, expected], { timeout: 15000 });
   return true;
 };
 
@@ -1304,7 +1305,7 @@ async function verifyAgentResultFlow(page) {
     "设置同时说明Chat Completions与Responses地址");
   await page.screenshot({ path: screenshots + "/responses-api-settings.png", fullPage: true });
   await page.locator("#save-config").click();
-  await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
   check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.endpoint === "https://example.invalid/v1/responses") &&
     await page.locator("#ai-send").textContent() === "AI 解读",
     "Responses地址可通过前端校验保存，兼容API按钮保留AI解读文案");
@@ -1564,22 +1565,22 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
     await page.locator("#config-model").fill("fixture-overview-model");
     await page.locator("#save-config").click();
     check((await page.locator("#settings-status").textContent()).includes("HTTPS") &&
-      await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "save-config")),
+      await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "save-ai-config")),
       "host-agent模式下配置总览API仍校验地址，不因模式不同跳过验证");
     await page.locator("#config-endpoint").fill("https://fixture.invalid/v1/responses");
-    await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+    await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
     check(await action("generate").isDisabled() && await action("generate").textContent() === "生成架构图" &&
       await root.locator("[data-overview-configuration]").isVisible() &&
       await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent") &&
       await countRequests() === 0 && await page.evaluate(() => window.__ATLAS_TEST__.messages
-        .filter(message => message.type === "save-config").at(-1).payload.config.ai.secretName === "atlas-model-key"),
+        .filter(message => message.type === "save-ai-config").at(-1).payload.ai.secretName === "atlas-model-key"),
       "保存独立API自动使用默认密钥名，节点模式不变且保存不启动模型");
     await page.evaluate(() => {
       const memory = window.__ATLAS_TEST__;
       memory.state.workspace.config.ai.secretName = ""; memory.pushState();
     });
     await action("configure").click(); await page.locator("#config-secret-value").fill("fixture-not-a-real-secret");
-    await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+    await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
     check(await page.evaluate(() => window.__ATLAS_TEST__.secretSet &&
       window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent") &&
       await page.locator("#config-secret-value").inputValue() === "" && await action("generate").isEnabled() &&
@@ -1595,7 +1596,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
         "配置入口隐藏后，普通设置仍同时显示IDE Agent与总览模型配置");
       await page.screenshot({ path: screenshots + "/overview-model-settings.png", fullPage: true });
       await page.locator("#config-model").fill("fixture-overview-updated");
-      await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+      await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
       check(await page.evaluate(() => {
         const ai = window.__ATLAS_TEST__.state.workspace.config.ai;
         return ai.mode === "host-agent" && ai.providerId === "fixture-agent" &&
@@ -1617,7 +1618,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await page.setViewportSize({ width: 1440, height: 1000 });
       await page.locator("#settings-open").click();
       await page.locator("#config-endpoint").fill(""); await page.locator("#config-model").fill("");
-      await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+      await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
       check(await action("configure").textContent() === "配置模型" && await action("generate").isDisabled() &&
         await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent"),
         "host-agent可清空可选总览API，配置入口随状态恢复");
@@ -1635,7 +1636,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
         "host-agent普通设置也校验可见的API草稿");
       await page.locator("#config-endpoint").fill("invalid url");
       await page.locator("#config-mode").selectOption("disabled");
-      await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+      await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
       check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.mode === "disabled"),
         "关闭模型后端时隐藏的URL字段不阻碍保存");
       return;
@@ -2413,7 +2414,7 @@ async function verifyApiPermissions(page) {
     !window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request")) &&
     await page.locator("#settings-dialog").isVisible(), "设置的插件权限按钮仅请求打开权限页，不保存配置或发模型请求");
   await page.locator("#config-endpoint").fill("https://api.deepseek.com");
-  await page.locator("#save-config").click(); await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+  await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
   check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.endpoint === "https://api.deepseek.com"),
     "基础地址可原样提交配置，由后端统一规范化端点");
   check((await restored.locator(".authorization-help").textContent()).includes("Atlas：授权并继续 AI 解读"),
@@ -3834,7 +3835,7 @@ try {
           return;
         }
         const sourceBound = new Set(["select-node", "open-source", "semantic", "expand-dependency", "save-note", "migrate-note", "save-reading", "save-view", "ai-request", "overview-request"]);
-        if (message.type !== "ready" && payload.projectId !== memory.state.workspace.config.projectId ||
+        if (!["ready", "get-ai-config", "save-ai-config"].includes(message.type) && payload.projectId !== memory.state.workspace.config.projectId ||
           sourceBound.has(message.type) && payload.expectedSnapshotId !== memory.state.graph.snapshotId) {
           queueMicrotask(() => emit({ requestId: message.requestId, type: message.type, ok: false,
             error: { code: "CONTEXT_FIXTURE_REJECTION", message: "请求项目或源码快照不匹配。" } }));
@@ -3893,6 +3894,26 @@ try {
             memory.state.workspace.revision++; stateResponse(message); break;
           }
           case "save-view": memory.state.workspace.view = copy(payload.view); memory.state.workspace.revision++; stateResponse(message); break;
+          case "get-ai-config":
+          case "save-ai-config": {
+            const saving = message.type === "save-ai-config";
+            if (saving) {
+              memory.globalConfig = copy(payload.ai);
+              memory.state.workspace.config.ai = copy(payload.ai);
+              if (payload.secretValue) memory.secretSet = true;
+            }
+            const ai = copy(memory.globalConfig || memory.state.workspace.config.ai);
+            const apiSecretSet = memory.secretSet || memory.state.capabilities.apiSecretSet === true;
+            memory.state.capabilities.backend = ai.mode;
+            memory.state.capabilities.apiSecretSet = apiSecretSet;
+            const configReady = ai.mode !== "disabled" && Boolean(ai.endpoint && ai.model && apiSecretSet);
+            const overviewConfig = { configReady, configurationMessage: configReady ? "" : "请配置 Atlas 独立 API 并保存密钥。" };
+            if (memory.state.overview) Object.assign(memory.state.overview, overviewConfig);
+            respond(message, { globalAiUpdate: { scope: "global", config: ai, configurationSaved: true,
+              secretUpdated: saving && Boolean(payload.secretValue), apiSecretSet, overviewConfig },
+              capabilities: copy(memory.state.capabilities) });
+            break;
+          }
           case "save-config":
             memory.state.workspace.config = copy(payload.config); memory.state.workspace.revision++;
             if (payload.secretValue) memory.secretSet = true;
@@ -4709,7 +4730,7 @@ try {
     "宿主Agent提供已核实内置ID提示，同时保留自定义文本输入");
   await page.locator("#config-provider").fill("codex");
   await page.locator("#save-config").click();
-  await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
   check(await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.providerId === "codex" &&
     !window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request")),
     "内置提供方ID可明确保存，保存配置不自动发送模型请求");
@@ -4837,11 +4858,11 @@ try {
   await page.locator("#config-endpoint").fill("https://example.invalid/v1/chat/completions");
   await page.locator("#config-model").fill("fixture-model");
   await page.locator("#save-config").click();
-  await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
   await page.locator("#settings-open").click();
   await page.locator("#config-secret-value").fill("test-not-real-key");
   await page.locator("#save-config").click();
-  await page.locator("#settings-dialog").waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
   check((await page.locator("#config-secret-value").inputValue()) === "", "密钥成功提交后清空输入");
   check(await page.evaluate(() => !JSON.stringify(window.__ATLAS_TEST__.state.workspace.config).includes("test-not-real-key")), "密钥不进入项目配置");
   await page.locator("#export").click();

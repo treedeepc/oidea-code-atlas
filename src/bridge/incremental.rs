@@ -533,6 +533,37 @@ fn source_parse_error(message: &str) -> bool {
         "java-config-parse:",
         "kotlin-parse:",
         "groovy-parse:",
+        "python-parse:",
+        "go-parse:",
+        "php-parse:",
+        "csharp-parse:",
+        "native-parse:",
+        "c-parse:",
+        "cpp-parse:",
+        "dart-parse:",
+        "swift-parse:",
+        "elixir-parse:",
+        "haskell-parse:",
+        "scala-parse:",
+        "ruby-parse:",
+        "odin-parse:",
+        "zig-parse:",
+        "objc-parse:",
+        "polyglot-config-parse:",
+        "python-config-parse:",
+        "go-config-parse:",
+        "php-config-parse:",
+        "csharp-config-parse:",
+        "native-config-parse:",
+        "dart-config-parse:",
+        "swift-config-parse:",
+        "elixir-config-parse:",
+        "haskell-config-parse:",
+        "scala-config-parse:",
+        "ruby-config-parse:",
+        "odin-config-parse:",
+        "zig-config-parse:",
+        "objc-config-parse:",
     ]
     .iter()
     .any(|prefix| message.starts_with(prefix))
@@ -1522,6 +1553,22 @@ impl AtlasBridge {
                         || line.starts_with("java-pending-limit:")
                         || line.starts_with("kotlin-pending-limit:")
                         || line.starts_with("groovy-pending-limit:")
+                        || line.starts_with("polyglot-pending-limit:")
+                        || line.starts_with("python-pending-limit:")
+                        || line.starts_with("go-pending-limit:")
+                        || line.starts_with("php-pending-limit:")
+                        || line.starts_with("csharp-pending-limit:")
+                        || line.starts_with("native-pending-limit:")
+                        || line.starts_with("dart-pending-limit:")
+                        || line.starts_with("swift-pending-limit:")
+                        || line.starts_with("elixir-pending-limit:")
+                        || line.starts_with("haskell-pending-limit:")
+                        || line.starts_with("scala-pending-limit:")
+                        || line.starts_with("ruby-pending-limit:")
+                        || line.starts_with("odin-pending-limit:")
+                        || line.starts_with("zig-pending-limit:")
+                        || line.starts_with("objc-pending-limit:")
+                        || line.starts_with("procedural-pending-limit:")
                         || line.starts_with("jvm-pending-limit:")
                 });
             let retained: BTreeSet<_> = part
@@ -2203,6 +2250,22 @@ impl AtlasBridge {
                         || line.starts_with("java-pending-limit:")
                         || line.starts_with("kotlin-pending-limit:")
                         || line.starts_with("groovy-pending-limit:")
+                        || line.starts_with("polyglot-pending-limit:")
+                        || line.starts_with("python-pending-limit:")
+                        || line.starts_with("go-pending-limit:")
+                        || line.starts_with("php-pending-limit:")
+                        || line.starts_with("csharp-pending-limit:")
+                        || line.starts_with("native-pending-limit:")
+                        || line.starts_with("dart-pending-limit:")
+                        || line.starts_with("swift-pending-limit:")
+                        || line.starts_with("elixir-pending-limit:")
+                        || line.starts_with("haskell-pending-limit:")
+                        || line.starts_with("scala-pending-limit:")
+                        || line.starts_with("ruby-pending-limit:")
+                        || line.starts_with("odin-pending-limit:")
+                        || line.starts_with("zig-pending-limit:")
+                        || line.starts_with("objc-pending-limit:")
+                        || line.starts_with("procedural-pending-limit:")
                         || line.starts_with("jvm-pending-limit:")
                 });
             let retained: BTreeSet<_> = part

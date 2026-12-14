@@ -197,7 +197,7 @@ fn scope_inputs(
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
-        if language::is_jvm_path(target) {
+        if language::is_jvm_path(target) || language::is_polyglot_path(target) {
             let required = match demand::required_manifests(project, &config, target) {
                 Ok(required) => required,
                 Err(error) => {

@@ -28,6 +28,19 @@ impl Plugin for Main {
         ctx: &Invocation,
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
+        // Distinct manifest command IDs keep each host menu condition bounded and
+        // avoid menu/command de-duplication; all aliases use existing target validation.
+        let id = match id {
+            "analyze-polyglot-file" | "analyze-native-file" | "analyze-extra-file" => {
+                "analyze-file"
+            }
+            "analyze-python-package"
+            | "analyze-polyglot-package"
+            | "analyze-native-package"
+            | "analyze-extra-package" => "analyze-current",
+            "analyze-polyglot-editor" | "analyze-extra-editor" => "analyze-editor-file",
+            _ => id,
+        };
         self.bridge.command_with_argument(id, ctx, arg)
     }
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {

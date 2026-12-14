@@ -63,6 +63,7 @@ pub(super) fn error(message: String) -> BridgeError {
             message: "归档累计预算已达到上限，本批未提交；此前结果仍可读取。".into(),
             budget_exceeded: serde_json::from_str(raw.trim()).unwrap_or_default(),
             settings_update: None,
+            global_ai_update: None,
         };
     }
     if message.starts_with("WORKING_SET:") {

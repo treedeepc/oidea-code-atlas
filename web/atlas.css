@@ -854,3 +854,17 @@ dialog .field { margin: 15px 0; }
 .canvas-maximized .map-workspace .graph-column:has(.path-panel[open]) .graph-viewport {
   flex: 1 1 auto; height: auto; min-height: 0;
 }
+
+/* Save results stay inside the modal top layer and remain visible until the next edit. */
+#settings-status { flex: 1 1 240px; min-width: 0; line-height: 1.65; overflow-wrap: anywhere; }
+#settings-status[data-state="success"] { color: var(--success, #23834b); font-weight: 600; }
+#settings-status[data-state="success"]::before { content: "✓ "; }
+#settings-status[data-state="error"] { color: var(--danger); font-weight: 500; }
+#settings-status[data-state="saving"] { color: var(--accent, #3478f6); }
+#save-config { flex: 0 0 auto; min-width: 92px; }
+#save-config.settings-saved { background: var(--success, #23834b); border-color: var(--success, #23834b); }
+
+.analysis-settings-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 0; }
+.analysis-settings-actions .help-text { flex: 1 1 230px; margin: 0; }
+#analysis-settings-status[data-state="error"] { color: var(--danger); }
+#analysis-settings-status[data-state="success"] { color: var(--success, #23834b); }

@@ -189,7 +189,7 @@ fn discovery_lists_java_without_parsing_or_admitting_generated_sources() {
         ("target/generated-sources/Generated.java", "excluded"),
         (".gradle/cache/Generated.java", "excluded"),
         ("build/generated/Generated.java", "excluded"),
-        ("src/main/kotlin/Other.py", "unsupported"),
+        ("src/main/kotlin/Other.unsupported", "unsupported"),
     ]);
     assert!(!file_id(&state, path).is_empty());
     let nodes = state["graph"]["nodes"].as_array().unwrap();
@@ -199,7 +199,7 @@ fn discovery_lists_java_without_parsing_or_admitting_generated_sources() {
         "target/generated-sources",
         ".gradle/cache",
         "build/generated",
-        "Other.py",
+        "Other.unsupported",
     ] {
         assert!(
             !state.to_string().contains(excluded),

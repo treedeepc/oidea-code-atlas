@@ -2,7 +2,7 @@ id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
 version = "0.1.36"
-description = "Rust、Java、Kotlin、Groovy 与前端多语言源码阅读工作区：JS/TS、React/Vue、HTML/CSS，支持代码地图、阅读向导、笔记与 AI 协作。"
+description = "Rust、JVM、Python、Go、PHP、C#、C/C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 与前端源码阅读工作区，支持代码地图、阅读向导、笔记与 AI 协作。"
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"
@@ -108,6 +108,150 @@ menu = "editorTab.context"
 command = "analyze-jvm-file"
 when = "resourceSelectionCount==1&&!resourceIsDir&&resourceFilename!=build.gradle.kts&&resourceFilename!=settings.gradle.kts&&resourceFilename!=build.gradle&&resourceFilename!=settings.gradle&&(resourceExtname==.java||resourceExtname==.kt||resourceExtname==.kts||resourceExtname==.groovy||resourceExtname==.gvy||resourceExtname==.gy||resourceExtname==.gsh||resourceExtname==.gradle||resourceFilename==Jenkinsfile)"
 
+# Python、Go、PHP 与 C# 源码：每条 when 保持在宿主 512 字节上限内。
+[[contributes.commands]]
+id = "analyze-polyglot-file"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# C / C++ / Objective-C 源码及头文件：每条 when 保持在宿主 512 字节上限内。
+[[contributes.commands]]
+id = "analyze-native-file"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# Python 项目清单：每条 when 保持在宿主 512 字节上限内。
+[[contributes.commands]]
+id = "analyze-python-package"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# Go、PHP 与 C# 项目清单：每条 when 保持在宿主 512 字节上限内。
+[[contributes.commands]]
+id = "analyze-polyglot-package"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# C / C++ / Objective-C 项目清单：每条 when 保持在宿主 512 字节上限内。
+[[contributes.commands]]
+id = "analyze-native-package"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# 新增语言的编辑器正文：每条 when 保持在宿主 512 字节上限内。
+[[contributes.commands]]
+id = "analyze-polyglot-editor"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-polyglot-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.py||resourceExtname==.pyi||resourceExtname==.pyw||resourceExtname==.go||resourceExtname==.php||resourceExtname==.phtml||resourceExtname==.php3||resourceExtname==.php4||resourceExtname==.php5||resourceExtname==.php7||resourceExtname==.php8||resourceExtname==.cs||resourceExtname==.csx)"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-native-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.c||resourceExtname==.h||resourceExtname==.C||resourceExtname==.cc||resourceExtname==.cpp||resourceExtname==.cxx||resourceExtname=='.c++'||resourceExtname==.cp||resourceExtname==.hh||resourceExtname==.hpp||resourceExtname==.hxx||resourceExtname=='.h++'||resourceExtname==.H||resourceExtname==.inl||resourceExtname==.ipp||resourceExtname==.tpp||resourceExtname==.m||resourceExtname==.mm)"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-python-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==pyproject.toml||resourceFilename==setup.cfg||resourceFilename==requirements.txt||resourceFilename==Pipfile)"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-polyglot-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==go.mod||resourceFilename==composer.json||resourceExtname==.csproj)"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-native-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==CMakeLists.txt||resourceFilename==meson.build||resourceFilename==Makefile||resourceFilename==makefile||resourceFilename==vcpkg.json||resourceFilename==conanfile.txt||resourceExtname==.vcxproj||resourceFilename==Podfile||resourceFilename==project.pbxproj||resourceExtname==.podspec)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-polyglot-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.py||resourceExtname==.pyi||resourceExtname==.pyw||resourceExtname==.go||resourceExtname==.php||resourceExtname==.phtml||resourceExtname==.php3||resourceExtname==.php4||resourceExtname==.php5||resourceExtname==.php7||resourceExtname==.php8||resourceExtname==.cs||resourceExtname==.csx)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-native-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.c||resourceExtname==.h||resourceExtname==.C||resourceExtname==.cc||resourceExtname==.cpp||resourceExtname==.cxx||resourceExtname=='.c++'||resourceExtname==.cp||resourceExtname==.hh||resourceExtname==.hpp||resourceExtname==.hxx||resourceExtname=='.h++'||resourceExtname==.H||resourceExtname==.inl||resourceExtname==.ipp||resourceExtname==.tpp||resourceExtname==.m||resourceExtname==.mm)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-python-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==pyproject.toml||resourceFilename==setup.cfg||resourceFilename==requirements.txt||resourceFilename==Pipfile)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-polyglot-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==go.mod||resourceFilename==composer.json||resourceExtname==.csproj)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-native-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==CMakeLists.txt||resourceFilename==meson.build||resourceFilename==Makefile||resourceFilename==makefile||resourceFilename==vcpkg.json||resourceFilename==conanfile.txt||resourceExtname==.vcxproj||resourceFilename==Podfile||resourceFilename==project.pbxproj||resourceExtname==.podspec)"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "analyze-polyglot-editor"
+when = "editorLangId==python||editorLangId==go||editorLangId==php||editorLangId==csharp||editorLangId==c||editorLangId==cpp"
+
+
+# Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 源码；独立命令保持宿主菜单键唯一。
+[[contributes.commands]]
+id = "analyze-extra-file"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# 新增语言的项目清单；独立命令保持宿主菜单键唯一。
+[[contributes.commands]]
+id = "analyze-extra-package"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+# 新增语言的编辑器正文；独立命令保持宿主菜单键唯一。
+[[contributes.commands]]
+id = "analyze-extra-editor"
+title = "Atlas：分析当前"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-extra-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&resourceFilename!=Package.swift&&resourceFilename!=mix.exs&&resourceFilename!=build.zig&&(resourceExtname==.dart||resourceExtname==.swift||resourceExtname==.ex||resourceExtname==.exs||resourceExtname==.hs||resourceExtname==.lhs||resourceExtname==.scala||resourceExtname==.sc||resourceExtname==.rb||resourceExtname==.rake||resourceExtname==.gemspec||resourceExtname==.odin||resourceExtname==.zig||resourceFilename==Rakefile)"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "analyze-extra-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==pubspec.yaml||resourceFilename==Package.swift||resourceFilename==mix.exs||resourceFilename==cabal.project||resourceFilename==stack.yaml||resourceFilename==build.sbt||resourceFilename==Gemfile||resourceFilename==build.zig.zon||resourceFilename==build.zig||resourceFilename==ols.json||resourceExtname==.cabal)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-extra-file"
+when = "resourceSelectionCount==1&&!resourceIsDir&&resourceFilename!=Package.swift&&resourceFilename!=mix.exs&&resourceFilename!=build.zig&&(resourceExtname==.dart||resourceExtname==.swift||resourceExtname==.ex||resourceExtname==.exs||resourceExtname==.hs||resourceExtname==.lhs||resourceExtname==.scala||resourceExtname==.sc||resourceExtname==.rb||resourceExtname==.rake||resourceExtname==.gemspec||resourceExtname==.odin||resourceExtname==.zig||resourceFilename==Rakefile)"
+
+[[contributes.menus]]
+menu = "editorTab.context"
+command = "analyze-extra-package"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==pubspec.yaml||resourceFilename==Package.swift||resourceFilename==mix.exs||resourceFilename==cabal.project||resourceFilename==stack.yaml||resourceFilename==build.sbt||resourceFilename==Gemfile||resourceFilename==build.zig.zon||resourceFilename==build.zig||resourceFilename==ols.json||resourceExtname==.cabal)"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "analyze-extra-editor"
+when = "editorLangId==dart||editorLangId==swift||editorLangId==elixir||editorLangId==haskell||editorLangId==scala||editorLangId==ruby||editorLangId==odin||editorLangId==zig||editorLangId==objc||editorLangId==objective-c||editorLangId==objective-cpp"
+
 # 原生通知入口只接收请求 ID；网页消息不能代替用户执行网络授权。
 [[contributes.commands]]
 id = "continue-api-request"
@@ -159,7 +303,7 @@ description = "仅用于用户明确选择的 compatible-api 后端；密钥由�
 
 [[contributes.mcpTools]]
 name = "atlas_query"
-description = "Code Atlas：查询当前项目的有界源码结构图、版本和源码引用，支持 Rust、JS/TS、React/Vue 与 HTML/CSS 等前端源码；不执行代码。"
+description = "Code Atlas：查询当前项目的有界源码结构图、版本和源码引用，支持 Rust、JVM、Python、Go、PHP、C#、C/C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 与前端源码；不执行代码。"
 inputSchema = "src/ai/query.schema.json"
 readOnly = true
 destructive = false

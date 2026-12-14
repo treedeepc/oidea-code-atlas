@@ -121,7 +121,7 @@ fn config_hash(config: &AnalysisConfig) -> String {
     stable_id(
         "demand-config",
         &format!(
-            "multilanguage-inputs-v3-jvm\0{}",
+            "multilanguage-inputs-v4-polyglot\0{}",
             serde_json::to_string(config).unwrap_or_default()
         ),
     )
@@ -653,6 +653,9 @@ pub(super) fn required_manifests(
     if language::is_jvm_path(path) {
         return required_java_manifests(project, config, path);
     }
+    if language::is_polyglot_path(path) {
+        return required_polyglot_manifests(project, config, path);
+    }
     let rust = path.ends_with(".rs");
     let mut directory = parent_path(path);
     let mut manifests = Vec::new();
@@ -737,6 +740,120 @@ fn required_java_manifests(
         format!(
             "目标 {path:?} 的 JVM 模块/构建清单祖先超过规划边界（limit=64，observed>=65）；已提交结果保留"
         ),
+    ))
+}
+
+fn required_polyglot_manifests(
+    project: &Project,
+    config: &AnalysisConfig,
+    path: &str,
+) -> Result<Vec<String>> {
+    let family = if language::is_native_path(path) || language::is_objc_path(path) {
+        "native"
+    } else {
+        language::language_id(path).unwrap_or("")
+    };
+    let mut directory = parent_path(path);
+    let mut manifests = BTreeSet::new();
+    for _ in 0..64 {
+        for name in language::MANIFEST_NAMES.iter().copied().filter(|name| {
+            language::manifest_family(name) == Some(family)
+                && (language::is_package_manifest(name)
+                    || matches!(
+                        *name,
+                        "Directory.Build.props"
+                            | "Directory.Build.targets"
+                            | "Directory.Packages.props"
+                            | "packages.config"
+                            | "go.work"
+                    ))
+        }) {
+            let candidate = if directory.is_empty() {
+                name.into()
+            } else {
+                format!("{directory}/{name}")
+            };
+            if !excluded(&candidate, config) && project.exists(&candidate)? {
+                manifests.insert(candidate);
+            }
+        }
+        let suffixes: &[&str] = match family {
+            "csharp" => &["csproj"],
+            "native" => &["vcxproj", "podspec"],
+            "haskell" => &["cabal"],
+            _ => &[],
+        };
+        for suffix in suffixes {
+            let glob = if directory.is_empty() {
+                format!("*.{suffix}")
+            } else {
+                format!("{directory}/*.{suffix}")
+            };
+            let found = project.find_files(&glob, 65)?;
+            if found.len() >= 65 {
+                return Err(BridgeError::new(
+                    "WORKING_SET_LIMIT",
+                    format!(
+                        "目录 {directory:?} 的项目清单超过 64 份，无法确认唯一包归属；已保留先前结果"
+                    ),
+                ));
+            }
+            let root = project.root()?;
+            for found in found {
+                if let Some(candidate) = relative_path(&root, &found)
+                    && parent_path(&candidate) == directory
+                    && !excluded(&candidate, config)
+                {
+                    manifests.insert(candidate);
+                }
+            }
+        }
+        if family == "native" {
+            // Xcode keeps the manifest inside a bundle beside its source tree.
+            // Admit only bundles immediately within this ancestor, even if a host
+            // implements the glob more broadly than one directory segment.
+            let glob = if directory.is_empty() {
+                "*.xcodeproj/project.pbxproj".into()
+            } else {
+                format!("{directory}/*.xcodeproj/project.pbxproj")
+            };
+            let found = project.find_files(&glob, 65)?;
+            if found.len() >= 65 {
+                return Err(BridgeError::new(
+                    "WORKING_SET_LIMIT",
+                    format!(
+                        "目录 {directory:?} 的 Xcode 项目清单超过 64 份，无法确认唯一包归属；已保留先前结果"
+                    ),
+                ));
+            }
+            let root = project.root()?;
+            for found in found {
+                if let Some(candidate) = relative_path(&root, &found) {
+                    let bundle = parent_path(&candidate);
+                    if candidate.ends_with("/project.pbxproj")
+                        && bundle.ends_with(".xcodeproj")
+                        && parent_path(bundle) == directory
+                        && !excluded(&candidate, config)
+                    {
+                        manifests.insert(candidate);
+                    }
+                }
+            }
+        }
+        if manifests.len() > 128 {
+            return Err(BridgeError::new(
+                "WORKING_SET_LIMIT",
+                "必要构建清单超过 128 份；未猜测包身份，已保留先前结果",
+            ));
+        }
+        if directory.is_empty() {
+            return Ok(manifests.into_iter().collect());
+        }
+        directory = parent_path(directory);
+    }
+    Err(BridgeError::new(
+        "WORKING_SET_LIMIT",
+        format!("目标 {path:?} 的必要构建清单祖先超过 64 层；已保留先前结果"),
     ))
 }
 
@@ -1106,8 +1223,8 @@ pub(super) fn context_paths(
             continue;
         }
         scanned_bytes += text.len();
-        if language::is_jvm_path(&path) {
-            let dependencies = analysis::jvm_dependency_paths(&path, &text, &known);
+        if language::is_jvm_path(&path) || language::is_polyglot_path(&path) {
+            let dependencies = analysis::static_dependency_paths(&path, &text, &known);
             if dependencies.len() >= 128 {
                 collector.notice("dependency-window", &path, 128, dependencies.len() as u64);
             }
@@ -1606,6 +1723,15 @@ impl AtlasBridge {
         let mut manifest_paths = BTreeSet::new();
         for name in language::MANIFEST_NAMES {
             for path in project.find_files(&format!("**/{name}"), 129)? {
+                if let Some(path) = relative_path(&session.root, &path)
+                    && !excluded(&path, &session.workspace.config.analysis)
+                {
+                    manifest_paths.insert(path);
+                }
+            }
+        }
+        for glob in language::NAMED_MANIFEST_GLOBS {
+            for path in project.find_files(glob, 129)? {
                 if let Some(path) = relative_path(&session.root, &path)
                     && !excluded(&path, &session.workspace.config.analysis)
                 {

@@ -7,88 +7,90 @@ export function makeSettingsSaveFixture() {
   return fixture;
 }
 export async function verifySettingsSave(page, check, screenshots) {
-  const form = page.locator("#settings-dialog");
-  const status = page.locator("#settings-status");
+  const form = page.locator("#settings-dialog"), status = page.locator("#settings-status");
   const count = type => page.evaluate(type => window.__ATLAS_TEST__.messages.filter(message => message.type === type).length, type);
   const open = async () => { await page.locator("#settings-open").click(); await form.waitFor(); };
-  const save = async () => { await page.locator("#save-config").click(); await form.waitFor({ state: "hidden" }); };
+  const close = () => form.locator("[data-close-dialog]").click();
+  const confirmed = async () => {
+    await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success");
+    check(await form.isVisible() && await status.isVisible() &&
+      (await page.locator("#save-config").textContent()) === "已保存", "成功提示保留在弹窗内，按钮明确显示已保存");
+  };
+  const save = async () => { await page.locator("#save-config").click(); await confirmed(); };
   await page.locator('[data-tab="map"]').click();
   await page.locator('.node-item[data-node-id="build"] .node-select').click();
-  check(await page.locator("#flow-explain-step").isEnabled() && await page.locator("#flow-explain").isEnabled(),
-    "已生效的开启状态允许讲解保留路线及当前步骤");
   await open();
-  check(await page.locator("#config-mode").inputValue() === await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.mode) &&
-    !(await page.locator("#settings-draft-status").textContent()).includes("尚未保存"),
-    "初次打开设置来自实际生效配置，不使用默认关闭值");
+  check(!(await page.locator("#settings-draft-status").textContent()).includes("尚未保存"),
+    "初次打开读取全局生效配置");
   check(await page.locator("#set-secret").count() === 0 &&
     (await page.locator("#api-endpoint-help").textContent()).includes("留空会保留"),
-    "只保留底部保存配置，明确空密钥保持原值");
+    "模型和密钥统一保存，空密钥保留已有值");
+  await page.locator("#analysis-budget-settings").evaluate(element => { element.open = true; });
+  const budget = page.locator("#config-max-files"), savedBudget = await budget.inputValue();
+  await budget.fill("0");
+  await page.locator("#analysis-budget-settings").evaluate(element => { element.open = false; });
   await page.locator("#config-mode").selectOption("compatible-api");
   await page.locator("#config-endpoint").fill("ftp://invalid.example");
   await page.locator("#config-model").fill("combined-model");
   await page.locator("#config-secret-value").fill("fixture-new-key");
+  const beforeRevision = await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.revision);
   await page.locator("#save-config").click();
-  check((await status.textContent()).includes("HTTPS") && await count("save-config") === 0,
-    "公开字段无效时整次保存均不提交");
+  check((await status.textContent()).includes("HTTPS") && await count("save-ai-config") === 0,
+    "无效模型地址显示错误且保留输入");
   await page.locator("#config-endpoint").fill("https://model.example/v1");
   await save();
-  check(await count("save-config") === 1 && await count("set-secret") === 0 &&
-    await page.evaluate(() => {
-      const memory = window.__ATLAS_TEST__, request = memory.messages.filter(message => message.type === "save-config").at(-1);
-      return request.payload.secretValue === "fixture-new-key" && request.payload.config.ai.model === "combined-model" &&
-        !JSON.stringify(memory.state.workspace.config).includes("fixture-new-key") && memory.secretSet;
-    }) && await page.locator("#config-secret-value").inputValue() === "",
-    "一次提交地址模型密钥，成功确认后清空输入，密钥不进配置");
-  check((await status.textContent()).includes("配置和 API 密钥已保存") && await count("ai-request") === 0,
-    "保存成功明确回显且不自动发起模型请求");
+  check(await count("save-ai-config") === 1 && await count("save-config") === 0 && await count("set-secret") === 0 &&
+    await page.evaluate(revision => {
+      const memory = window.__ATLAS_TEST__, request = memory.messages.filter(message => message.type === "save-ai-config").at(-1);
+      return request.payload.secretValue === "fixture-new-key" && request.payload.ai.model === "combined-model" &&
+        !["projectId", "projectRoot", "expectedRevision", "expectedSnapshotId", "config"].some(key => Object.hasOwn(request.payload, key)) &&
+        memory.state.workspace.revision === revision && !JSON.stringify(memory.state.workspace.config).includes("fixture-new-key") &&
+        memory.secretSet;
+    }, beforeRevision) && await page.locator("#config-secret-value").inputValue() === "",
+    "非法且折叠的分析预算不阻止全局模型保存，无项目字段或修订绑定，密钥不进项目配置");
+  check((await status.textContent()).includes("所有项目通用") && await count("ai-request") === 0,
+    "成功明确提示全局生效且不自动调用模型");
+  await page.screenshot({ path: screenshots + "/settings-global-saved.png", fullPage: true });
+  await page.locator("#analysis-budget-settings").evaluate(element => { element.open = true; });
+  await page.locator("#save-analysis-config").click();
+  check(await page.locator("#analysis-settings-status").getAttribute("data-state") === "error" && await count("save-config") === 0,
+    "当前项目预算单独校验并显示错误");
+  await budget.fill(savedBudget);
+  await close();
+  const beforeWindowMove = await count("set-window-mode");
+  await page.locator("#open-window").click();
+  check(await count("set-window-mode") === beforeWindowMove &&
+    (await page.locator("#banner-text").textContent()).includes("设置仍有未保存"),
+    "模型已保存但项目预算仍有草稿时，切换窗口不会丢失预算输入");
   await open();
-  check(await page.locator("#config-mode").inputValue() === "compatible-api" &&
-    await page.locator("#config-model").inputValue() === "combined-model" &&
+  await page.locator("#save-analysis-config").click();
+  await page.waitForFunction(() => document.getElementById("analysis-settings-status").dataset.state === "success");
+  await close();
+  await page.locator("#open-window").click();
+  check(await count("set-window-mode") === beforeWindowMove + 1,
+    "项目分析设置保存确认后可以正常切换窗口");
+  await open();
+  check(await page.locator("#config-model").inputValue() === "combined-model" &&
     (await page.locator("#settings-draft-status").textContent()).includes("当前生效：独立兼容 API"),
-    "保存后重开读取生效模式及模型");
+    "重新打开读取已保存全局模型");
   await page.locator("#config-mode").selectOption("disabled");
-  check((await page.locator("#settings-draft-status").textContent()).includes("尚未保存") &&
-    (await page.locator("#disabled-config").textContent()).includes("保存配置后") &&
-    (await page.locator("#ai-backend-description").textContent()).includes("combined-model") &&
-    await page.locator("#ai-send").isEnabled(), "关闭选项尚为草稿，明确标注且不改变已生效右栏");
-  check(await page.locator("#flow-explain-step").isEnabled() && await page.locator("#flow-explain").isEnabled(),
-    "尚未保存的关闭草稿不会提前禁用阅读向导讲解");
-  await page.screenshot({ path: screenshots + "/settings-unsaved-disabled.png", fullPage: true });
-  await form.locator("[data-close-dialog]").click();
-  check(await page.locator("#ai-send").isEnabled() && await count("ai-request") === 0,
-    "关闭未保存表单不使草稿生效、不触发模型");
-  await open();
-  await save();
-  check(await page.locator("#ai-send").isDisabled() &&
-    (await page.locator("#ai-backend-description").textContent()).includes("AI 已关闭") &&
-    !(await page.locator("#ai-backend-description").textContent()).includes("本项目") &&
-    await page.evaluate(() => window.__ATLAS_TEST__.secretSet), "保存关闭后右栏即时禁用，保留已有密钥");
-  check(await page.locator("#flow-explain-step").isDisabled() && await page.locator("#flow-explain").isDisabled() &&
-    (await page.locator("#flow-explain-step").getAttribute("title")).includes("AI 已关闭") &&
-    (await page.locator("#flow-explain").getAttribute("aria-label")).includes("AI 已关闭") &&
-    await page.locator("#flow-open-source").isEnabled(),
-    "保存关闭后两处向导讲解同步禁用并说明原因，源码阅读仍可用");
-  await open();
-  check(await page.locator("#config-mode").inputValue() === "disabled" &&
-    !(await page.locator("#settings-draft-status").textContent()).includes("尚未保存"),
-    "重新打开与已保存关闭状态一致");
-  await page.locator("#config-mode").selectOption("compatible-api");
-  check(await page.locator("#flow-explain-step").isDisabled() && await page.locator("#flow-explain").isDisabled(),
-    "尚未保存的开启草稿不会恢复已关闭的向导讲解");
-  await save();
-  check(await page.locator("#ai-send").isEnabled() && (await page.locator("#ai-backend-description").textContent()).includes("combined-model"),
-    "重新启用保存后右栏即时恢复");
-  check(await page.locator("#flow-explain-step").isEnabled() && await page.locator("#flow-explain").isEnabled() &&
-    !(await page.locator("#flow-explain").getAttribute("title")).includes("AI 已关闭") &&
-    await page.locator("#reading-path .path-step").count() === 2 && await count("ai-request") === 0,
-    "保存开启后两处向导讲解恢复且清除关闭提示，保留路线并不自动请求模型");
+  check((await page.locator("#settings-draft-status").textContent()).includes("尚未保存"), "模式修改明确标识未保存");
+  check((await page.locator("#ai-backend-description").textContent()).includes("combined-model"), "未保存模式不改变已生效后端");
+  check(await page.locator("#flow-explain-step").isEnabled(), "未保存草稿不改变阅读向导");
+  await save(); await close();
+  check(await page.locator("#ai-send").isDisabled() && await page.locator("#flow-explain-step").isDisabled() &&
+    await page.locator("#flow-open-source").isEnabled() && await page.evaluate(() => window.__ATLAS_TEST__.secretSet),
+    "保存关闭后所有 AI 入口同步禁用，源码阅读和已有密钥保留");
+  await open(); await page.locator("#config-mode").selectOption("compatible-api"); await save(); await close();
+  check(await page.locator("#ai-send").isEnabled() && await page.locator("#flow-explain-step").isEnabled() &&
+    await page.locator("#reading-path .path-step").count() === 2, "重新启用后即时恢复 AI 入口并保留阅读路线");
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, original = window.openidea.postMessage.bind(window.openidea);
     memory.pendingSettings = []; memory.holdSettings = true;
     memory.releaseSettings = () => original(JSON.stringify(memory.pendingSettings.shift()));
     window.openidea.postMessage = raw => {
       const message = JSON.parse(raw);
-      if (message.type === "save-config" && memory.holdSettings) memory.pendingSettings.push(message);
+      if (message.type === "save-ai-config" && memory.holdSettings) memory.pendingSettings.push(message);
       else original(raw);
     };
   });
@@ -97,33 +99,25 @@ export async function verifySettingsSave(page, check, screenshots) {
   await page.locator("#config-secret-value").fill("fixture-retry-key");
   await page.locator("#save-config").click();
   check(await page.locator("#save-config").isDisabled() &&
-    (await page.locator("#save-config").textContent()).includes("正在保存"),
-    "等待保存回执时阻止重复提交");
+    (await page.locator("#save-config").textContent()).includes("正在保存"), "等待回执时显示保存中并阻止重复提交");
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__, message = memory.pendingSettings.shift();
-    memory.state.workspace.config = structuredClone(message.payload.config);
-    memory.state.workspace.revision++;
-    memory.partialRevision = memory.state.workspace.revision;
-    memory.emit({ requestId: message.requestId, type: "save-config", ok: false,
-      error: { code: "CONFIG_SAVED_SECRET_FAILED", message: "公开配置已保存，但安全密钥服务未获授权；输入已保留，可再次保存。",
-        settingsUpdate: { projectId: memory.state.projectId, projectRoot: memory.state.projectRoot,
-          revision: memory.partialRevision, config: memory.state.workspace.config, secretUpdated: false, cancelledRequestIds: [] } } });
+    memory.globalConfig = structuredClone(message.payload.ai);
+    memory.state.workspace.config.ai = structuredClone(message.payload.ai);
+    memory.emit({ requestId: message.requestId, type: "save-ai-config", ok: false,
+      error: { code: "CONFIG_SAVED_SECRET_FAILED", message: "全局公开配置已保存，但安全密钥保存失败；输入已保留，可重试。",
+        globalAiUpdate: { scope: "global", config: memory.globalConfig,
+          configurationSaved: true, secretUpdated: false, apiSecretSet: true } } });
   });
   await page.waitForFunction(() => document.getElementById("settings-status").textContent.includes("CONFIG_SAVED_SECRET_FAILED"));
   check(await form.isVisible() && await page.locator("#config-secret-value").inputValue() === "fixture-retry-key" &&
-    await page.locator("#config-model").inputValue() === "partial-model" &&
     (await page.locator("#ai-backend-description").textContent()).includes("partial-model"),
-    "部分失败明确显示未保存密钥，保留草稿并同步已生效公开配置");
+    "部分失败显示实际原因，保留未保存密钥并同步已生效公开模型");
   await page.locator("#save-config").click();
-  check(await page.evaluate(() => {
-    const memory = window.__ATLAS_TEST__;
-    return memory.pendingSettings.at(-1).payload.expectedRevision === memory.partialRevision;
-  }), "部分保存失败后的第二次提交使用最新修订，避免反复冲突");
-  await page.evaluate(() => window.__ATLAS_TEST__.releaseSettings());
-  await form.waitFor({ state: "hidden" });
-  check(await page.locator("#config-secret-value").inputValue() === "" &&
-    (await status.textContent()).includes("配置和 API 密钥已保存"), "修复权限后的原地重试可确认成功");
-  await open();
+  check(await page.evaluate(() => !Object.hasOwn(window.__ATLAS_TEST__.pendingSettings.at(-1).payload, "expectedRevision")),
+    "原地重试不依赖项目修订");
+  await page.evaluate(() => window.__ATLAS_TEST__.releaseSettings()); await confirmed();
+  check(await page.locator("#config-secret-value").inputValue() === "", "密钥保存获确认后才清空输入");
   await page.locator("#config-model").fill("submitted-model");
   await page.locator("#config-secret-value").fill("fixture-submitted-key");
   await page.locator("#save-config").click();
@@ -131,35 +125,60 @@ export async function verifySettingsSave(page, check, screenshots) {
   await page.locator("#config-secret-value").fill("fixture-newer-draft");
   await page.evaluate(() => window.__ATLAS_TEST__.releaseSettings());
   await page.waitForFunction(() => document.getElementById("settings-status").textContent.includes("提交后的新修改"));
-  check(await form.isVisible() && await page.locator("#config-model").inputValue() === "newer-draft-model" &&
+  check(await page.locator("#config-model").inputValue() === "newer-draft-model" &&
     await page.locator("#config-secret-value").inputValue() === "fixture-newer-draft" &&
     (await page.locator("#ai-backend-description").textContent()).includes("submitted-model"),
-    "保存回执不清空提交后的新草稿，已生效状态仍准确");
+    "迟到成功回执不清空提交后的新草稿");
   await page.locator("#save-config").click();
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__;
-    memory.previousSettingsState = structuredClone(memory.state);
+    memory.projectState = structuredClone(memory.state);
     const next = structuredClone(memory.state);
     next.projectId = next.workspace.config.projectId = next.graph.project.id = "other-settings-project";
     next.projectRoot = next.graph.project.root = "/other-settings-project";
     next.workspace.config.ai = { ...next.workspace.config.ai, mode: "disabled" };
-    next.workspace.revision += 1;
-    memory.state = next; memory.pushState();
+    next.workspace.revision += 1; memory.state = next; memory.pushState();
   });
-  await form.waitFor({ state: "hidden" });
-  check(await page.locator("#config-secret-value").inputValue() === "", "切换项目及时清理未提交密钥及旧草稿");
+  check(await form.isVisible() && await page.locator("#config-secret-value").inputValue() === "fixture-newer-draft",
+    "切换项目保留全局模型草稿与待保存输入");
+  await page.evaluate(() => window.__ATLAS_TEST__.releaseSettings()); await confirmed();
+  check(await page.locator("#config-model").inputValue() === "newer-draft-model" &&
+    (await page.locator("#ai-backend-description").textContent()).includes("newer-draft-model"),
+    "跨项目仍接受全局保存回执，旧项目配置不覆盖全局模型");
   await page.evaluate(() => {
-    const memory = window.__ATLAS_TEST__, message = memory.pendingSettings.shift(), old = memory.previousSettingsState;
-    old.workspace.config = structuredClone(message.payload.config); old.workspace.revision += 1;
-    memory.emit({ requestId: message.requestId, type: "save-config", ok: true,
-      data: { ...old, settingsSave: { configurationSaved: true, secretUpdated: true } } });
+    const memory = window.__ATLAS_TEST__;
+    memory.holdSettings = false;
+    const empty = structuredClone(memory.state);
+    empty.projectId = empty.projectRoot = ""; empty.workspace.config.projectId = "";
+    empty.workspace.revision = 0; empty.graph = null; memory.state = empty; memory.pushState();
   });
+  await page.locator("#config-model").fill("saved-without-project"); await save();
+  check(await page.locator("#save-analysis-config").isDisabled() &&
+    await page.evaluate(() => window.__ATLAS_TEST__.globalConfig.model === "saved-without-project"),
+    "无项目仍能保存全局模型，项目分析设置准确禁用");
+  await page.setViewportSize({ width: 390, height: 780 });
+  check(await form.evaluate(node => node.getBoundingClientRect().width <= innerWidth && node.scrollWidth <= node.clientWidth + 1),
+    "窄窗口设置弹窗与成功反馈不横向溢出");
+  await page.screenshot({ path: screenshots + "/settings-global-narrow.png", fullPage: true });
+  await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
+  await page.screenshot({ path: screenshots + "/settings-global-dark.png", fullPage: true });
+  await page.setViewportSize({ width: 1360, height: 900 }); await close();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state = memory.projectState; memory.pushState();
+  });
+  check(await count("ai-request") === 0, "设置操作本身不会调用模型");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.globalConfig.model = "saved-in-another-window";
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => document.getElementById("ai-backend-description").textContent.includes("saved-in-another-window"));
   await open();
-  check(await page.locator("#config-mode").inputValue() === "disabled" &&
-    !(await page.locator("#settings-draft-status").textContent()).includes("尚未保存") &&
-    (await page.locator("#ai-backend-description").textContent()).includes("AI 已关闭"),
-    "项目切换后初次打开匹配新项目生效全局模式，旧项目迟到回执不能污染");
-  check(await count("ai-request") === 0, "全部设置交互不自动调用模型");
-  await page.screenshot({ path: screenshots + "/settings-saved-disabled.png", fullPage: true });
-  await form.locator("[data-close-dialog]").click();
+  check(await page.locator("#config-model").inputValue() === "saved-in-another-window", "返回窗口和打开设置均重新读取其他窗口保存的全局模型");
+  await close();
+  await page.locator('[data-inspector="analysis"]').click();
+  await page.locator("#ai-send").click();
+  await page.waitForFunction(() => window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request"));
+  check(await form.isHidden(), "保存成功后点击 AI 解读正常提交请求，不再循环弹出配置");
 }

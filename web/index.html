@@ -262,10 +262,10 @@
   </dialog>
 
   <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
-    <form id="settings-form">
+    <form id="settings-form" novalidate>
       <div class="dialog-heading"><div><h2 id="settings-title">分析与 AI</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭设置">×</button></div>
       <div id="settings-body" class="settings-body" tabindex="0" role="region" aria-label="分析与 AI 设置内容">
-        <p class="help-text">模型后端在所有项目间通用；分析预算仅属于当前项目。IDE Agent 使用宿主配置，独立 API 密钥由 OpenIDEA 安全保存，所有项目通用。</p>
+        <p class="help-text">模型后端、地址、模型名称和密钥全局通用，可独立保存；分析预算在下方单独保存到当前项目。IDE Agent 使用宿主配置，独立 API 密钥由 OpenIDEA 安全保存，所有项目通用。</p>
         <div class="settings-permissions"><span class="help-text">授权范围由 IDE 管理。</span><button class="text-button" id="plugin-permissions" type="button">插件权限</button></div>
         <label class="field"><span>模型后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
         <p id="settings-draft-status" class="inline-notice" role="status" aria-live="polite">设置修改在保存后生效。</p>
@@ -275,7 +275,7 @@
           <p id="provider-help" class="help-text">内置选项；自定义 Agent 可填写 ID。此列表不表示 Agent 已安装或已登录。</p>
           <p class="inline-notice">使用 IDE 已配置的 Agent，无需另填 API key。将所选代码和问题带入新任务，请在 IDE 中确认后发送；分析结果回写后会显示在 Atlas。</p>
         </div>
-        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><label class="field"><span>API 密钥</span><input type="password" id="config-secret-value" placeholder="留空保留已保存密钥；填写后随配置一起保存" autocomplete="new-password" aria-describedby="api-endpoint-help"></label><p class="help-text" id="api-secret-status"></p><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。点击底部「保存配置」一起保存地址、模型和本次输入的密钥；密钥留空会保留已有值。密钥由 OpenIDEA 安全管理，切换项目无需重复填写。</p></div>
+        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><label class="field"><span>API 密钥</span><input type="password" id="config-secret-value" placeholder="留空保留已保存密钥；填写后随全局模型配置一起保存" autocomplete="new-password" aria-describedby="api-endpoint-help"></label><p class="help-text" id="api-secret-status"></p><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。点击底部「保存模型配置」将地址、模型和本次输入的密钥保存为全局设置；密钥留空会保留已有值。密钥由 OpenIDEA 安全管理，切换项目无需重复填写。</p></div>
         <div id="disabled-config" class="inline-notice" hidden>AI 已关闭（所有项目通用）。源码地图、笔记与阅读记录仍可使用。</div>
         <details class="analysis-config" id="analysis-budget-settings">
           <summary>分析范围与预算</summary>
@@ -293,10 +293,11 @@
             <label class="field"><span>关系数据（MiB）</span><input id="config-max-edge-mib" data-analysis-budget="maxEdgeBytes" type="number" min="0.25" max="500" step="any"><small>0.25–500 MiB</small></label>
             <label class="field"><span>关系图总量（MiB）</span><input id="config-max-graph-mib" data-analysis-budget="maxGraphBytes" type="number" min="1" max="1536" step="any"><small>1–1,536 MiB</small></label>
           </div>
+          <div class="analysis-settings-actions"><span id="analysis-settings-status" class="help-text" role="status" aria-live="polite">分析预算保存到当前项目。</span><button type="button" class="button" id="save-analysis-config">保存分析设置</button></div>
           <p class="help-text analysis-budget-note" id="analysis-budget-help">源码和关系图按任务累计，分批保存；画布按当前阅读范围加载。实际用量与触限原因见预算详情。节点数据与关系数据的预算之和不能超过关系图总量；保存前会检查这项约束。</p>
         </details>
       </div>
-      <div class="form-actions"><span class="help-text" id="settings-status" role="status" aria-live="polite">不会自动调用模型</span><button type="submit" class="button primary" id="save-config">保存配置</button></div>
+      <div class="form-actions"><span class="help-text" id="settings-status" role="status" aria-live="polite" aria-atomic="true">不会自动调用模型</span><button type="submit" class="button primary" id="save-config">保存模型配置</button></div>
     </form>
   </dialog>
 

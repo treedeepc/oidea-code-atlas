@@ -122,7 +122,11 @@ export async function verifyAiScope(page, check, screenshots) {
   }), "保存仅提交原解读和明确来源序号，来源由后端核验");
   await page.locator('[data-inspector="analysis"]').click();
   await page.evaluate(() => {
-    const memory = window.__ATLAS_TEST__; memory.state.workspace.config.ai.mode = "disabled"; memory.pushState();
+    const memory = window.__ATLAS_TEST__;
+    memory.globalConfig = { ...memory.state.workspace.config.ai, mode: "disabled" };
+    memory.emit({ type: "global-ai-config", ok: true, data: { globalAiUpdate: {
+      scope: "global", config: memory.globalConfig, configurationSaved: true, apiSecretSet: true
+    } } });
   });
   check(await page.locator("#ai-send").isDisabled(), "目录能力不会绕过已经生效的关闭AI设置");
   await page.screenshot({ path: screenshots + "/ai-scope.png", fullPage: true });

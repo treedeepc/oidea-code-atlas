@@ -42,6 +42,27 @@ describe('Atlas 顶栏语言识别', () => {
     expect(result.tooltip).toContain('Groovy：6 个');
     expect(result.tooltip).toContain('已载入 9 个 · 待解析 0 个');
   });
+  test('新增六种语言覆盖声明文件、脚本、历史 PHP 后缀与 C++ 头文件', () => {
+    const files = ['main.py', 'api.pyi', 'gui.pyw', 'main.go', 'main.php', 'view.phtml',
+      'legacy.php3', 'legacy.php4', 'legacy.php5', 'legacy.php7', 'legacy.php8', 'App.cs', 'sample.csx',
+      'main.c', 'api.h', 'Engine.C', 'lib.cc', 'main.cpp', 'sample.cxx', 'sample.c++', 'sample.cp',
+      'api.hh', 'api.hpp', 'api.hxx', 'api.h++', 'Upper.H', 'inline.ipp', 'inline.inl', 'templates.tpp'];
+    const result = projectLanguages({ nodes: files.map(file) });
+    for (const [language, count] of [['Python', 3], ['Go', 1], ['PHP', 7], ['C#', 2], ['C', 2], ['C++', 14]]) {
+      expect(result.tooltip).toContain(language + '：' + count + ' 个');
+    }
+    expect(result.tooltip).toContain('已载入 29 个 · 待解析 0 个');
+  });
+  test('C++ 的大写 C/H 后缀不因 Windows 路径去重而丢失', () => {
+    const graph = { project: { root: 'C:/work/project' }, nodes: [
+      { kind: 'file', pendingSource: { path: 'src/Engine.C' } },
+      file('c:/work/project/src/Engine.C'), file('src/Api.H'), file('src/main.c')
+    ] };
+    const result = projectLanguages(graph);
+    expect(result.tooltip).toContain('C++：2 个');
+    expect(result.tooltip).toContain('C：1 个');
+    expect(result.tooltip).toContain('已载入 3 个 · 待解析 0 个');
+  });
   test('无数据不猜测', () => {
     expect(projectLanguages(null).caption).toBe('代码地图');
     expect(projectLanguages({ nodes: [{kind: 'module', name: 'rust'}] }).caption).toBe('代码地图');
@@ -173,5 +194,30 @@ describe('Atlas 当前范围与待解析源码语言', () => {
     const result = projectLanguages({ project: { root: '/work/project' },
       nodes: [file('src/Utils.rs'), file('src/utils.RS')] });
     expect(result.tooltip).toContain('Rust：2 个（100.0%）');
+  });
+});
+
+
+describe('新增语言与声明类型展示', () => {
+  test('扩展九种语言按源码计数，脚本构建清单不充当源码', () => {
+    const result = projectLanguages({ nodes: [
+      ...['main.dart', 'Main.swift', 'worker.ex', 'script.exs', 'Main.hs', 'Notes.lhs', 'Main.scala', 'sample.sc',
+        'main.rb', 'task.rake', 'sample.gemspec', 'Rakefile', 'main.odin', 'main.zig', 'View.m', 'Bridge.mm'].map(file),
+      file('Package.swift'), file('mix.exs'), file('build.zig'),
+      { kind: 'configuration', source: { path: 'pubspec.yaml' } },
+      { kind: 'configuration', source: { path: 'Gemfile' } },
+      { kind: 'configuration', source: { path: 'build.sbt' } }
+    ] });
+    for (const [language, count] of [['Dart', 1], ['Swift', 1], ['Elixir', 2], ['Haskell', 2], ['Scala', 2], ['Ruby', 4], ['Odin', 1], ['Zig', 1], ['Objective-C', 1], ['Objective-C++', 1]]) {
+      expect(result.tooltip).toContain(language + '：' + count + ' 个');
+    }
+    expect(result.tooltip).toContain('已载入 16 个 · 待解析 0 个');
+  });
+  test('混入、扩展和类型别名使用中文标签与类型筛选', () => {
+    for (const [kind, text] of [['mixin', '混入'], ['extension', '扩展'], ['type-alias', '类型别名']]) {
+      expect(NODE_LABELS[kind]).toBe(text);
+      expect(kindMatches({ kind }, 'type')).toBe(true);
+      expect(kindMatches({ kind }, 'function')).toBe(false);
+    }
   });
 });

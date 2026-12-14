@@ -9,7 +9,8 @@ export const NODE_LABELS = {
   struct: "结构体", enum: "枚举", trait: "Trait", impl: "实现", function: "函数",
   method: "方法", constructor: "构造器", field: "字段", property: "属性", object: "单例对象", record: "记录类", annotation: "注解",
   component: "组件", class: "类", interface: "接口", element: "元素", selector: "选择器",
-  "style-variable": "样式变量", constant: "常量 / 变量", type: "类型", macro: "宏", union: "联合"
+  "style-variable": "样式变量", constant: "常量 / 变量", type: "类型", macro: "宏", union: "联合",
+  mixin: "混入", extension: "扩展", "type-alias": "类型别名"
 };
 export const EDGE_LABELS = {
   contains: "包含", "declares-dependency": "声明依赖", "resolves-dependency": "解析依赖",
@@ -353,7 +354,13 @@ export const SOURCE_BOUND_REQUESTS = new Set([
   "select-node", "open-source", "semantic", "expand-dependency", "save-note",
   "migrate-note", "save-reading", "save-view", "ai-request", "overview-request", "analyze-scope", "analyze-current", "archive-file-page"
 ]);
+export const GLOBAL_SETTINGS_REQUESTS = new Set(["get-ai-config", "save-ai-config"]);
 export function boundPayload(type, state, payload = {}) {
+  if (GLOBAL_SETTINGS_REQUESTS.has(type)) {
+    const global = { ...payload };
+    for (const key of ["projectId", "projectRoot", "expectedRevision", "expectedSnapshotId"]) delete global[key];
+    return global;
+  }
   // 身份由发送瞬间的可信工作区捕获；调用方传入同名字段也不能覆盖它。
   const result = { ...payload };
   const projectId = currentProject(state);
@@ -522,7 +529,7 @@ export function kindMatches(node, kind) {
   if (!kind || kind === "all") return true;
   if (kind === "entry") return Boolean(node.entryPoint);
   if (kind === "function") return ["function", "method", "constructor", "component"].includes(node.kind);
-  if (kind === "type") return ["struct", "enum", "trait", "type", "union", "impl", "class", "interface", "record", "annotation", "object"].includes(node.kind);
+  if (kind === "type") return ["struct", "enum", "trait", "type", "union", "impl", "class", "interface", "record", "annotation", "object", "mixin", "extension", "type-alias"].includes(node.kind);
   if (kind === "module") return ["directory", "module", "file", "target", "configuration"].includes(node.kind);
   if (kind === "field") return ["field", "property"].includes(node.kind);
   if (kind === "style") return ["selector", "style-variable"].includes(node.kind);
@@ -1347,19 +1354,23 @@ export function validateBundle(content) {
 
 /** 请求绑定发送时的项目和源码快照，旧响应不能越过当前阅读上下文。 */
 export class RequestGate {
-  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; this.latestOverviewRequest = null; this.latestSettingsRequest = null; }
+  constructor() { this.pending = new Map(); this.sequence = 0; this.latestSnapshotRequest = null; this.latestSelectionRequest = null; this.latestOverviewRequest = null; this.latestSettingsRequest = null; this.globalSettingsGeneration = 0; this.latestGlobalSave = null; this.latestGlobalRead = null; }
   begin(type, state, payload = {}) {
     const id = "ui-" + Date.now().toString(36) + "-" + (++this.sequence).toString(36);
     if (["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page"].includes(type)) this.latestSnapshotRequest = id;
     if (type === "select-node") this.latestSelectionRequest = id;
     if (type === "overview-request") this.latestOverviewRequest = id;
     if (type === "save-config") this.latestSettingsRequest = id;
+    if (type === "save-ai-config") { this.latestGlobalSave = id; this.globalSettingsGeneration++; }
+    if (type === "get-ai-config") this.latestGlobalRead = id;
     // 传输使用调用方原值；关联队列不留存密钥，后续回执只需要公开设置与提交版本。
     const retainedPayload = { ...payload };
-    if (type === "save-config") delete retainedPayload.secretValue;
+    if (type === "save-config" || type === "save-ai-config") delete retainedPayload.secretValue;
     if (type === "set-secret") delete retainedPayload.value;
-    this.pending.set(id, { id, type, payload: retainedPayload, projectId: currentProject(state),
-      root: text(state?.projectRoot), snapshot: snapshot(state), startedAt: Date.now() });
+    const global = GLOBAL_SETTINGS_REQUESTS.has(type);
+    this.pending.set(id, { id, type, payload: retainedPayload, projectId: global ? "" : currentProject(state),
+      root: global ? "" : text(state?.projectRoot), snapshot: global ? "" : snapshot(state),
+      globalSettingsGeneration: this.globalSettingsGeneration, startedAt: Date.now() });
     if (type === "archive-file-page") this.pending.get(id).pageSelectionRequest = this.latestSelectionRequest;
     return id;
   }
@@ -1370,6 +1381,16 @@ export class RequestGate {
     const entry = this.get(message.requestId);
     const projectId = currentProject(state), root = text(state?.projectRoot), currentSnapshot = snapshot(state);
     const data = message.data || {};
+    if (message.type === "global-ai-config" && !message.requestId) {
+      return data.globalAiUpdate?.scope === "global" &&
+        ![...this.pending.values()].some(entry => entry.type === "save-ai-config");
+    }
+    if (GLOBAL_SETTINGS_REQUESTS.has(entry?.type)) {
+      return (message.responseType || message.type) === entry.type &&
+        entry.globalSettingsGeneration === this.globalSettingsGeneration &&
+        entry.id === (entry.type === "save-ai-config" ? this.latestGlobalSave : this.latestGlobalRead);
+    }
+    if (GLOBAL_SETTINGS_REQUESTS.has(message.type) || message.type === "global-ai-config") return false;
     if (entry && ["ready", "refresh", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page"].includes(entry.type) && entry.id !== this.latestSnapshotRequest) return false;
     // 同节点与同快照也会重取预览，只接受最近一次请求，避免旧历史摘录晚到覆盖。
     if (entry?.type === "select-node" && entry.id !== this.latestSelectionRequest) return false;

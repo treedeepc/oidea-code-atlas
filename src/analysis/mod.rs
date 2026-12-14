@@ -2,12 +2,28 @@
 //!
 //! 源码关系只提供语法候选；结构归属与 Cargo metadata 的依赖解析才标为已确认。
 mod cargo;
+mod csharp;
+mod dart;
+mod elixir;
 mod evidence;
+mod go;
 mod groovy;
+mod haskell;
 mod java;
 mod jvm;
 mod kotlin;
+mod native;
+mod objc;
+mod odin;
 mod partition;
+mod php;
+mod polyglot;
+mod procedural;
+mod python;
+mod ruby;
+mod scala;
+mod swift;
+mod zig;
 pub use partition::RelationPartition;
 #[cfg(test)]
 mod json_bytes_tests;
@@ -30,7 +46,7 @@ use std::{
 
 const MAX_EXCERPT_BYTES: usize = 2048;
 const MAX_RELATION_EXCERPT_BYTES: usize = 256;
-const ANALYSIS_SEMANTICS: &str = "atlas-multilanguage-jvm-v3";
+const ANALYSIS_SEMANTICS: &str = "atlas-multilanguage-polyglot-v1";
 
 /// Source anchors identify both the configured limits and the analysis semantics.
 pub(crate) fn config_fingerprint(config: &AnalysisConfig) -> String {
@@ -488,6 +504,16 @@ fn analyze_inner_with_targets(
         .files
         .keys()
         .any(|path| crate::language::is_groovy_path(path));
+    let has_polyglot = engine
+        .files
+        .keys()
+        .any(|path| crate::language::is_polyglot_path(path));
+    let polyglot_first = focus.is_some_and(|selected| {
+        engine
+            .files
+            .keys()
+            .any(|path| crate::language::is_polyglot_path(path) && selected.contains(path))
+    });
     let kotlin_first = focus.is_some_and(|selected| {
         engine
             .files
@@ -557,6 +583,11 @@ fn analyze_inner_with_targets(
     let mut java_protection = script::ScriptAnalysis::default();
     let mut kotlin_protection = script::ScriptAnalysis::default();
     let mut groovy_protection = script::ScriptAnalysis::default();
+    let mut polyglot_protection = script::ScriptAnalysis::default();
+    if has_polyglot && polyglot_first {
+        polyglot_protection = analyze_polyglot_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
     if has_kotlin && kotlin_first {
         kotlin_protection = kotlin::analyze_sources(&mut engine, requested_focus)
             .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
@@ -593,6 +624,10 @@ fn analyze_inner_with_targets(
     }
     if has_groovy && !groovy_first {
         groovy_protection = groovy::analyze_sources(&mut engine, requested_focus)
+            .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    if has_polyglot && !polyglot_first {
+        polyglot_protection = analyze_polyglot_sources(&mut engine, requested_focus)
             .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
     }
     let jvm_protection = jvm::resolve(&mut engine, requested_focus);
@@ -668,6 +703,8 @@ fn analyze_inner_with_targets(
     protected_edges.extend(kotlin_protection.protected_edges);
     protected_nodes.extend(groovy_protection.protected_nodes);
     protected_edges.extend(groovy_protection.protected_edges);
+    protected_nodes.extend(polyglot_protection.protected_nodes);
+    protected_edges.extend(polyglot_protection.protected_edges);
     protected_nodes.extend(jvm_protection.protected_nodes);
     protected_edges.extend(jvm_protection.protected_edges);
     for edge in &engine.graph.edges {
@@ -703,6 +740,90 @@ fn analyze_inner_with_targets(
     engine.graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
     engine.graph.packages.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(engine.graph)
+}
+
+fn analyze_polyglot_sources(
+    engine: &mut Engine<'_>,
+    focus: Option<Focus<'_>>,
+) -> Result<script::ScriptAnalysis, String> {
+    fn family(path: &str) -> &str {
+        match crate::language::language_id(path) {
+            Some("c" | "cpp") => "native",
+            Some(language) => language,
+            None => "",
+        }
+    }
+    let mut languages = [
+        "python", "go", "php", "csharp", "native", "elixir", "haskell", "ruby", "odin", "zig",
+        "dart", "swift", "scala", "objc",
+    ];
+    let mut present = BTreeSet::new();
+    let mut focused = BTreeSet::new();
+    for file in engine.files.values() {
+        let language = if objc::is_header(&file.path, &file.text) {
+            "objc"
+        } else {
+            family(&file.path)
+        };
+        present.insert(language.to_owned());
+        if focus.is_some_and(|focus| focus.contains(&file.path)) {
+            focused.insert(language.to_owned());
+        }
+    }
+    languages.sort_by_key(|language| usize::from(!focused.contains(*language)));
+    let mut result = script::ScriptAnalysis::default();
+    for language in languages {
+        if !present.contains(language) {
+            continue;
+        }
+        let protection = match language {
+            "python" => python::analyze_sources(engine, focus)?,
+            "go" => go::analyze_sources(engine, focus)?,
+            "php" => php::analyze_sources(engine, focus)?,
+            "csharp" => csharp::analyze_sources(engine, focus)?,
+            "native" => native::analyze_sources(engine, focus)?,
+            "elixir" => elixir::analyze_sources(engine, focus)?,
+            "haskell" => haskell::analyze_sources(engine, focus)?,
+            "ruby" => ruby::analyze_sources(engine, focus)?,
+            "odin" => odin::analyze_sources(engine, focus)?,
+            "zig" => zig::analyze_sources(engine, focus)?,
+            "dart" => dart::analyze_sources(engine, focus)?,
+            "swift" => swift::analyze_sources(engine, focus)?,
+            "scala" => scala::analyze_sources(engine, focus)?,
+            "objc" => objc::analyze_sources(engine, focus)?,
+            _ => unreachable!(),
+        };
+        result.protected_nodes.extend(protection.protected_nodes);
+        result.protected_edges.extend(protection.protected_edges);
+    }
+    Ok(result)
+}
+
+pub(crate) fn static_dependency_paths(
+    path: &str,
+    text: &str,
+    known: &BTreeSet<String>,
+) -> Vec<String> {
+    if objc::is_header(path, text) {
+        return objc::dependency_paths(path, text, known);
+    }
+    match crate::language::language_id(path) {
+        Some("python") => python::dependency_paths(path, text, known),
+        Some("go") => go::dependency_paths(path, text, known),
+        Some("php") => php::dependency_paths(path, text, known),
+        Some("csharp") => csharp::dependency_paths(path, text, known),
+        Some("c" | "cpp") => native::dependency_paths(path, text, known),
+        Some("elixir") => elixir::dependency_paths(path, text, known),
+        Some("haskell") => haskell::dependency_paths(path, text, known),
+        Some("ruby") => ruby::dependency_paths(path, text, known),
+        Some("odin") => odin::dependency_paths(path, text, known),
+        Some("zig") => zig::dependency_paths(path, text, known),
+        Some("dart") => dart::dependency_paths(path, text, known),
+        Some("swift") => swift::dependency_paths(path, text, known),
+        Some("scala") => scala::dependency_paths(path, text, known),
+        Some("objc") => objc::dependency_paths(path, text, known),
+        _ => jvm_dependency_paths(path, text, known),
+    }
 }
 
 fn analyze_web_sources(

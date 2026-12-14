@@ -20,6 +20,22 @@ pub(super) fn build(mut engine: Engine<'_>, catalog: cargo::Catalog) -> Result<G
         .keys()
         .any(|path| crate::language::is_jvm_path(path))
         .then(|| java::Catalog::build(&mut engine));
+    let mut polyglot_catalogs = BTreeMap::new();
+    for language in [
+        "python", "go", "php", "csharp", "native", "dart", "swift", "elixir", "haskell", "scala",
+        "ruby", "odin", "zig",
+    ] {
+        let present = engine.files.keys().any(|path| {
+            if language == "native" {
+                crate::language::is_native_path(path) || crate::language::is_objc_path(path)
+            } else {
+                crate::language::language_id(path) == Some(language)
+            }
+        });
+        if present {
+            polyglot_catalogs.insert(language, polyglot::Catalog::build(&mut engine, language));
+        }
+    }
     let paths: Vec<_> = engine
         .files
         .keys()
@@ -42,6 +58,17 @@ pub(super) fn build(mut engine: Engine<'_>, catalog: cargo::Catalog) -> Result<G
             record.identity
         } else if crate::language::is_jvm_path(&path) {
             let catalog = java_catalog.as_ref().expect("Java source catalog");
+            let package = catalog.owner(&path).clone();
+            catalog.add_package(&mut engine, &package);
+            package
+        } else if crate::language::is_polyglot_path(&path) {
+            let language =
+                if crate::language::is_native_path(&path) || crate::language::is_objc_path(&path) {
+                    "native"
+                } else {
+                    crate::language::language_id(&path).expect("source language")
+                };
+            let catalog = &polyglot_catalogs[language];
             let package = catalog.owner(&path).clone();
             catalog.add_package(&mut engine, &package);
             package

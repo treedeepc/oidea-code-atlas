@@ -5,18 +5,18 @@
 
 **用于读懂真实项目的源码阅读工作区。** 以项目地图建立方向感，沿源码关系阅读具体实现，保存与源码版本绑定的学习笔记，并通过 AI 辅助解释架构、设计模式与开发维护问题。
 
-当前支持 **Rust、Java、Kotlin、Groovy、TypeScript、JavaScript、React（TSX / JSX）与 Vue 核心分析**，并提供 **HTML / CSS 基础分析**。Sass / SCSS、Less、Stylus 支持文件识别、依赖关系、源码阅读与 AI 上下文。收费、商业许可、激活、代码加密和项目数据加密均不属于第一版。
+当前支持 **Rust、Java、Kotlin、Groovy、TypeScript、JavaScript、React（TSX / JSX）与 Vue 核心分析**，以及 **Python、Go、PHP、C#、C、C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 的语法结构与静态关系候选分析**；Objective-C++（`.mm`）支持可由 Objective-C / C 语法树解析的子集。另提供 **HTML / CSS 基础分析**。Sass / SCSS、Less、Stylus 支持文件识别、依赖关系、源码阅读与 AI 上下文。具体边界见 [多语言分析支持与限制](docs/polyglot-analysis-2026-12-14.md)。收费、商业许可、激活、代码加密和项目数据加密均不属于第一版。
 
 ## 使用流程
 
-1. 在 OpenIDEA 中打开 Rust、Java、Kotlin、Groovy 或前端项目，执行 **Atlas：打开源码阅读工作区**。
+1. 在 OpenIDEA 中打开受支持的源码项目，执行 **Atlas：打开源码阅读工作区**。
 2. 打开后先显示真实目录与文件。展开目录直接浏览已有结构，点击文件再读取源码；选择目录后点一次“分析此目录”，后台自动分批更新该目录的结果。“更新目录”只更新清单，需要遍历并归档已发现源码时点击“分析全项目”。跨批关系仍以批内和按需上下文中核验的证据为准。
 3. 在“地图探索”中搜索符号，按目录、包、模块或分组逐层展开，聚焦节点、查看上下游。中间层保留独立节点；收起目录会同时收起后代，再展开时恢复原来的子层状态。打开 **代码阅读向导**，从推荐路线或自定义起终点开始逐步阅读。
 4. 单击地图节点或左侧源码导航，在 Atlas 中选择并预览源码；普通画布双击节点进入聚焦，最大化画布中双击节点（或聚焦后按 Enter）打开节点详情弹窗。需要定位时，右键节点并选择 **跳转 Source**。右栏保留源码预览、解释、架构分析、模式分析与随读学习。
 5. 给节点添加笔记，点击向导中的 **写阅读摘要**，在预填的路线、来源和核验线索上整理结论；保存视图后可恢复路线与阅读位置。
 6. 通过导出保留可迁移的完整阅读成果，或显式导入其它项目的成果。
 
-也可以在项目树、文件标签或支持的源码正文右键，选择 **Atlas：分析当前**。项目树支持单个源码文件、目录以及 Cargo / npm / Maven / Gradle 包（包目录、Cargo.toml、package.json、pom.xml、build.gradle / build.gradle.kts 或 settings.gradle / settings.gradle.kts）；源码正文使用本次右键编辑器的文件。起点取实际右键目标，即使另一个编辑器正在阅读其它源码也不会选错。
+也可以在项目树、文件标签或支持的源码正文右键，选择 **Atlas：分析当前**。项目树支持单个源码文件、目录和受支持的项目清单；除 Cargo / npm / Maven / Gradle，还包括 Python、Go、Composer、.NET、原生 C/C++ / Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 的清单入口。完整清单与扩展名见 [多语言支持表](docs/polyglot-analysis-2026-12-14.md)。源码正文使用本次右键编辑器的文件。起点取实际右键目标，即使另一个编辑器正在阅读其它源码也不会选错。
 
 文件、目录和包采用当前已读取范围内源码的直接上下游关系。普通目录选择与展开不解析源码；“分析此目录”和原生目录/包的“Atlas：分析当前”一次启动后台任务，自动分批累计结果，可以停止，无需反复点击推进。同名前缀目录不会混入。未读取文件只显示真实路径，不生成函数或调用关系。按需片段只包含所选源码和必要入口，上游缺失可能意味着调用方尚未读取。范围为空、被排除或限制不足会明确提示，不把全图当成成功结果。首次打开和已打开 Atlas 采用同一条范围命令，回放不会重复覆盖用户后续选择。
 
@@ -90,6 +90,8 @@ Rust 使用 syn 解析包、构建目标、模块、类型、trait、impl、函�
 
 Java 使用内置 java-lang 语法分析器，Kotlin 使用内置 PSI 解析器；Groovy 使用内置 Tree-sitter 语法树解析器提取静态声明与引用。三种 JVM 语言共享 Maven / Gradle 模块身份，也支持普通源码目录；不要求项目安装 JDK，不调用 Maven、Gradle、Kotlin 编译器或 Groovy 执行环境。构建清单只提供静态模块身份和直接依赖声明，不解析完整 classpath、不运行注解处理器或构建任务。
 
+Python、Go、PHP、C#、C/C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 使用内置 Tree-sitter 语法树提取声明、源码锚点以及可核对的静态引用候选。每种语言都受相同的输入、节点、关系数量和字节预算约束；语法错误或预算不足会标记覆盖不完整。源码分析不运行目标项目、编译器、构建脚本或包管理器。
+
 TypeScript、JavaScript 与 React 使用内置 Oxc 语法分析器；分析在插件中进行，不要求被分析项目安装 Node.js 或 TypeScript，也不会执行项目脚本。
 
 | 源码 | 文件扩展名 | 主要分析内容 |
@@ -98,6 +100,21 @@ TypeScript、JavaScript 与 React 使用内置 Oxc 语法分析器；分析在�
 | Java | `.java` | package、类 / 接口 / 枚举 / record / 注解、嵌套类型、字段、方法 / 构造器，以及导入、继承、实现、类型使用与调用候选 |
 | Kotlin | `.kt`、`.kts`（构建清单单独处理） | 类 / 接口 / 对象、属性、函数 / 方法、构造器、类型别名以及导入与静态关系候选 |
 | Groovy | `.groovy`、`.gvy`、`.gy`、`.gsh`、普通 `.gradle` 脚本、`Jenkinsfile`（构建清单单独处理） | 脚本、类 / 接口 / trait、方法、属性及可定位的静态引用候选 |
+| Python | `.py`、`.pyi`、`.pyw` | 类、函数 / async / 方法、类型别名、导入 / 相对导入、继承、注解类型与明确调用候选 |
+| Go | `.go` | package、函数 / receiver 方法、结构体 / 接口 / 类型别名、字段、变量 / 常量、import 与显式类型调用候选 |
+| PHP | `.php`、`.phtml`、`.php3`、`.php4`、`.php5`、`.php7`、`.php8` | namespace / use 别名、类 / 接口 / trait / enum、函数 / 方法 / 属性、继承、构造、静态 include 与类型引用 |
+| C# | `.cs`、`.csx` | namespace、类 / struct / interface / record / enum、方法 / 构造器 / 属性、using / static / alias / global、partial 类型与静态关系候选 |
+| C | `.c`、`.h` | 函数 / 原型、struct / union / enum / typedef / 字段、字面 include、类型引用与直接调用候选 |
+| C++ | `.C`、`.cc`、`.cpp`、`.cxx`、`.c++`、`.cp`、`.hh`、`.hpp`、`.hxx`、`.h++`、`.H`、`.inl`、`.ipp`、`.tpp` | namespace / class / template 声明、方法 / 构造器、头文件与定义关联、继承与显式类型调用候选；`.h` 可按语法回退到 C++ |
+| Objective-C / Objective-C++ 子集 | `.m`、`.mm`；具有实际 Objective-C 声明的 `.h` | class / protocol / category、selector 方法 / 属性、C 函数、字面 import / include、继承 / 实现及已知 receiver 消息候选 |
+| Dart | `.dart` | class / mixin / enum、函数 / 方法 / 构造器 / 字段、静态文件导入 / alias、继承 / implements、类型与明确调用候选 |
+| Swift | `.swift`（`Package.swift` 作清单） | class / struct / enum / protocol、函数 / 方法 / init / 属性、模块 import、继承 / protocol 实现与明确调用候选 |
+| Elixir | `.ex`、`.exs`（`mix.exs` 作清单） | module / protocol / impl、函数 / 私有函数 / 多 clause / macro / struct / type、alias / import、pipeline 与显式 remote 候选 |
+| Haskell | `.hs`、`.lhs` | module / import、函数 / 多方程 / 签名、data / newtype / type / class / instance / constructor 与直接命名应用候选 |
+| Scala | `.scala`、`.sc` | package、class / trait / object / enum、函数 / 方法 / 构造器 / 属性、import / alias、继承与显式类型调用候选 |
+| Ruby | `.rb`、`.rake`、`.gemspec`、`Rakefile` | class / module / reopen / singleton 方法 / initialize、继承 / include / extend、字面 require 与已知 receiver 候选 |
+| Odin | `.odin` | package / procedure、struct / union / enum / 字段 / 常量、字面相对目录 import、类型与显式调用候选 |
+| Zig | `.zig`（`build.zig` 作清单） | fn、struct / union / enum / opaque / error 容器、字段 / 方法 / 常量、字面 `@import` 与显式类型调用候选 |
 | TypeScript | `.ts`、`.mts`、`.cts`，含声明文件 | 函数、类、接口、类型别名、枚举、变量、导入导出及类型使用 |
 | JavaScript | `.js`、`.mjs`、`.cjs` | 函数、箭头函数、类、方法、变量、模块导入导出与调用 |
 | React | `.tsx`、`.jsx` | 组件、JSX 组件使用、组件内调用与 Hook 调用线索 |
@@ -105,6 +122,8 @@ TypeScript、JavaScript 与 React 使用内置 Oxc 语法分析器；分析在�
 | HTML 基础 | `.html`、`.htm` | 元素结构与本地脚本、样式等资源依赖 |
 | CSS 基础 | `.css` | 选择器、样式变量与样式依赖 |
 | 样式预处理语言 | `.scss`、`.sass`、`.less`、`.styl`、`.stylus` | 文件识别、可识别依赖、源码阅读及 AI 上下文 |
+
+新增语言中的 mixin、extension 与类型别名有独立中文标签，并纳入类型筛选。按文件扩展名统计语言时，`Package.swift`、`mix.exs`、`build.zig` 作为配置文件处理；`.C` / `.H` 的 C++ 标识保留，不因 Windows 路径去重而变成 C。
 
 JVM 语言的类、接口、record、注解、单例对象、字段、属性和构造器具有相应节点类型；方法和构造器可进入阅读路线，结构节点和源码定位保留当前版本证据。
 
@@ -208,7 +227,7 @@ AI 结果保留项目、请求、图快照和来源引用。过期、取消、�
 
 依赖 Rust、wasm32-wasip2、Bun 及与 OpenIDEA 对应的 openidea-plugin CLI。当前 Cargo.lock 锁定 v0.1.60 SDK，插件要求公开 API 1.23 及以上的兼容宿主。开发页面为 web/index.html；发布入口 web/atlas.html 由构建脚本合并样式与模块生成，避免 Windows WebView2 弹出窗口中的跨源 iframe 无法加载子资源。修改前端后必须重新生成并检查发布页面。
 
-Groovy 的 Tree-sitter 语法树依赖 C 编译器：本机测试使用平台工具链（Windows 为 MSVC），Wasm 构建使用 **WASI SDK 35**。源码分析本身不需要 JDK、Groovy 或 Kotlin 运行时。Windows 下在当前 PowerShell 中设置目标专用的 CC、AR 与 sysroot，再通过 CLI 构建和检查插件。
+Groovy 与新增十五类语言的 Tree-sitter 语法树依赖 C 编译器：本机测试使用平台工具链（Windows 为 MSVC），Wasm 构建使用 **WASI SDK 35**。源码分析本身不需要 JDK、Groovy、Kotlin、Python、Go、PHP、.NET 或新增语言的运行时。Windows 下在当前 PowerShell 中设置目标专用的 CC、AR 与 sysroot，再通过 CLI 构建和检查插件。
 
 ~~~powershell
 # cargo、rustup 与 openidea-plugin 需在 PATH 中。

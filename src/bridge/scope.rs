@@ -216,6 +216,10 @@ fn list_targets(
     Ok((ordered, clipped, signature))
 }
 
+fn parent_path_for_manifest(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
 impl ScopeRun {
     pub(super) fn new(
         project: &Project,
@@ -300,7 +304,7 @@ impl ScopeRun {
         stable_id(
             "scope-snapshot",
             &json!({
-                "version":"multilanguage-direct-inputs-v2",
+                "version":"multilanguage-direct-inputs-v3",
                 "projectId":self.project_id,"root":self.root,"scope":self.scope,
                 "config":self.config,"listing":self.listing_hash,"cursor":cursor,"inputs":ledger,
             })
@@ -320,13 +324,16 @@ impl ScopeRun {
         let mut affected = self.scope.contains_path(&path) || self.ledger.contains_key(&path);
         let mut directory = self.scope.path.as_str();
         while !affected {
-            affected = language::CONTEXT_NAMES.iter().copied().any(|name| {
-                path == if directory.is_empty() {
-                    name.into()
-                } else {
-                    format!("{directory}/{name}")
-                }
-            }) || (!directory.is_empty() && path == format!("{directory}.rs"));
+            affected = (language::is_named_manifest(&path)
+                && parent_path_for_manifest(&path) == directory)
+                || language::CONTEXT_NAMES.iter().copied().any(|name| {
+                    path == if directory.is_empty() {
+                        name.into()
+                    } else {
+                        format!("{directory}/{name}")
+                    }
+                })
+                || (!directory.is_empty() && path == format!("{directory}.rs"));
             if affected || directory.is_empty() {
                 break;
             }
