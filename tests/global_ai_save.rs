@@ -66,6 +66,25 @@ fn project(host: &MockHost) {
     host.add_file("src/lib.rs", "pub fn sample() {}\n");
 }
 #[test]
+fn first_global_read_without_a_project_returns_a_valid_unsaved_default() {
+    let host = MockHost::install().with_capabilities(GLOBAL);
+    host.set_project_root(None);
+    let mut plugin = activate(&host);
+    let read = reply(&mut plugin, &host, "get-ai-config", json!({}));
+    assert_eq!(read["ok"], true);
+    let update = &read["data"]["globalAiUpdate"];
+    assert_eq!(update["config"]["mode"], "host-agent");
+    assert_eq!(update["config"]["secretName"], SECRET);
+    assert_eq!(update["configurationSaved"], false);
+    assert_eq!(update["apiSecretSet"], false);
+    assert_eq!(update["overviewConfig"]["configReady"], false);
+    assert!(
+        host.storage().is_empty(),
+        "reading defaults must not commit them globally"
+    );
+}
+
+#[test]
 fn no_project_or_project_capability_is_needed_to_save_model_and_key() {
     let host = MockHost::install().with_capabilities(GLOBAL);
     host.set_project_root(None);

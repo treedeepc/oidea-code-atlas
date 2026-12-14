@@ -58,6 +58,8 @@ impl ResourceLimiter for TrackedLimits {
         self.inner.memories()
     }
 }
+mod ai_model;
+
 struct State {
     wasi: WasiCtx,
     table: ResourceTable,
@@ -68,6 +70,7 @@ struct State {
     files: Vec<PathBuf>,
     timers: VecDeque<String>,
     storage: BTreeMap<String, String>,
+    ai_model: Option<ai_model::Fixture>,
     last_import: String,
     last_remaining: u64,
     active_fuel: u64,
@@ -259,6 +262,17 @@ fn host(
             "IMPORT call={} {iface}/{name} fuel={remaining} since_last={delta} path={summary}",
             c.data().calls
         );
+    }
+    if let Some(value) = ai_model::host(&mut c, iface, name, args)? {
+        if let Some(value) = value {
+            if result.len() != 1 {
+                return Err(err("wrong AI fixture result arity"));
+            }
+            result[0] = value;
+        } else if !result.is_empty() {
+            return Err(err("missing AI fixture return"));
+        }
+        return Ok(());
     }
     let value = match (iface, name) {
         ("invocation", "[method]invocation.project") => {
@@ -695,8 +709,10 @@ fn main() -> Result<()> {
     let fixture = args.get(2).map(String::as_str).unwrap_or("fixture");
     let output = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("baseline"));
     let mode = args.get(5).map(String::as_str).unwrap_or("scope");
-    if !matches!(mode, "scope" | "full" | "ai-scope") {
-        return Err(err("mode must be scope, full or ai-scope"));
+    if !matches!(mode, "scope" | "full" | "ai-scope") && !ai_model::configured(mode) {
+        return Err(err(
+            "mode must be scope, full, ai-scope, ai-model-save/read/run",
+        ));
     }
     let project_id = args.get(6).map(String::as_str).unwrap_or("");
     if mode != "scope" && !project_id.starts_with("project-") {
@@ -792,6 +808,15 @@ fn main() -> Result<()> {
     linker.allow_shadowing(false);
     let stderr = MemoryOutputPipe::new(64 << 10);
     let wasi = WasiCtx::builder().stderr(stderr.clone()).build();
+    let ai_model = if ai_model::configured(mode) {
+        Some(ai_model::Fixture::load(
+            mode,
+            &output,
+            args.get(7).map(String::as_str).unwrap_or(""),
+        )?)
+    } else {
+        None
+    };
     let state = State {
         wasi,
         table: ResourceTable::new(),
@@ -821,8 +846,12 @@ fn main() -> Result<()> {
                 .to_string(),
             )])
         } else {
-            BTreeMap::new()
+            ai_model
+                .as_ref()
+                .map(|fixture| fixture.storage.clone())
+                .unwrap_or_default()
         },
+        ai_model,
         last_import: String::new(),
         last_remaining: NORMAL,
         active_fuel: NORMAL,
@@ -860,6 +889,9 @@ fn main() -> Result<()> {
     if mode == "ai-scope" {
         caps.push("agents");
     }
+    if ai_model::configured(mode) {
+        caps.extend(["secrets", "net:127.0.0.1"]);
+    }
     let context = record(vec![
         ("plugin-id", Val::String("treedeep.atlas".into())),
         ("plugin-version", Val::String("0.1.28".into())),
@@ -872,6 +904,9 @@ fn main() -> Result<()> {
     let run = (|| -> Result<()> {
         invoke(&instance, &mut store, "lifecycle", "activate", &[context])?;
         let inv: ResourceAny = Resource::<()>::new_own(1).try_into_resource_any(&mut store)?;
+        if ai_model::configured(mode) {
+            return ai_model::run(&instance, &mut store, inv, mode, project_id);
+        }
         if mode == "ai-scope" {
             run_ai_scope(&instance, &mut store, inv, project_id)?;
             return Ok(());
@@ -1008,6 +1043,7 @@ fn main() -> Result<()> {
         "WASM_STDERR {}",
         String::from_utf8_lossy(&stderr.contents())
     );
+    ai_model::write_stats(store.data())?;
     run
 }
 

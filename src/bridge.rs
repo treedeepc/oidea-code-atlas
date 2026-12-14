@@ -1816,9 +1816,15 @@ impl AtlasBridge {
         payload: &Value,
     ) -> Result<Value> {
         let kind = required(payload, "kind")?;
-        // 总览会校验多份源码并等待模型响应头，使用宿主正式任务预算；函数退出即结束任务。
-        let overview_task =
-            (kind == ai::overview::KIND).then(|| host::begin_task("Atlas：准备项目架构图", true));
+        // 各类解读都可能等待模型响应头，统一使用宿主公开后台预算；函数退出即结束任务。
+        let request_task = host::begin_task(
+            if kind == ai::overview::KIND {
+                "Atlas：准备项目架构图"
+            } else {
+                "Atlas：准备 AI 解读"
+            },
+            true,
+        );
         let ai_config = ai::request_config(&session.workspace.config.ai, kind)?;
         if !matches!(
             kind,
@@ -1867,13 +1873,10 @@ impl AtlasBridge {
             self.verify_anchor(session, project, anchor)?;
         }
         let context = ai::request_context(graph, &request)?;
-        if overview_task
-            .as_ref()
-            .is_some_and(|task| task.is_cancelled())
-        {
+        if request_task.is_cancelled() {
             return Err(BridgeError::new(
                 "REQUEST_CANCELLED",
-                "项目架构图生成已取消，尚未发送模型请求",
+                "AI 解读已取消，尚未发送模型请求",
             ));
         }
         let mode = ai_config.mode.clone();
@@ -1886,16 +1889,22 @@ impl AtlasBridge {
         let mut next = session.workspace.clone();
         next.requests.push(request.clone());
         self.commit(session, project, next, session.workspace.revision)?;
-        if let Some(task) = &overview_task {
-            if task.is_cancelled() {
-                self.ai_cancel(session, project, &request.id)?;
-                return Err(BridgeError::new(
-                    "REQUEST_CANCELLED",
-                    "项目架构图生成已取消，尚未发送模型请求",
-                ));
-            }
-            task.report(0, Some(1), Some("正在连接模型服务"));
+        if request_task.is_cancelled() {
+            self.ai_cancel(session, project, &request.id)?;
+            return Err(BridgeError::new(
+                "REQUEST_CANCELLED",
+                "AI 解读已取消，尚未发送模型请求",
+            ));
         }
+        request_task.report(
+            0,
+            Some(1),
+            Some(if mode == "host-agent" {
+                "正在准备 IDE Agent 解读"
+            } else {
+                "正在连接模型服务"
+            }),
+        );
         let mcp_available = mode == "host-agent" && host::mcp_stdio_command().is_some();
         let launch: Result<Option<String>> = if mode == "host-agent" {
             // 提前创建空的专用派生文件；不截断已有回执，也不改任何项目源码。
@@ -1925,15 +1934,12 @@ impl AtlasBridge {
                         .map_err(BridgeError::from)
                 })
         };
-        if overview_task
-            .as_ref()
-            .is_some_and(|task| task.is_cancelled())
-        {
+        if request_task.is_cancelled() {
             self.streams.cancel(&request.id);
             self.ai_cancel(session, project, &request.id)?;
             return Err(BridgeError::new(
                 "REQUEST_CANCELLED",
-                "项目架构图生成已取消，已停止接收模型响应",
+                "AI 解读已取消，已停止接收模型响应",
             ));
         }
         let task_id = match launch {

@@ -82,3 +82,21 @@ total_fuel 汇总一整个调用中各检查点之间的消耗，因此可以大
 ~~~text
 2a98b4e0174528cd6a1070fd1319bc6c5704317701a9251d6faec730a3e75f43
 ~~~
+
+## 全局模型与 AI 完整结果的真实组件检查
+
+`ai-model-smoke.mjs` 使用真实 Wasm component 与独立的 loopback HTTP 服务，验证全局模型无项目保存、进程重启后的读取，以及两个不同项目复用配置后得到完整 AI 结果。所有输入均为脚本生成的 Python fixture；只有固定合成密钥被接受，磁盘仅记录密钥存在标志，不读取用户密钥或实际 IDE 存储。
+
+先使用本目录的 Cargo manifest 构建 harness，然后运行：
+
+```powershell
+node tools/wasm-fuel/ai-model-smoke.mjs --harness <atlas-fuel-repro.exe的实际路径> --wasm <plugin.wasm的实际路径>
+```
+
+加 `--protocol responses` 可验证 Responses SSE，默认验证 Chat Completions SSE。服务器仅监听随机的 `127.0.0.1` 端口，响应头实际延迟 6 秒，正文分段发送。组件必须请求 30 秒连接等待，并通过公开 Task 接口取得默认 60 秒调用预算；普通调用仍从 5 秒和 5B fuel 开始，没有提高 Wasm 运行额度。源码准备与 AI 发起分属不同调用，避免目录解析任务替模型连接掩盖普通调用超时。6 秒试验实际验证越过普通 5 秒预算；30 秒为组件请求参数的实测断言，并未等待满 30 秒。
+
+脚本启动新进程检查配置回读；每个项目要求收到组件校验后的 completed 回包、真实源码引用和正式解读，并在同一组件实例再次读取状态确认结果已保存；AI 结果跨进程恢复不在本测试范围内。公开配置保存在本轮生成的 `global-model-fixture.json`，项目结果仍限制在各 fixture 的 `.atlas`。所有进程、逐调用资源测量、消息和汇总都保存到新的 `dist/fuel-repro/ai-model-smoke-*/` 目录。
+
+对确实存在连接超时问题的旧组件可加 `--expect-failure` 保留失败基线；此模式必须已通过无项目保存和新进程回读、实际且仅发出一次 loopback 请求，剩余调用预算不超过 5 秒且低于 6 秒响应延迟，尚未收到响应头且没有完成结果，并从日志确认明确超时。初始化、解析或普通构建失败不能被算作有效失败基线。
+
+这项检查覆盖真实 component、磁盘回读、HTTP 传输、SSE 解析、结果校验及保存。宿主 API 实现为隔离测试程序，不能替代真实 IDE 的系统密钥链、网络授权 UI 或外部模型供应商的连通性验收。原有 scope、full 和 ai-scope 模式继续不提供网络接口。

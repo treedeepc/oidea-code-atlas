@@ -634,7 +634,8 @@ impl StreamJob {
             .header("Accept", "text/event-stream, application/json")
             .header("Authorization", &authorization);
         // 两种协议都优先请求流式；忽略 stream 的兼容服务仍可返回受独立缓冲预算约束的 JSON。
-        request.timeout_ms = Some(8000);
+        // 连接建立在公开任务预算内等待；正文仍由有界定时轮询处理。
+        request.timeout_ms = Some(30_000);
         let stream =
             host::fetch_stream(&request).map_err(|error| transport_error(error, &origin))?;
         if !(200..300).contains(&stream.status()) {

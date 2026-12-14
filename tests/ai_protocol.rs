@@ -277,7 +277,7 @@ fn host(content_type: &str, body: Vec<u8>) -> MockHost {
     host.set_secret(ai::SECRET_NAME, CREDENTIAL);
     let content_type = content_type.to_string();
     host.on_fetch(move |request| {
-        assert_eq!(request.timeout_ms, Some(8000));
+        assert_eq!(request.timeout_ms, Some(30_000));
         assert!(request.headers.iter().any(|(name, value)| {
             name == "Authorization" && value == &format!("Bearer {CREDENTIAL}")
         }));
@@ -464,6 +464,46 @@ fn request_bodies_use_the_selected_protocol_without_extra_model_calls() {
             assert!(body.get("input").is_none());
             assert_eq!(body["messages"][0]["role"], "system");
         }
+        drop(job);
+        assert_eq!(host.requests().len(), 1);
+    }
+}
+
+#[test]
+fn compatible_requests_preserve_source_languages_without_assuming_rust() {
+    for route in ["responses", "chat/completions"] {
+        let host = host(
+            "application/json",
+            response(&result().to_string()).to_string().into_bytes(),
+        );
+        let mut multilingual = context();
+        multilingual["sources"] = json!([
+            {"key":"source-python", "anchor":{"language":"python", "path":"main.py", "excerpt":"def greet(): return 'hello'"}},
+            {"key":"source-swift", "anchor":{"language":"swift", "path":"App.swift", "excerpt":"func greet() -> String { \"hello\" }"}}
+        ]);
+        let job = StreamJob::open(ROOT, &config(route), &multilingual).unwrap();
+        let requests = host.requests();
+        let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        let (instructions, input) = if route == "responses" {
+            (
+                &body["instructions"],
+                &body["input"][0]["content"][0]["text"],
+            )
+        } else {
+            (
+                &body["messages"][0]["content"],
+                &body["messages"][1]["content"],
+            )
+        };
+        let instructions = instructions.as_str().unwrap();
+        assert!(
+            !instructions.contains("Rust"),
+            "the system prompt must not override actual source languages"
+        );
+        assert!(instructions.contains("language"));
+        let input = input.as_str().unwrap();
+        assert!(input.contains("main.py") && input.contains("App.swift"));
+        assert!(input.contains("source-python") && input.contains("source-swift"));
         drop(job);
         assert_eq!(host.requests().len(), 1);
     }

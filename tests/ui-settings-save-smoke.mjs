@@ -178,6 +178,44 @@ export async function verifySettingsSave(page, check, screenshots) {
   check(await page.locator("#config-model").inputValue() === "saved-in-another-window", "返回窗口和打开设置均重新读取其他窗口保存的全局模型");
   await close();
   await page.locator('[data-inspector="analysis"]').click();
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__;
+    memory.secretSet = false; memory.state.capabilities.apiSecretSet = false;
+  });
+  await page.locator("#ai-send").click();
+  await form.waitFor();
+  check(await count("ai-request") === 0 && (await status.textContent()).includes("宿主尚未保存密钥"),
+    "仅有地址与模型而缺少密钥时明确引导补充，不发出必然失败的 AI 请求");
+  await page.evaluate(() => {
+    const memory = window.__ATLAS_TEST__, original = window.openidea.postMessage.bind(window.openidea);
+    memory.secretSet = true; memory.state.capabilities.apiSecretSet = true;
+    window.openidea.postMessage = raw => {
+      const message = JSON.parse(raw);
+      if (message.type === "get-ai-config" && memory.failGlobalRead) {
+        memory.failGlobalRead = false;
+        queueMicrotask(() => memory.emit({ requestId: message.requestId, type: message.type, ok: false,
+          error: { code: "GLOBAL_MODEL_READ_FAILED", message: "合成宿主读取失败" } }));
+      } else original(raw);
+    };
+  });
+  await close(); await open();
+  await page.locator("#config-model").fill("draft-kept-after-read-error");
+  await page.evaluate(() => {
+    window.__ATLAS_TEST__.failGlobalRead = true;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => document.getElementById("settings-status").textContent.includes("GLOBAL_MODEL_READ_FAILED"));
+  check(await page.locator("#config-model").inputValue() === "draft-kept-after-read-error" &&
+    (await page.locator("#ai-backend-description").textContent()).includes("saved-in-another-window") &&
+    await count("ai-request") === 0, "全局读取失败清晰显示错误，保留模型草稿与先前生效配置");
+  await close();
+  await page.evaluate(() => { window.__ATLAS_TEST__.failGlobalRead = true; });
+  await page.locator("#ai-send").click();
+  await page.waitForFunction(() => document.getElementById("toast-region").textContent.includes("GLOBAL_MODEL_READ_FAILED"));
+  check(await form.isHidden() && await count("ai-request") === 0,
+    "AI 发起前读取失败只报告原因，不重复弹设置或提交模型请求");
+  await open();
+  await page.locator("#config-model").fill("saved-in-another-window"); await save(); await close();
   await page.locator("#ai-send").click();
   await page.waitForFunction(() => window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request"));
   check(await form.isHidden(), "保存成功后点击 AI 解读正常提交请求，不再循环弹出配置");

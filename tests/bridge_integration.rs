@@ -607,7 +607,7 @@ fn compatible(
         serde_json::from_value(node(state, "greet")["source"].clone()).unwrap();
     let citation = ai::anchor_key(&anchor);
     host.on_fetch(move |request| {
-        assert_eq!(request.timeout_ms, Some(8000));
+        assert_eq!(request.timeout_ms, Some(30_000));
         assert!(
             request
                 .headers
@@ -666,6 +666,179 @@ fn compatible_sse_completes_on_timer_and_secret_stays_out_of_workspace() {
             .contains("test-only-not-a-real-credential")
     );
     assert!(!host.timers().contains_key(&current_stream_timer(&host)));
+}
+
+#[test]
+fn compatible_connections_use_background_budget_and_release_task_after_headers() {
+    for continued in [false, true] {
+        let (host, mut plugin, state, pending) = if continued {
+            let (host, plugin, state, pending) = api_pending_fixture();
+            (
+                api_network_capabilities(host, true),
+                plugin,
+                state,
+                Some(pending),
+            )
+        } else {
+            let (host, mut plugin, state) = setup();
+            let (host, state) = compatible(host, &mut plugin, &state, sse_result);
+            (host, plugin, state, None)
+        };
+        let tasks_before = host.tasks().len();
+        host.on_fetch(move |_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/event-stream".into())],
+                body: sse_result("source-test"),
+            })
+        });
+        if let Some(pending) = pending {
+            plugin
+                .run_command(
+                    "continue-api-request",
+                    &host.invocation(),
+                    pending["id"].as_str(),
+                )
+                .unwrap();
+        } else {
+            let started = start_ai(&mut plugin, &host, &state);
+            assert_eq!(started["request"]["status"], "streaming");
+        }
+        assert_eq!(host.requests().len(), 1);
+        let tasks = host.tasks();
+        assert!(
+            tasks[tasks_before..].iter().any(|task| task
+                .reports
+                .iter()
+                .any(|(_, _, message)| message.as_deref() == Some("正在连接模型服务"))),
+            "model connection must report under the public background-task budget"
+        );
+        assert_eq!(host.requests()[0].timeout_ms, Some(30_000));
+        assert!(
+            tasks.iter().all(|task| task.ended),
+            "stream polling must not retain a synchronous background task"
+        );
+    }
+}
+
+#[test]
+fn failed_model_connection_releases_task_without_automatic_retry() {
+    for continued in [false, true] {
+        let (host, mut plugin, state, pending) = if continued {
+            let (host, plugin, state, pending) = api_pending_fixture();
+            (
+                api_network_capabilities(host, true),
+                plugin,
+                state,
+                Some(pending),
+            )
+        } else {
+            let (host, mut plugin, state) = setup();
+            let (host, state) = compatible(host, &mut plugin, &state, sse_result);
+            (host, plugin, state, None)
+        };
+        let tasks_before = host.tasks().len();
+        host.on_fetch(move |_| {
+            Ok(HttpResponse {
+                status: 503,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: b"{}".to_vec(),
+            })
+        });
+        if let Some(pending) = pending {
+            let error = plugin
+                .run_command(
+                    "continue-api-request",
+                    &host.invocation(),
+                    pending["id"].as_str(),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("AI_HTTP"));
+        } else {
+            let reply = send(
+                &mut plugin,
+                &host,
+                "ai-request",
+                json!({"nodeIds":[node(&state, "greet")["id"]], "kind":"explain", "question":"Explain this function"}),
+            );
+            assert_eq!(reply["error"]["code"], "AI_HTTP");
+        }
+        assert_eq!(host.requests().len(), 1);
+        let tasks = host.tasks();
+        assert!(tasks.len() > tasks_before);
+        assert!(tasks.iter().all(|task| task.ended));
+        let state = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(state["workspace"]["requests"][0]["status"], "failed");
+        assert!(
+            state["workspace"]["analyses"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(host.timers().keys().all(|key| !key.starts_with("atlas-ai")));
+    }
+}
+
+#[test]
+fn global_model_save_immediately_drives_the_selected_model_and_secret() {
+    let (host, mut plugin, state) = setup();
+    let (host, state) = compatible(host, &mut plugin, &state, sse_result);
+    let anchor: SourceAnchor =
+        serde_json::from_value(node(&state, "greet")["source"].clone()).unwrap();
+    let citation = ai::anchor_key(&anchor);
+    success(
+        &mut plugin,
+        &host,
+        "save-ai-config",
+        json!({
+            "ai":{"mode":"compatible-api", "endpoint":"https://model.example/v1/responses",
+                "model":"new-global-model", "secretName":ai::SECRET_NAME},
+            "secretValue":"replacement-fixture-only"
+        }),
+    );
+    host.on_fetch(move |request| {
+        assert_eq!(request.url, "https://model.example/v1/responses");
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["model"], "new-global-model");
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization"
+                    && value == "Bearer replacement-fixture-only")
+        );
+        let result =
+            json!({"title":"Global model roundtrip", "markdown":"The selected model is effective.",
+            "citations":[citation]})
+            .to_string();
+        let response = json!({"type":"response.completed", "response":{
+            "status":"completed", "error":null, "incomplete_details":null,
+            "output":[{"type":"message", "role":"assistant", "status":"completed",
+                "content":[{"type":"output_text", "text":result}]}]
+        }});
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/event-stream".into())],
+            body: format!("event: response.completed\ndata: {response}\n\n").into_bytes(),
+        })
+    });
+    let started = start_ai(&mut plugin, &host, &state);
+    assert_eq!(started["request"]["status"], "streaming");
+    let timer = host.fire_timer(&current_stream_timer(&host)).unwrap();
+    plugin.handle_events(&[timer], &host.invocation());
+    let state = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(state["workspace"]["requests"][0]["status"], "completed");
+    assert_eq!(
+        state["workspace"]["analyses"][0]["title"],
+        "Global model roundtrip"
+    );
+    assert_eq!(host.requests().len(), 1);
+    assert!(!state.to_string().contains("replacement-fixture-only"));
+    assert!(
+        host.storage()
+            .values()
+            .all(|value| !value.contains("replacement-fixture-only"))
+    );
 }
 
 #[test]

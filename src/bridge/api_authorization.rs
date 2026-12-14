@@ -365,20 +365,23 @@ impl AtlasBridge {
     ) -> Result<Value> {
         // 查找严格限于本次 invocation 的项目，不能从其它已打开项目寻找同名请求。
         let request = self.pending_api_request(session, id)?;
-        let overview_task = (request.kind == ai::overview::KIND)
-            .then(|| host::begin_task("Atlas：继续生成项目架构图", true));
+        let request_task = host::begin_task(
+            if request.kind == ai::overview::KIND {
+                "Atlas：继续生成项目架构图"
+            } else {
+                "Atlas：继续 AI 解读"
+            },
+            true,
+        );
         if session.dirty {
             self.refresh(session, project)?;
         }
         let context = self.api_authorization_context(session, project, &request)?;
-        if overview_task
-            .as_ref()
-            .is_some_and(|task| task.is_cancelled())
-        {
+        if request_task.is_cancelled() {
             self.ai_cancel(session, project, id)?;
             return Err(BridgeError::new(
                 "REQUEST_CANCELLED",
-                "项目架构图生成已取消，尚未发送模型请求",
+                "AI 解读已取消，尚未发送模型请求",
             ));
         }
         let config = ai::request_config(&session.workspace.config.ai, &request.kind)?;
@@ -399,27 +402,22 @@ impl AtlasBridge {
         item.api_authorization = None;
         item.error = None;
         self.commit(session, project, next, session.workspace.revision)?;
-        if let Some(task) = &overview_task {
-            if task.is_cancelled() {
-                self.ai_cancel(session, project, id)?;
-                return Err(BridgeError::new(
-                    "REQUEST_CANCELLED",
-                    "项目架构图生成已取消，尚未发送模型请求",
-                ));
-            }
-            task.report(0, Some(1), Some("正在连接模型服务"));
+        if request_task.is_cancelled() {
+            self.ai_cancel(session, project, id)?;
+            return Err(BridgeError::new(
+                "REQUEST_CANCELLED",
+                "AI 解读已取消，尚未发送模型请求",
+            ));
         }
+        request_task.report(0, Some(1), Some("正在连接模型服务"));
         let launched =
             ai::StreamJob::open(&session.root, &config, &context).map_err(BridgeError::from);
-        if overview_task
-            .as_ref()
-            .is_some_and(|task| task.is_cancelled())
-        {
+        if request_task.is_cancelled() {
             drop(launched);
             self.ai_cancel(session, project, id)?;
             return Err(BridgeError::new(
                 "REQUEST_CANCELLED",
-                "项目架构图生成已取消，已停止接收模型响应",
+                "AI 解读已取消，已停止接收模型响应",
             ));
         }
         let job = match launched {

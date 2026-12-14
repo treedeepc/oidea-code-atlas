@@ -1524,6 +1524,7 @@ function makeFocusNotesFixture() {
 
 function makeApiPermissionFixture() {
   const fixture = makeFixture(), source = fixture.graph.nodes.find(node => node.id === "build").source;
+  fixture.capabilities = { ...fixture.capabilities, apiSecretSet: true };
   fixture.workspace.view.tab = "map"; fixture.workspace.view.selectedNode = "build";
   fixture.workspace.config.ai = { ...fixture.workspace.config.ai, mode: "compatible-api",
     endpoint: "https://api.deepseek.com", model: "fixture-model", secretName: "fixture-key" };

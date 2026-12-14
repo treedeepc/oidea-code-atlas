@@ -116,7 +116,7 @@ impl AtlasBridge {
             ));
         }
         let saved = global_ai::get()?;
-        let config = saved.clone().unwrap_or_default();
+        let config = saved.clone().unwrap_or_else(|| AtlasConfig::default().ai);
         Ok(self.global_ai_response(self.global_ai_update(
             Some(&config),
             Some(saved.is_some()),

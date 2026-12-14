@@ -2,6 +2,8 @@
 
 更新日期：2026-12-14。
 
+全局模型设置、首次默认值、普通 AI 慢连接及多语言提示词的后续修复和最终组件验证见 [全局模型设置与 AI 解读收尾验证](model-settings-verification-2026-12-14.md)。本文保留语言支持整合阶段的构建与测试记录。
+
 Atlas 新增 Python、Go、PHP、C#、C、C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 的静态分析入口，保留原有 Rust、Java、Kotlin、Groovy、前端与样式分析。所有声明和关系都来自实际读取的文件；语法关系标记为候选，可以从源码位置复核。
 
 ## 如何进入
