@@ -319,6 +319,118 @@ fn invalid_model_or_key_never_changes_persisted_state() {
     }
 }
 #[test]
+fn inactive_api_drafts_do_not_block_agent_or_disabled_settings() {
+    let host = MockHost::install().with_capabilities(GLOBAL);
+    host.set_project_root(None);
+    host.set_secret(SECRET, "kept-inactive-draft-fixture-key");
+    let mut plugin = activate(&host);
+    for mode in ["host-agent", "disabled"] {
+        let draft = json!({"mode":mode,"providerId":"configured-agent",
+            "endpoint":"unfinished-api-endpoint","model":"","secretName":SECRET});
+        let response = reply(&mut plugin, &host, "save-ai-config", json!({"ai":draft}));
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["data"]["globalAiUpdate"]["config"], draft);
+        assert_eq!(response["data"]["globalAiUpdate"]["secretUpdated"], false);
+        assert!(host::secret_is_set(SECRET));
+        let previous = host.storage().get(KEY).cloned().unwrap();
+        let mut restarted = activate(&host);
+        let read = reply(&mut restarted, &host, "get-ai-config", json!({}));
+        assert_eq!(read["data"]["globalAiUpdate"]["config"], draft);
+
+        let mut active = draft;
+        active["mode"] = json!("compatible-api");
+        let failed = reply(
+            &mut restarted,
+            &host,
+            "save-ai-config",
+            json!({"ai":active}),
+        );
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert_eq!(failed["error"]["code"], "AI_CONFIG");
+        assert_eq!(host.storage().get(KEY).unwrap(), &previous);
+    }
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn inactive_api_drafts_can_save_an_explicit_key_without_exposing_it() {
+    let host = MockHost::install().with_capabilities(GLOBAL);
+    host.set_project_root(None);
+    host.declare_secret(SECRET);
+    let mut plugin = activate(&host);
+    let fake = "explicit-inactive-api-draft-fixture-key";
+    for mode in ["host-agent", "disabled"] {
+        let response = reply(
+            &mut plugin,
+            &host,
+            "save-ai-config",
+            json!({"ai":{"mode":mode,"providerId":"configured-agent",
+                "endpoint":"unfinished-api-endpoint","model":"","secretName":SECRET},
+                "secretValue":fake}),
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(
+            response["data"]["globalAiUpdate"]["configurationSaved"],
+            true
+        );
+        assert_eq!(response["data"]["globalAiUpdate"]["secretUpdated"], true);
+        assert_eq!(response["data"]["globalAiUpdate"]["apiSecretSet"], true);
+        assert!(host::secret_is_set(SECRET));
+    }
+    assert!(host.storage().values().all(|raw| !raw.contains(fake)));
+    assert!(
+        host.view_messages()
+            .iter()
+            .all(|(_, raw)| !raw.contains(fake))
+    );
+    assert!(host.logs().iter().all(|(_, raw)| !raw.contains(fake)));
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn inactive_model_fields_still_require_safe_structure_and_secret_text() {
+    let host = MockHost::install().with_capabilities(GLOBAL);
+    host.set_project_root(None);
+    host.set_secret(SECRET, "kept-structural-validation-fixture-key");
+    let mut plugin = activate(&host);
+    save(&mut plugin, &host, "before");
+    let previous = host.storage().get(KEY).cloned().unwrap();
+    for mode in ["host-agent", "disabled"] {
+        let draft = json!({"mode":mode,"providerId":"configured-agent",
+            "endpoint":"unfinished-api-endpoint","model":"","secretName":SECRET});
+        for (field, invalid) in [
+            ("providerId", json!("provider\nid")),
+            ("endpoint", json!("bad\nendpoint")),
+            ("model", json!("bad\nmodel")),
+            ("endpoint", json!("x".repeat(2049))),
+            ("model", json!("x".repeat(201))),
+            ("secretName", json!("undeclared-secret-slot")),
+        ] {
+            let mut unsafe_draft = draft.clone();
+            unsafe_draft[field] = invalid;
+            let response = reply(
+                &mut plugin,
+                &host,
+                "save-ai-config",
+                json!({"ai":unsafe_draft}),
+            );
+            assert_eq!(response["ok"], false, "{response}");
+            assert_eq!(response["error"]["code"], "AI_CONFIG");
+            assert_eq!(host.storage().get(KEY).unwrap(), &previous);
+        }
+        let invalid_key = reply(
+            &mut plugin,
+            &host,
+            "save-ai-config",
+            json!({"ai":draft,"secretValue":"bad\nfixture-key"}),
+        );
+        assert_eq!(invalid_key["error"]["code"], "INVALID_SECRET");
+        assert_eq!(host.storage().get(KEY).unwrap(), &previous);
+        assert!(host::secret_is_set(SECRET));
+    }
+}
+
+#[test]
 fn corrupt_global_record_can_be_repaired_without_loading_a_project() {
     let host = MockHost::install().with_capabilities(GLOBAL);
     host.set_project_root(None);

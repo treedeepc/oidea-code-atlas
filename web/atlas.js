@@ -37,7 +37,7 @@ const ui = {
   layout: null, visible: null, nodeMenu: null, graphNodes: new Map(), cancelGraphDrag: null, listOverride: null, navigationCollapsed: new Set(["dependencies"]), cancelPanelResize: null, flowIndex: -1, activeNoteId: null,
   noteDrafts: new Map(), notePreferences: new Map(), analysisNoteLinks: new Map(), readingDrafts: new Map(), reading: null,
   requestStreams: new Map(), aiResult: null, aiResultDrafts: new Map(), pending: new Set(), timers: new Map(), analysisBinding: null, retiredAnalysisTasks: new Set(), initialProject: null, runtimeReady: false, commandSelection: null,
-  viewDirty: false, settingsDirty: false, settingsEditVersion: 0, settingsFeedback: null, analysisSettingsDirty: false, analysisSettingsEditVersion: 0, globalModelUpdate: null, settingsForOverview: false, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
+  viewDirty: false, settingsDirty: false, settingsEditVersion: 0, settingsFeedback: null, analysisSettingsDirty: false, analysisSettingsEditVersion: 0, globalModelUpdate: null, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
   bannerNotice: null, dismissedBanners: new Set(), bannerRequests: new Map(),
   sourceNavigationRequest: null, sourceNavigationRetry: null,
   graphSelection: new Set(), suppressGraphMenuUntil: 0
@@ -3071,7 +3071,6 @@ function fillModelFields() {
   $("config-model").value = ai.model || "";
 }
 function openSettings(options = {}) {
-  ui.settingsForOverview = options?.forOverview === true;
   if (!ui.settingsDirty) fillModelFields();
   if (!ui.analysisSettingsDirty) {
     const analysis = state.workspace.config.analysis || {};
@@ -3081,21 +3080,18 @@ function openSettings(options = {}) {
   renderConfigMode();
   setSettingsStatus(isBusy("save-ai-config") ? "正在保存全局模型配置，请等待宿主确认。" :
     ui.settingsDirty ? "尚有未保存的全局模型草稿，关闭窗口后仍会保留。" :
-    "模型后端、地址、模型名称和密钥全局通用，可独立保存。", isBusy("save-ai-config") ? "saving" : "info");
+    "模型配置全局通用，可独立保存。", isBusy("save-ai-config") ? "saving" : "info");
   setAnalysisSettingsStatus(ui.analysisSettingsDirty ? "当前项目的分析设置有未保存修改。" :
     currentProject(state) ? "分析预算单独保存到当前项目。" : "打开项目后可保存该项目的分析设置。");
   if (!$("settings-dialog").open) $("settings-dialog").showModal();
-  if (ui.settingsForOverview) $("config-endpoint").focus();
+  if (options?.forOverview === true)
+    ($("config-mode").value === "compatible-api" ? $("config-endpoint") : $("config-mode")).focus();
   syncGlobalModel();
 }
 function renderConfigMode() {
   const mode = $("config-mode").value;
-  $("host-config").hidden = mode !== "host-agent" || ui.settingsForOverview;
-  const hasApi = Boolean(state.workspace.config.ai.endpoint || state.workspace.config.ai.model ||
-    $("config-endpoint").value.trim() || $("config-model").value.trim());
-  // 总览已配置后隐藏快捷入口；普通设置仍可修改其 API，同时保留节点的 IDE Agent 配置。
-  $("api-config").hidden = mode !== "compatible-api" && !ui.settingsForOverview && !(mode === "host-agent" && hasApi);
-  $("config-endpoint").disabled = $("api-config").hidden;
+  $("host-config").hidden = mode !== "host-agent";
+  $("api-config").hidden = mode !== "compatible-api";
   $("disabled-config").hidden = mode !== "disabled";
   renderSettingsDraft();
 }
@@ -3114,8 +3110,7 @@ function saveConfig(event) {
   event.preventDefault();
   if (isBusy("save-ai-config")) return;
   const config = { ai: readModelForm() }, secretValue = $("config-secret-value").value;
-  const editingApi = ! $("api-config").hidden && Boolean(config.ai.endpoint || config.ai.model);
-  if (config.ai.mode === "compatible-api" || secretValue || config.ai.mode !== "disabled" && (ui.settingsForOverview || editingApi)) {
+  if (config.ai.mode === "compatible-api") {
     let url;
     try { url = new URL(config.ai.endpoint); } catch { setSettingsStatus("请输入完整的模型 API 地址（Chat Completions 或 Responses）。", "error"); return; }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
@@ -3131,6 +3126,14 @@ function saveConfig(event) {
   const sent = send("save-ai-config", { ai: config.ai, ...(secretValue ? { secretValue } : {}) },
     { fingerprint: configFingerprint(config.ai), hasSecret: Boolean(secretValue), settingsEditVersion: ui.settingsEditVersion });
   if (!sent) setSettingsStatus("保存请求未发送成功，输入已保留。", "error");
+}
+function saveModelOnEnter(event) {
+  if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+      !(event.target instanceof HTMLInputElement) || !["text", "url", "password"].includes(event.target.type) ||
+      event.target.closest("#analysis-budget-settings")) return;
+  event.preventDefault();
+  if (!event.repeat) saveConfig(event);
 }
 function saveAnalysisConfig() {
   if (isBusy("save-config")) return;
@@ -3183,7 +3186,7 @@ function receiveGlobalSettings(message, entry) {
       toast(message);
     }
   }
-  renderStatus(); renderSettingsDraft(); renderAnalysis(); readingGuide.render(); renderArchitectureOverview();
+  renderStatus(); renderConfigMode(); renderAnalysis(); readingGuide.render(); renderArchitectureOverview();
   const action = entry?.globalAction;
   if (!message.error && message.ok !== false && merged && action &&
       action.projectId === currentProject(state) && action.root === state.projectRoot && action.snapshot === snapshot(state)) {
@@ -3325,6 +3328,7 @@ function setupEvents() {
     try { setImportContent(content); } catch (error) { $("import-status").textContent = errorMessage(error); }
   });
   $("confirm-import").addEventListener("click", confirmImport);
+  $("confirm-ai-result").addEventListener("click", confirmAiResult);
   $("ai-result-form").addEventListener("submit", confirmAiResult);
   $("ai-result-content").addEventListener("input", () => {
     const value = $("ai-result-content").value;
@@ -3408,15 +3412,20 @@ function setupEvents() {
   $("new-note").addEventListener("click", () => chooseNote(null));
   $("note-form").addEventListener("input", readNoteForm);
   $("note-form").addEventListener("change", readNoteForm);
+  $("save-note").addEventListener("click", saveNote);
   $("note-form").addEventListener("submit", saveNote);
   $("migrate-note").addEventListener("click", openMigration);
   $("confirm-migration").addEventListener("click", confirmMigration);
   $("new-reading").addEventListener("click", () => { createReading(); renderJournal(); $("reading-title").focus(); });
   $("reading-form").addEventListener("input", readReadingForm);
+  $("save-reading").addEventListener("click", saveReading);
   $("reading-form").addEventListener("submit", saveReading);
   $("reading-capture").addEventListener("click", captureReadingAnchors);
   $("settings-form").addEventListener("input", editSettings);
   $("settings-form").addEventListener("change", editSettings);
+  // 宿主禁止原生表单提交；点击与输入框 Enter 明确发送同一个保存请求。
+  $("save-config").addEventListener("click", saveConfig);
+  $("settings-form").addEventListener("keydown", saveModelOnEnter);
   $("settings-form").addEventListener("submit", saveConfig);
   $("save-analysis-config").addEventListener("click", saveAnalysisConfig);
   window.addEventListener("focus", () => syncGlobalModel());

@@ -1659,6 +1659,27 @@ fn archive_dense_batches_shrink_and_exceed_the_resident_edge_window_without_stop
             "the bounded preview can retain edge counts by compacting repeated anchors"
         );
         assert!(done["graph"].to_string().len() <= 12 * 1024 * 1024);
+        let coverage = &done["graph"]["coverage"];
+        assert!(coverage["budgetExceeded"].as_array().unwrap().is_empty());
+        let limitations = coverage["limitations"].as_array().unwrap();
+        assert!(
+            limitations
+                .iter()
+                .any(|line| { line.as_str().unwrap().starts_with("archive-working-set:") })
+        );
+        assert!(
+            limitations.iter().all(|line| {
+                ![
+                    "node-limit:",
+                    "edge-limit:",
+                    "graph-byte-limit:",
+                    "graph-json-limit:",
+                ]
+                .iter()
+                .any(|prefix| line.as_str().unwrap().starts_with(prefix))
+            }),
+            "completed archive previews must not retain historical display-budget failures: {limitations:?}"
+        );
         let mut restarted = Main::default();
         restarted.activate(&host.context("treedeep.atlas")).unwrap();
         let loaded = read_archived_file(&mut restarted, &host, "src/item_000.rs");

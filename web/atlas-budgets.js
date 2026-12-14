@@ -122,8 +122,9 @@ function structuredBudgetEntries(value) {
     ...(Number.isSafeInteger(entry.observed) && entry.observed >= 0 ? { observed: entry.observed } : {}) }));
 }
 
-function budgetDetails(coverage) {
+function budgetDetails(coverage, archivedPreview = false) {
   const raw = [...list(coverage?.limitations), ...list(coverage?.errors)]
+    .filter(line => !archivedPreview || !/^(node-limit|edge-limit|graph-byte-limit|graph-json-limit):/.test(string(line).trim()))
     .map(legacyBudgetReason).filter(Boolean);
   const structured = structuredBudgetEntries(coverage?.budgetExceeded);
   const entries = structured.length ? structured : raw.flatMap(reason => reason.entries);
@@ -232,7 +233,13 @@ export function analysisBudgetNotice(state) {
   if (state?.status === "loading" || !failure && state?.analysisProgress && !taskStopped) return null;
   if (!failure && (["stale", "error", "empty", "disconnected"].includes(state?.status) ||
       graph?.project?.id && graph.project.id !== projectId)) return null;
-  const details = failure || scopeDetails || budgetDetails(graph?.coverage);
+  // Completed archive previews may retain historical compaction diagnostics in old caches.
+  // Only a bound archive with explicit empty current evidence can supersede those graph limits.
+  const archivedPreview = archivedWindow && task?.status === "completed" && !failure && !taskStopped &&
+    cumulativeArchive.completed === cumulativeArchive.total && task.result?.completed === cumulativeArchive.completed &&
+    task.result?.total === cumulativeArchive.total && !taskLimits.length &&
+    Array.isArray(graph?.coverage?.budgetExceeded) && graph.coverage.budgetExceeded.length === 0;
+  const details = failure || scopeDetails || budgetDetails(graph?.coverage, archivedPreview);
   if (!details.entries.length && !details.reasons.length && !details.generic.length) return null;
   // 失败回包可能晚于设置修改；未随错误记录的预算不能用当前配置冒充本次实际值。
   const source = failure ? error?.analysisConfig || error?.config :

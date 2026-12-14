@@ -225,7 +225,7 @@
                   <div class="two-fields"><label class="field"><span>范围</span><select id="note-scope"><option value="library-source">源码理解</option><option value="project-usage">项目用法</option></select></label><label class="field"><span>状态</span><select id="note-status"><option value="draft">草稿</option><option value="verified">已验证</option><option value="question">待确认</option></select></label></div>
                   <label class="field"><span>标签<span class="field-hint">逗号分隔</span></span><input id="note-tags" placeholder="错误处理, 架构"></label>
                   <label class="field"><span>署名<span class="field-hint">可选</span></span><input id="note-author" maxlength="120" placeholder="作者"></label>
-                  <div class="form-actions"><span class="draft-state" id="note-dirty">尚未保存</span><button type="button" class="button small" id="migrate-note" hidden>关联当前版本</button><button type="submit" class="button primary small" id="save-note" disabled>保存修订</button></div>
+                  <div class="form-actions"><span class="draft-state" id="note-dirty">尚未保存</span><button type="button" class="button small" id="migrate-note" hidden>关联当前版本</button><button type="button" class="button primary small" id="save-note" disabled>保存修订</button></div>
                 </form>
                 <details id="note-history" class="note-history" hidden><summary>版本绑定与修订历史</summary><div id="note-history-list"></div></details>
               </section>
@@ -246,7 +246,7 @@
               <label class="field"><span>阅读摘要</span><textarea id="reading-summary" rows="6" placeholder="已经理解了哪些事实？用自己的话整理，保留需要回看的证据。"></textarea></label>
               <details class="reading-detail-fields" open><summary>把下一步说清楚</summary><div class="two-fields"><label class="field"><span>候选修改</span><textarea id="reading-changes" rows="3" placeholder="每行一个候选修改。"></textarea></label><label class="field"><span>约束</span><textarea id="reading-constraints" rows="3" placeholder="兼容性、范围与不应打破的约束。"></textarea></label><label class="field"><span>验证线索</span><textarea id="reading-verification" rows="3" placeholder="测试、调用点或待比对的行为。"></textarea></label><label class="field"><span>未解问题</span><textarea id="reading-questions" rows="3" placeholder="仍需追踪的问题，每行一条。"></textarea></label></div></details>
               <div class="reading-anchors-heading"><strong>版本引用</strong><button class="text-button" id="reading-capture" type="button">加入当前阅读路径</button></div><div id="reading-anchors" class="reading-anchors"></div>
-              <div class="form-actions reading-form-actions"><span class="help-text">保存在当前项目 .atlas/reading/</span><button class="button primary" type="submit" id="save-reading">保存阅读记录</button></div>
+              <div class="form-actions reading-form-actions"><span class="help-text">保存在当前项目 .atlas/reading/</span><button class="button primary" type="button" id="save-reading">保存阅读记录</button></div>
             </form>
           </div>
         </div>
@@ -265,7 +265,7 @@
     <form id="settings-form" novalidate>
       <div class="dialog-heading"><div><h2 id="settings-title">分析与 AI</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭设置">×</button></div>
       <div id="settings-body" class="settings-body" tabindex="0" role="region" aria-label="分析与 AI 设置内容">
-        <p class="help-text">模型后端、地址、模型名称和密钥全局通用，可独立保存；分析预算在下方单独保存到当前项目。IDE Agent 使用宿主配置，独立 API 密钥由 OpenIDEA 安全保存，所有项目通用。</p>
+        <p class="help-text">模型配置对所有项目生效；分析预算单独保存到当前项目。</p>
         <div class="settings-permissions"><span class="help-text">授权范围由 IDE 管理。</span><button class="text-button" id="plugin-permissions" type="button">插件权限</button></div>
         <label class="field"><span>模型后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
         <p id="settings-draft-status" class="inline-notice" role="status" aria-live="polite">设置修改在保存后生效。</p>
@@ -273,9 +273,8 @@
           <label class="field"><span>宿主提供方 ID</span><input id="config-provider" list="builtin-agent-providers" placeholder="选择内置 Agent 或填写自定义 provider ID" aria-describedby="provider-help" autocomplete="off"></label>
           <datalist id="builtin-agent-providers"><option value="claude" label="Claude Code"></option><option value="codex" label="Codex"></option><option value="deepseek-harness" label="DeepSeek Harness"></option><option value="opencode" label="OpenCode"></option><option value="hermes" label="Hermes Agent"></option></datalist>
           <p id="provider-help" class="help-text">内置选项；自定义 Agent 可填写 ID。此列表不表示 Agent 已安装或已登录。</p>
-          <p class="inline-notice">使用 IDE 已配置的 Agent，无需另填 API key。将所选代码和问题带入新任务，请在 IDE 中确认后发送；分析结果回写后会显示在 Atlas。</p>
         </div>
-        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com" aria-describedby="api-endpoint-help"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><label class="field"><span>API 密钥</span><input type="password" id="config-secret-value" placeholder="留空保留已保存密钥；填写后随全局模型配置一起保存" autocomplete="new-password" aria-describedby="api-endpoint-help"></label><p class="help-text" id="api-secret-status"></p><p class="help-text" id="api-endpoint-help">基础地址（如 https://api.deepseek.com）默认补 /chat/completions。完整端点可填 https://api.example.com/v1/chat/completions 或 https://api.example.com/v1/responses；自定义路径前缀会保留。点击底部「保存模型配置」将地址、模型和本次输入的密钥保存为全局设置；密钥留空会保留已有值。密钥由 OpenIDEA 安全管理，切换项目无需重复填写。</p></div>
+        <div id="api-config" hidden><label class="field"><span>API 地址（基础地址或完整端点）</span><input id="config-endpoint" type="url" placeholder="https://api.deepseek.com"></label><label class="field"><span>模型名称</span><input id="config-model" placeholder="填写明确的模型 ID" autocomplete="off"></label><label class="field"><span>API 密钥</span><input type="password" id="config-secret-value" placeholder="留空保留已保存密钥；填写后随全局模型配置一起保存" autocomplete="new-password" aria-describedby="api-secret-status"></label><p class="help-text" id="api-secret-status"></p></div>
         <div id="disabled-config" class="inline-notice" hidden>AI 已关闭（所有项目通用）。源码地图、笔记与阅读记录仍可使用。</div>
         <details class="analysis-config" id="analysis-budget-settings">
           <summary>分析范围与预算</summary>
@@ -297,7 +296,7 @@
           <p class="help-text analysis-budget-note" id="analysis-budget-help">源码和关系图按任务累计，分批保存；画布按当前阅读范围加载。实际用量与触限原因见预算详情。节点数据与关系数据的预算之和不能超过关系图总量；保存前会检查这项约束。</p>
         </details>
       </div>
-      <div class="form-actions"><span class="help-text" id="settings-status" role="status" aria-live="polite" aria-atomic="true">不会自动调用模型</span><button type="submit" class="button primary" id="save-config">保存模型配置</button></div>
+      <div class="form-actions"><span class="help-text" id="settings-status" role="status" aria-live="polite" aria-atomic="true">不会自动调用模型</span><button type="button" class="button primary" id="save-config">保存模型配置</button></div>
     </form>
   </dialog>
 
@@ -322,7 +321,7 @@
       <p class="help-text">粘贴此任务最终输出的 JSON。结果会绑定原请求与源码快照；源码变化时需重新发起解读。</p>
       <dl class="ai-result-context"><dt>任务</dt><dd id="ai-result-request-id"></dd><dt>源码快照</dt><dd id="ai-result-snapshot"></dd><dt>问题</dt><dd id="ai-result-question"></dd></dl>
       <label class="field"><span>Agent JSON 结果</span><textarea id="ai-result-content" rows="9" spellcheck="false" placeholder="粘贴 title、markdown、citations 等结果内容" aria-describedby="ai-result-status"></textarea></label>
-      <div class="form-actions"><span class="help-text" id="ai-result-status" aria-live="polite"></span><button class="button primary" type="submit" id="confirm-ai-result">接收并保存</button></div>
+      <div class="form-actions"><span class="help-text" id="ai-result-status" aria-live="polite"></span><button class="button primary" type="button" id="confirm-ai-result">接收并保存</button></div>
     </form>
   </dialog>
 

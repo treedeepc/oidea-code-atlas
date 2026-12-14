@@ -595,6 +595,24 @@ fn saved_budget_evidence(
         .collect()
 }
 
+// Display compaction does not consume the archive's cumulative budget.
+// Clear its text diagnostics with the structured evidence so old-cache readers cannot revive them.
+fn clear_preview_budget_diagnostics(coverage: &mut Coverage) {
+    coverage.budget_exceeded.clear();
+    for messages in [&mut coverage.limitations, &mut coverage.errors] {
+        messages.retain(|line| {
+            ![
+                "node-limit:",
+                "edge-limit:",
+                "graph-byte-limit:",
+                "graph-json-limit:",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        });
+    }
+}
+
 fn working_preview(previous: Option<Graph>, part: Graph, progress: &AnalysisProgress) -> Graph {
     let historical_errors = previous
         .as_ref()
@@ -630,7 +648,7 @@ fn working_preview(previous: Option<Graph>, part: Graph, progress: &AnalysisProg
     ));
     graph.coverage.limitations.truncate(256);
     // These limits bound the displayed projection, not the committed archive.
-    graph.coverage.budget_exceeded.clear();
+    clear_preview_budget_diagnostics(&mut graph.coverage);
     graph.coverage.files_analyzed = graph
         .nodes
         .iter()
@@ -663,7 +681,7 @@ fn preserve_archive_diagnostics(
         ));
     }
     let _ = analysis::enforce_graph_budget(graph);
-    graph.coverage.budget_exceeded.clear();
+    clear_preview_budget_diagnostics(&mut graph.coverage);
 }
 
 fn add_fragment(
@@ -2717,6 +2735,103 @@ mod count_budget_tests {
         assert_eq!(progress.batch_size(), BATCH_FILES);
         progress.batch_rejected(8);
         assert_eq!(progress.batch_size(), 8);
+    }
+
+    #[test]
+    fn committed_preview_clears_only_display_budget_diagnostics() {
+        let fragment = |index| Graph {
+            config: AnalysisConfig {
+                max_edge_bytes: 256 * 1024,
+                ..Default::default()
+            },
+            nodes: ["caller", "callee"]
+                .into_iter()
+                .map(|id| GraphNode {
+                    id: id.into(),
+                    kind: "function".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            edges: vec![GraphEdge {
+                id: format!("edge-{index}"),
+                from: "caller".into(),
+                to: "callee".into(),
+                kind: "calls".into(),
+                evidence: "x".repeat(160 * 1024),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut previous = fragment(0);
+        previous
+            .coverage
+            .errors
+            .push("rust-parse: src/bad.rs: invalid syntax".into());
+        previous.coverage.limitations.extend([
+            "cross-batch-backfill-limit: older callers remain outside this window".into(),
+            "input-limit: maxFiles=100; observed>=101".into(),
+        ]);
+        let part = fragment(1);
+        assert!(scope_json_bytes(&previous.edges) <= previous.config.max_edge_bytes);
+        assert!(scope_json_bytes(&part.edges) <= part.config.max_edge_bytes);
+        let merged = add_fragment(Some(previous.clone()), part.clone(), 2, 2, "listing").unwrap();
+        assert!(
+            merged
+                .coverage
+                .budget_exceeded
+                .iter()
+                .any(|entry| entry.code == "maxEdgeBytes")
+        );
+        let progress = AnalysisProgress {
+            project_id: "preview".into(),
+            config_hash: "config".into(),
+            listing_hash: "listing".into(),
+            snapshot_id: "snapshot".into(),
+            cursor: 2,
+            total: 2,
+            scope: None,
+            task: None,
+            archive: None,
+            batch_limit: None,
+            successful_batches: 0,
+            relation_run: None,
+        };
+        let preview = working_preview(Some(previous), part, &progress);
+        assert!(preview.coverage.budget_exceeded.is_empty());
+        assert!(
+            preview
+                .coverage
+                .limitations
+                .iter()
+                .all(|line| !line.starts_with("graph-byte-limit:"))
+        );
+        assert!(
+            preview
+                .coverage
+                .limitations
+                .iter()
+                .any(|line| line.starts_with("archive-working-set:"))
+        );
+        assert!(
+            preview
+                .coverage
+                .limitations
+                .iter()
+                .any(|line| line.starts_with("cross-batch-backfill-limit:"))
+        );
+        assert!(
+            preview
+                .coverage
+                .limitations
+                .iter()
+                .any(|line| line.starts_with("input-limit:"))
+        );
+        assert_eq!(
+            preview.coverage.errors,
+            ["rust-parse: src/bad.rs: invalid syntax"]
+        );
+        assert!(scope_json_bytes(&preview.edges) <= preview.config.max_edge_bytes);
+        assert!(preview.coverage.truncated);
     }
 
     #[test]

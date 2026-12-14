@@ -86,6 +86,66 @@ describe("分片归档预算与当前工作图", () => {
     expect(gate.pending).toBeNull();
   });
 
+  test("完成归档的历史预览触限不重新弹窗，真实覆盖说明仍保留", () => {
+    for (const mode of ["full", "scope"]) {
+      const s = state(), gate = new AnalysisBudgetNoticeGate();
+      s.analysisMode = s.analysisTask.mode = mode;
+      s.analysisArchive.completed = s.analysisArchive.total = 169;
+      s.analysisTask.result = { completed: 169, total: 169, unread: 0, budgetExceeded: [] };
+      Object.assign(s.analysisArchive.usage, { maxFiles: 174, maxNodes: 8735, maxEdges: 27893,
+        maxEdgeBytes: 30704650, maxGraphBytes: 60663934 });
+      s.graph.coverage.limitations = [
+        "archive-working-set: current map is a bounded preview of committed records",
+        "graph-byte-limit: maxEdgeBytes=4194304; observed>=5156617; budget exceeded (bytes)",
+        "cross-batch-backfill-limit: some older callers remain outside the current window"
+      ];
+      s.graph.coverage.errors = ["rust-parse: src/bad.rs: invalid syntax"];
+      s.analysisArchive.hasErrors = true;
+      expect(gate.update(s)).toBeNull();
+      expect(gate.pending).toBeNull();
+      expect(s.graph.coverage.errors).toEqual(["rust-parse: src/bad.rs: invalid syntax"]);
+      expect(s.graph.coverage.limitations).toHaveLength(3);
+      if (mode === "full") expect(fullAnalysisCompletion(s).status).toBe("limited");
+    }
+  });
+
+  test("归档预览的空预算证据只抑制匹配窗口的图限制，不掩盖输入或当前失败", () => {
+    const historical = "graph-byte-limit: maxEdgeBytes=4194304; observed>=5156617; budget exceeded (bytes)";
+    const preview = () => {
+      const s = state(); s.graph.coverage.limitations = [historical]; return s;
+    };
+    for (const key of ["projectId", "projectRoot", "taskId", "workingSnapshotId"]) {
+      const s = preview(); s.analysisArchive[key] = "unrelated";
+      expect(analysisBudgetNotice(s).entries[0].observed).toBe(5156617);
+    }
+    for (const status of ["failed", "cancelled"]) {
+      const s = preview(); s.analysisTask.status = status;
+      expect(analysisBudgetNotice(s).entries[0].observed).toBe(5156617);
+    }
+    for (const value of [399, 401]) {
+      const s = preview(); s.analysisTask.result.completed = value;
+      expect(analysisBudgetNotice(s).entries[0].observed).toBe(5156617);
+    }
+    const legacy = preview(); delete legacy.graph.coverage.budgetExceeded;
+    expect(analysisBudgetNotice(legacy).entries[0].observed).toBe(5156617);
+    const inputLimited = preview();
+    inputLimited.graph.coverage.limitations.push("input-limit: maxFiles=100; observed>=101");
+    expect(analysisBudgetNotice(inputLimited).entries).toEqual([{ code: "maxFiles", limit: 100, observed: 101 }]);
+    const failed = preview();
+    failed.fileAnalysisError = { code: "FILE_ANALYSIS_LIMIT", message: "current request exceeded its graph budget",
+      budgetExceeded: [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 6 * MiB, unit: "bytes" }] };
+    expect(analysisBudgetNotice(failed)).toMatchObject({ failed: true,
+      entries: [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 6 * MiB }] });
+    const current = preview();
+    current.graph.coverage.budgetExceeded = [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 6 * MiB, unit: "bytes" }];
+    expect(analysisBudgetNotice(current).entries[0].observed).toBe(6 * MiB);
+    const stopped = preview();
+    stopped.analysisTask.status = "cancelled"; stopped.analysisTask.reason = "working-set-limit";
+    stopped.analysisTask.result.budgetExceeded = [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 7 * MiB, unit: "bytes" }];
+    expect(analysisBudgetNotice(stopped)).toMatchObject({ taskStopped: true,
+      entries: [{ code: "maxEdgeBytes", limit: 4 * MiB, observed: 7 * MiB }] });
+  });
+
   test("全项目累计触限显示归档用量，保留续扫游标时仍可查看停止证据", () => {
     const s = state();
     s.status = "paused";

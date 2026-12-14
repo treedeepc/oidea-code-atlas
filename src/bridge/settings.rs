@@ -1,7 +1,7 @@
 //! 一次提交公开配置与可选密钥；密钥只传给宿主秘密服务，不进入任何持久化配置。
 use super::*;
 
-fn validate_model(config: &AiConfig, has_secret: bool) -> Result<()> {
+fn validate_model(config: &AiConfig) -> Result<()> {
     if !matches!(
         config.mode.as_str(),
         "host-agent" | "compatible-api" | "disabled"
@@ -21,14 +21,10 @@ fn validate_model(config: &AiConfig, has_secret: bool) -> Result<()> {
             "模型参数或密钥引用无效，请检查地址、模型名称与提供方 ID",
         ));
     }
-    let needs_api = config.mode == "compatible-api"
-        || has_secret
-        || (config.mode == "host-agent"
-            && (!config.endpoint.is_empty() || !config.model.is_empty()));
-    if needs_api {
-        let mut api = config.clone();
-        api.mode = "compatible-api".into();
-        ai::validate_config(&api)?;
+    // Retained API drafts do not gate saving a different active backend.
+    // Explicit secret updates are validated and stored independently below.
+    if config.mode == "compatible-api" {
+        ai::validate_config(config)?;
     }
     Ok(())
 }
@@ -178,7 +174,7 @@ impl AtlasBridge {
         config.provider_id = config.provider_id.trim().to_owned();
         config.endpoint = config.endpoint.trim().to_owned();
         config.model = config.model.trim().to_owned();
-        validate_model(&config, secret.is_some())?;
+        validate_model(&config)?;
         config.secret_name = ai::SECRET_NAME.into();
         if !self.grants.iter().any(|grant| grant == "storage") {
             return Err(BridgeError::new(
@@ -312,7 +308,7 @@ impl AtlasBridge {
         };
         validate_analysis_config(&config.analysis)?;
         if !analysis_only {
-            validate_model(&config.ai, secret.is_some())?;
+            validate_model(&config.ai)?;
             config.ai.secret_name = ai::SECRET_NAME.into();
         }
         let old_ai = session.workspace.config.ai.clone();

@@ -23,7 +23,7 @@ export async function verifySettingsSave(page, check, screenshots) {
   check(!(await page.locator("#settings-draft-status").textContent()).includes("尚未保存"),
     "初次打开读取全局生效配置");
   check(await page.locator("#set-secret").count() === 0 &&
-    (await page.locator("#api-endpoint-help").textContent()).includes("留空会保留"),
+    (await page.locator("#config-secret-value").getAttribute("placeholder")).includes("留空保留"),
     "模型和密钥统一保存，空密钥保留已有值");
   await page.locator("#analysis-budget-settings").evaluate(element => { element.open = true; });
   const budget = page.locator("#config-max-files"), savedBudget = await budget.inputValue();
@@ -33,6 +33,16 @@ export async function verifySettingsSave(page, check, screenshots) {
   await page.locator("#config-endpoint").fill("ftp://invalid.example");
   await page.locator("#config-model").fill("combined-model");
   await page.locator("#config-secret-value").fill("fixture-new-key");
+  await page.locator("#config-mode").selectOption("host-agent");
+  check(await page.locator("#host-config").isVisible() && await page.locator("#api-config").isHidden() &&
+    await page.locator("#config-endpoint").inputValue() === "ftp://invalid.example" &&
+    await page.locator("#config-model").inputValue() === "combined-model" &&
+    await page.locator("#config-secret-value").inputValue() === "fixture-new-key" && await count("save-ai-config") === 0,
+    "切到 IDE Agent 只显示宿主配置，API 和密钥草稿保留且不自动保存");
+  await page.locator("#config-mode").selectOption("compatible-api");
+  check(await page.locator("#host-config").isHidden() && await page.locator("#api-config").isVisible() &&
+    await page.locator("#config-secret-value").inputValue() === "fixture-new-key",
+    "切回独立兼容 API 恢复对应字段和原密钥草稿");
   const beforeRevision = await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.revision);
   await page.locator("#save-config").click();
   check((await status.textContent()).includes("HTTPS") && await count("save-ai-config") === 0,
@@ -51,6 +61,24 @@ export async function verifySettingsSave(page, check, screenshots) {
   check((await status.textContent()).includes("所有项目通用") && await count("ai-request") === 0,
     "成功明确提示全局生效且不自动调用模型");
   await page.screenshot({ path: screenshots + "/settings-global-saved.png", fullPage: true });
+  await page.locator("#config-endpoint").fill("inactive endpoint draft");
+  await page.locator("#config-secret-value").fill("fixture-hidden-key");
+  await page.locator("#config-mode").selectOption("host-agent");
+  await save(); await close(); await open();
+  check(await page.locator("#host-config").isVisible() && await page.locator("#api-config").isHidden() &&
+    await page.locator("#config-endpoint").inputValue() === "inactive endpoint draft" &&
+    await page.locator("#config-model").inputValue() === "combined-model" &&
+    await page.locator("#config-secret-value").inputValue() === "" && await page.evaluate(() => {
+      const memory = window.__ATLAS_TEST__, request = memory.messages.filter(message => message.type === "save-ai-config").at(-1);
+      return memory.globalConfig.mode === "host-agent" && request.payload.secretValue === "fixture-hidden-key" && memory.secretSet;
+    }), "Agent 保存不受非活动 API 草稿阻断，重开仍保留字段与已确认密钥状态");
+  await page.locator("#config-mode").selectOption("compatible-api");
+  const beforeInactiveSave = await count("save-ai-config");
+  await page.locator("#save-config").click();
+  check(await page.locator("#api-config").isVisible() && await page.locator("#host-config").isHidden() &&
+    (await status.textContent()).includes("完整") && await count("save-ai-config") === beforeInactiveSave,
+    "切回独立 API 时显示保留字段，并恢复严格地址校验");
+  await page.locator("#config-endpoint").fill("https://model.example/v1"); await save();
   await page.locator("#analysis-budget-settings").evaluate(element => { element.open = true; });
   await page.locator("#save-analysis-config").click();
   check(await page.locator("#analysis-settings-status").getAttribute("data-state") === "error" && await count("save-config") === 0,
@@ -176,6 +204,18 @@ export async function verifySettingsSave(page, check, screenshots) {
   await page.waitForFunction(() => document.getElementById("ai-backend-description").textContent.includes("saved-in-another-window"));
   await open();
   check(await page.locator("#config-model").inputValue() === "saved-in-another-window", "返回窗口和打开设置均重新读取其他窗口保存的全局模型");
+  await page.evaluate(() => {
+    window.__ATLAS_TEST__.globalConfig.mode = "host-agent"; window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => document.getElementById("config-mode").value === "host-agent");
+  check(await page.locator("#host-config").isVisible() && await page.locator("#api-config").isHidden(),
+    "其他窗口切换后端后，打开中的设置字段随全局回包同步显示");
+  await page.evaluate(() => {
+    window.__ATLAS_TEST__.globalConfig.mode = "compatible-api"; window.dispatchEvent(new Event("focus"));
+  });
+  await page.locator("#api-config").waitFor();
+  check(await page.locator("#host-config").isHidden() && await page.locator("#config-model").inputValue() === "saved-in-another-window",
+    "重新同步独立 API 后恢复已保存字段，不清空模型");
   await close();
   await page.locator('[data-inspector="analysis"]').click();
   await page.evaluate(() => {

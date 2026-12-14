@@ -1,5 +1,14 @@
 # Release Notes
 
+## 0.1.38 — Model Settings Save Actions and Archive Feedback
+
+- Fixed saves blocked by the IDE sandbox's native form restrictions for model settings, notes, reading records, and manually accepted AI results. Save buttons now invoke their existing handlers directly, preserving validation and confirmation. Enter saves single-line model fields, while multiline content keeps normal line breaks.
+- IDE Agent mode shows only the host Agent controls. Compatible API mode shows the endpoint, model, and key fields. Switching modes preserves drafts, and the lengthy API help paragraph has been removed.
+- Inactive API drafts no longer block saving Agent or disabled mode. API mode continues to validate its endpoint and model, while all modes retain field safety checks and the existing secret-save behavior.
+- Global settings replies now update the visible fields when another window changes the active model mode.
+- Completed archives no longer reopen a working-window limit dialog because of historical preview diagnostics. Current budget failures and genuine source or coverage limitations remain visible.
+- Windows archive paths affected by OpenIDEA's long-path prefix comparison need the separate host fix; the plugin preserves existing archives.
+
 ## 0.1.37 — Multilingual Analysis and Global Model Settings Fixes
 
 - The plugin description, complete changelog, and native “Analyze Current” actions now support English and Chinese and follow the IDE interface language.

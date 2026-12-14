@@ -168,8 +168,10 @@ export async function verifyReadingGuide(page, check) {
 
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__;
-    memory.state.workspace.config.ai.mode = "host-agent";
-    memory.state.workspace.config.ai.providerId = "fixture-agent";
+    memory.globalConfig = { ...memory.state.workspace.config.ai, mode: "host-agent", providerId: "fixture-agent" };
+    memory.state.workspace.config.ai = structuredClone(memory.globalConfig);
+    memory.emit({ type: "global-ai-config", ok: true, data: { globalAiUpdate: { scope: "global",
+      config: memory.globalConfig, configurationSaved: true, secretUpdated: false, apiSecretSet: memory.secretSet } } });
     memory.pushState();
   });
   await page.locator("[data-inspector='analysis']").click();

@@ -1204,6 +1204,11 @@ async function verifyEdgeAlignment(page) {
 }
 
 /** 本轮仅验证 Agent 交接接收、错误保留与地址配置；可用同一夹具单独运行。 */
+function makeAgentResultFixture() {
+  const fixture = makeSettingsSaveFixture();
+  fixture.workspace.config.ai.providerId = "fixture-agent";
+  return fixture;
+}
 async function verifyAgentResultFlow(page) {
   await page.locator('[data-inspector="analysis"]').click();
   await page.locator("#ai-question").fill("接收任务一：解释索引失败路径");
@@ -1299,10 +1304,10 @@ async function verifyAgentResultFlow(page) {
   await page.locator("#config-mode").selectOption("compatible-api");
   await page.locator("#config-endpoint").fill("https://example.invalid/v1/responses");
   await page.locator("#config-model").fill("fixture-responses-model");
-  check((await page.locator("#api-config").textContent()).includes("模型 API 地址") &&
-    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/chat/completions") &&
-    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/responses"),
-    "设置同时说明Chat Completions与Responses地址");
+  check(await page.locator("#api-config").isVisible() && await page.locator("#host-config").isHidden() &&
+    (await page.locator("#api-config").textContent()).includes("API 地址（基础地址或完整端点）") &&
+    await page.locator("#config-endpoint").inputValue() === "https://example.invalid/v1/responses",
+    "独立 API 模式可编辑完整 Responses 端点");
   await page.screenshot({ path: screenshots + "/responses-api-settings.png", fullPage: true });
   await page.locator("#save-config").click();
   await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
@@ -1555,20 +1560,23 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await action("configure-empty").textContent() === "配置模型" && await countRequests() === 0,
       "缺独立API时总览显示配置模型，不调用IDE Agent或自动生成");
     await action("configure").click();
-    check(await page.locator("#api-config").isVisible() && await page.locator("#config-mode").inputValue() === "host-agent" &&
+    check(await page.locator("#host-config").isVisible() && await page.locator("#api-config").isHidden() &&
+      await page.locator("#config-mode").inputValue() === "host-agent" &&
       await page.locator("#config-provider").inputValue() === "fixture-agent" &&
       await page.locator("#config-secret-name").count() === 0,
-      "总览显示独立API字段并移除密钥名称，保留节点host-agent方式和提供方");
-    check(await page.locator("#set-secret").count() === 0 &&
-      (await page.locator("#api-endpoint-help").textContent()).includes("OpenIDEA 安全管理"),
-      "统一保存配置且说明密钥由 OpenIDEA 安全管理，无额外保存密钥按钮");
+      "总览打开设置时遵循当前模式，仅显示宿主 Agent，保留原提供方");
+    await page.locator("#config-mode").selectOption("compatible-api");
+    check(await page.locator("#set-secret").count() === 0 && await page.locator("#api-endpoint-help").count() === 0 &&
+      await page.locator("#api-config").isVisible() && await page.locator("#host-config").isHidden(),
+      "独立 API 模式显示对应字段，已移除长说明和额外密钥保存按钮");
     await page.locator("#config-endpoint").fill("ftp://fixture.invalid");
     await page.locator("#config-model").fill("fixture-overview-model");
     await page.locator("#save-config").click();
     check((await page.locator("#settings-status").textContent()).includes("HTTPS") &&
       await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "save-ai-config")),
-      "host-agent模式下配置总览API仍校验地址，不因模式不同跳过验证");
+      "总览设置切到独立 API 后严格校验地址");
     await page.locator("#config-endpoint").fill("https://fixture.invalid/v1/responses");
+    await page.locator("#config-mode").selectOption("host-agent");
     await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
     check(await action("generate").isDisabled() && await action("generate").textContent() === "生成架构图" &&
       await root.locator("[data-overview-configuration]").isVisible() &&
@@ -1580,7 +1588,10 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       const memory = window.__ATLAS_TEST__;
       memory.state.workspace.config.ai.secretName = ""; memory.pushState();
     });
-    await action("configure").click(); await page.locator("#config-secret-value").fill("fixture-not-a-real-secret");
+    await action("configure").click();
+    await page.locator("#config-mode").selectOption("compatible-api");
+    await page.locator("#config-secret-value").fill("fixture-not-a-real-secret");
+    await page.locator("#config-mode").selectOption("host-agent");
     await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
     check(await page.evaluate(() => window.__ATLAS_TEST__.secretSet &&
       window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent") &&
@@ -1591,12 +1602,14 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
     await page.screenshot({ path: screenshots + "/overview-configured-empty-light.png", fullPage: true });
     if (configOnly) {
       await page.locator("#settings-open").click();
-      check(await page.locator("#host-config").isVisible() && await page.locator("#api-config").isVisible() &&
+      check(await page.locator("#host-config").isVisible() && await page.locator("#api-config").isHidden() &&
         await page.locator("#config-mode").inputValue() === "host-agent" &&
         await page.locator("#config-mode").evaluate(node => node.closest("label").querySelector("span").textContent) === "模型后端",
-        "配置入口隐藏后，普通设置仍同时显示IDE Agent与总览模型配置");
+        "配置入口隐藏后，普通设置按模式显示字段，API 已保存值仍保留");
       await page.screenshot({ path: screenshots + "/overview-model-settings.png", fullPage: true });
+      await page.locator("#config-mode").selectOption("compatible-api");
       await page.locator("#config-model").fill("fixture-overview-updated");
+      await page.locator("#config-mode").selectOption("host-agent");
       await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
       check(await page.evaluate(() => {
         const ai = window.__ATLAS_TEST__.state.workspace.config.ai;
@@ -1618,12 +1631,15 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await page.screenshot({ path: screenshots + "/overview-configured-empty-narrow.png", fullPage: true });
       await page.setViewportSize({ width: 1440, height: 1000 });
       await page.locator("#settings-open").click();
+      await page.locator("#config-mode").selectOption("compatible-api");
       await page.locator("#config-endpoint").fill(""); await page.locator("#config-model").fill("");
+      await page.locator("#config-mode").selectOption("host-agent");
       await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
       check(await action("configure").textContent() === "配置模型" && await action("generate").isDisabled() &&
         await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent"),
         "host-agent可清空可选总览API，配置入口随状态恢复");
       await action("configure").click();
+      await page.locator("#config-mode").selectOption("compatible-api");
       await page.locator("#config-endpoint").fill("ftp://fixture.invalid");
       await page.locator("#config-model").fill("fixture-draft-model");
       await page.locator("#settings-dialog [data-close-dialog]").click();
@@ -1634,7 +1650,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await page.locator("#save-config").click();
       check((await page.locator("#settings-status").textContent()).includes("HTTPS") &&
         await page.locator("#settings-dialog").isVisible(),
-        "host-agent普通设置也校验可见的API草稿");
+        "普通设置重新打开后仍严格校验独立 API 草稿");
       await page.locator("#config-endpoint").fill("invalid url");
       await page.locator("#config-mode").selectOption("disabled");
       await page.locator("#save-config").click(); await page.waitForFunction(() => document.getElementById("settings-status").dataset.state === "success"); await page.locator("#settings-dialog [data-close-dialog]").click();
@@ -2405,11 +2421,11 @@ async function verifyApiPermissions(page) {
       ["ai-request", "open-plugin-permissions", "show-api-authorization-notice", "open-authorization-actions", "open-notification-center", "continue-api-request", "authorize-api-request"].includes(message.type))),
     "首次 ready 恢复等待授权卡片时明确尚未发送，不展示指纹，也不自动授权或重发");
   await page.locator("#ai-settings").click();
-  check((await page.locator("#api-config").textContent()).includes("API 地址（基础地址或完整端点）") &&
-    (await page.locator("#api-endpoint-help").textContent()).includes("https://api.deepseek.com") &&
-    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/chat/completions") &&
-    (await page.locator("#api-endpoint-help").textContent()).includes("/v1/responses"),
-    "API 设置说明基础地址默认 Chat Completions，完整端点明确区分两种协议");
+  check(await page.locator("#api-config").isVisible() &&
+    (await page.locator("#api-config").textContent()).includes("API 地址（基础地址或完整端点）") &&
+    await page.locator("#config-endpoint").getAttribute("placeholder") === "https://api.deepseek.com" &&
+    await page.locator("#api-endpoint-help").count() === 0,
+    "API 设置保留地址字段与示例，移除冗长连接说明");
   await page.locator("#plugin-permissions").click();
   check(await page.evaluate(() => window.__ATLAS_TEST__.permissionOpens === 1 &&
     !window.__ATLAS_TEST__.messages.some(message => message.type === "ai-request")) &&
@@ -4029,6 +4045,7 @@ try {
     process.env.ATLAS_UI_ONLY === "hierarchy" ? makeHierarchyFixture() :
     process.env.ATLAS_UI_ONLY === "multi-select" ? makeMultiSelectFixture() :
     process.env.ATLAS_UI_ONLY === "settings-save" ? makeSettingsSaveFixture() :
+    process.env.ATLAS_UI_ONLY === "agent-results" ? makeAgentResultFixture() :
     process.env.ATLAS_UI_ONLY === "ai-scope" ? makeAiScopeFixture() :
     process.env.ATLAS_UI_ONLY === "demand-catalog" ? makeDemandCatalogFixture() :
     ["analysis-lifecycle", "no-graph-recovery", "directory-task", "banner-notices", "archive-status"].includes(process.env.ATLAS_UI_ONLY) ? makeAnalysisLifecycleFixture() :
@@ -4066,6 +4083,8 @@ try {
     await verifyMultiSelect(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "settings-save") {
     await verifySettingsSave(page, check, screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "agent-results") {
+    await verifyAgentResultFlow(page);
   } else if (process.env.ATLAS_UI_ONLY === "ai-scope") {
     await verifyAiScope(page, check, screenshots);
   } else if (process.env.ATLAS_UI_ONLY === "node-menu") {
