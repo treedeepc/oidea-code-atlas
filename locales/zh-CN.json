@@ -1,0 +1,12 @@
+{
+  "A source-reading workspace for Rust, JVM, Python, Go, PHP, C#, C/C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, Zig, and frontend projects, with code maps, reading guides, notes, and AI assistance.": "Rust、JVM、Python、Go、PHP、C#、C/C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 与前端源码阅读工作区，支持代码地图、阅读向导、笔记与 AI 协作。",
+  "Atlas: Analyze Current": "Atlas：分析当前",
+  "Atlas: Open Source Reading Workspace": "Atlas：打开源码阅读工作区",
+  "Atlas: Refresh Project Directory": "Atlas：更新当前项目目录",
+  "Atlas: Locate Current Source": "Atlas：定位当前源码",
+  "Atlas: Authorize and Continue AI Analysis": "Atlas：授权并继续 AI 解读",
+  "Atlas: Plugin Permissions": "Atlas：插件权限",
+  "Atlas: Export Project Reading Results": "Atlas：导出当前项目阅读成果",
+  "Atlas: Open in Separate Window": "Atlas：请求独立窗口",
+  "Atlas: Restore Docked Window": "Atlas：请求恢复停靠窗口"
+}

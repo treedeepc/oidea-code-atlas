@@ -33,7 +33,7 @@ describe('Atlas 原生菜单贡献', () => {
       for (const entry of [source, cpp, ...packages]) {
         expect(entry.when).toContain('resourceSelectionCount==1&&!resourceIsDir');
         expect(commands.get(entry.command).hidden).toBe(true);
-        expect(commands.get(entry.command).title).toBe('Atlas：分析当前');
+        expect(commands.get(entry.command).title).toBe('Atlas: Analyze Current');
       }
     }
   });

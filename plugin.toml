@@ -1,8 +1,8 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.36"
-description = "Rust、JVM、Python、Go、PHP、C#、C/C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 与前端源码阅读工作区，支持代码地图、阅读向导、笔记与 AI 协作。"
+version = "0.1.37"
+description = "A source-reading workspace for Rust, JVM, Python, Go, PHP, C#, C/C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, Zig, and frontend projects, with code maps, reading guides, notes, and AI assistance."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"
@@ -31,44 +31,44 @@ optional = [
 
 [[contributes.commands]]
 id = "open"
-title = "Atlas：打开源码阅读工作区"
+title = "Atlas: Open Source Reading Workspace"
 category = "Atlas"
 
 [[contributes.commands]]
 id = "refresh"
-title = "Atlas：更新当前项目目录"
+title = "Atlas: Refresh Project Directory"
 category = "Atlas"
 
 [[contributes.commands]]
 id = "focus-current"
-title = "Atlas：定位当前源码"
+title = "Atlas: Locate Current Source"
 category = "Atlas"
 
 # 文件菜单携带右键目标；单独命令不出现在缺少目标的全局动作搜索中。
 [[contributes.commands]]
 id = "analyze-file"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # JVM 源码单独贡献菜单，避免全部扩展名超过宿主 when 长度限制。
 [[contributes.commands]]
 id = "analyze-jvm-file"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # 正文菜单不携带 selected_paths；独立命令从本次编辑器上下文取得目标，不能与文件选择入口混用。
 [[contributes.commands]]
 id = "analyze-editor-file"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # 同一入口支持项目树中的源码、目录与 Cargo/npm/Maven/Gradle 包；旧 analyze-file 保留兼容。
 [[contributes.commands]]
 id = "analyze-current"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
@@ -111,42 +111,42 @@ when = "resourceSelectionCount==1&&!resourceIsDir&&resourceFilename!=build.gradl
 # Python、Go、PHP 与 C# 源码：每条 when 保持在宿主 512 字节上限内。
 [[contributes.commands]]
 id = "analyze-polyglot-file"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # C / C++ / Objective-C 源码及头文件：每条 when 保持在宿主 512 字节上限内。
 [[contributes.commands]]
 id = "analyze-native-file"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # Python 项目清单：每条 when 保持在宿主 512 字节上限内。
 [[contributes.commands]]
 id = "analyze-python-package"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # Go、PHP 与 C# 项目清单：每条 when 保持在宿主 512 字节上限内。
 [[contributes.commands]]
 id = "analyze-polyglot-package"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # C / C++ / Objective-C 项目清单：每条 when 保持在宿主 512 字节上限内。
 [[contributes.commands]]
 id = "analyze-native-package"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # 新增语言的编辑器正文：每条 when 保持在宿主 512 字节上限内。
 [[contributes.commands]]
 id = "analyze-polyglot-editor"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
@@ -209,21 +209,21 @@ when = "editorLangId==python||editorLangId==go||editorLangId==php||editorLangId=
 # Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 源码；独立命令保持宿主菜单键唯一。
 [[contributes.commands]]
 id = "analyze-extra-file"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # 新增语言的项目清单；独立命令保持宿主菜单键唯一。
 [[contributes.commands]]
 id = "analyze-extra-package"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
 # 新增语言的编辑器正文；独立命令保持宿主菜单键唯一。
 [[contributes.commands]]
 id = "analyze-extra-editor"
-title = "Atlas：分析当前"
+title = "Atlas: Analyze Current"
 category = "Atlas"
 hidden = true
 
@@ -255,36 +255,36 @@ when = "editorLangId==dart||editorLangId==swift||editorLangId==elixir||editorLan
 # 原生通知入口只接收请求 ID；网页消息不能代替用户执行网络授权。
 [[contributes.commands]]
 id = "continue-api-request"
-title = "Atlas：授权并继续 AI 解读"
+title = "Atlas: Authorize and Continue AI Analysis"
 category = "Atlas"
 hidden = true
 
 # 不依赖通知设置的可见动作；用户在 IDE 动作搜索执行后，只选择本项目待授权请求。
 [[contributes.commands]]
 id = "authorize-api-request"
-title = "Atlas：授权并继续 AI 解读"
+title = "Atlas: Authorize and Continue AI Analysis"
 category = "Atlas"
 hidden = false
 
 [[contributes.commands]]
 id = "open-plugin-permissions"
-title = "Atlas：插件权限"
+title = "Atlas: Plugin Permissions"
 category = "Atlas"
 hidden = true
 
 [[contributes.commands]]
 id = "export"
-title = "Atlas：导出当前项目阅读成果"
+title = "Atlas: Export Project Reading Results"
 category = "Atlas"
 
 [[contributes.commands]]
 id = "open-window"
-title = "Atlas：请求独立窗口"
+title = "Atlas: Open in Separate Window"
 category = "Atlas"
 
 [[contributes.commands]]
 id = "dock-window"
-title = "Atlas：请求恢复停靠窗口"
+title = "Atlas: Restore Docked Window"
 category = "Atlas"
 
 [[contributes.views]]

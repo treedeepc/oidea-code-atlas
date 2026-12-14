@@ -1,329 +1,340 @@
-# 版本说明
+# Release Notes
 
-## 0.1.36 — 兼容独立窗口消息路由修复
+## 0.1.37 — Multilingual Analysis and Global Model Settings Fixes
 
-- 独立和浮动窗口入口不再依赖实验性回调。使用 Atlas 按钮时随命令交接阅读视图。原生菜单切换与关闭不会等待 Atlas，未保存的草稿可能丢失。
-- 跨窗口数据和主题同步仍需包含 OpenIDEA #10019 修复的宿主。
+- The plugin description, complete changelog, and native “Analyze Current” actions now support English and Chinese and follow the IDE interface language.
 
-## 0.1.35 — 解读反馈、跨窗口视图与目录归档
+- Added analysis support for Python, Go, PHP, C#, C, C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, and Zig, covering source discovery, structure and relationship parsing, context-menu actions, AI context, and batched archives. Static analysis does not require AI configuration.
+- Model settings are saved globally for the plugin, independently of projects and analysis budgets. Writes are read back and verified, with explicit in-progress, success, failure, and partial-success feedback. Configuration is read again when switching projects, reopening Settings, and before starting an explanation.
+- Fixed an empty default mode in global configuration on first use. Missing keys and read failures now produce clear messages while preserving valid configuration and drafts for retry.
+- Fixed ordinary AI explanations and requests resumed after authorization being interrupted by the normal invocation budget of approximately 5 seconds while waiting for response headers. Connections now use the public background-task API with a 30-second wait limit, preserving existing streaming, cancellation, and result-saving constraints.
+- AI prompts now follow the actual source languages instead of treating non-Rust projects as Rust. Actual component tests have passed for global configuration readback across processes and for slow Chat / Responses connections, streamed results, disk persistence, and project isolation. Authentication with a real model service still requires a valid key.
+- Expanded recommendation declarations to 123 entries. Complete recommendation matching requires the accompanying OpenIDEA host patch. Objective-C++ currently covers the Objective-C/C subset; see the project's support documentation for other static semantic limitations.
 
-- 全局模型配置写入后回读核对，显示宿主密钥状态，解读按钮附带提交、失败和超时提示。
-- 窗口切换保留目录栏显隐、分组折叠、所选笔记及已保存阅读记录。在缺少配套消息桥的旧版 IDE 中，Atlas 的独立及浮动入口会提示并保留停靠视图。
-- 完整目录归档区分按需加载与未解析，分别展示文件进度、诊断数量和单批关系限制。
+## 0.1.36 — Compatibility with Standalone Window Message Routing Fixes
 
-## 0.1.34 — JVM 分析与窗口修复合并版本
+- Standalone and floating window actions no longer depend on an experimental callback. Atlas buttons hand off the reading view with the command. Switching or closing through native menus does not wait for Atlas, so unsaved drafts may be lost.
+- Cross-window data and theme synchronization still require a host containing the OpenIDEA #10019 fix.
 
-- 新增 Java、Kotlin、Groovy 的真实语法树分析，接入目录发现、按需阅读、源码导航、右键入口、AI 上下文与分批归档。支持普通源码目录和 Maven / Gradle 项目，Gradle Kotlin DSL 构建清单独立处理。
-- 三种语言共享模块身份，提取类型、函数/方法、构造器和字段/属性，以及导入、继承、实现、类型引用和可唯一定位的调用候选。跨语言关系在所有声明提取完成后解析，避免分析顺序影响结果；动态分派、反射、注解处理和歧义重载保留为未知。
-- 构建清单只读取静态包名、版本和直接依赖，不执行 Maven / Gradle 或项目脚本；默认排除 .gradle 缓存和 build 产物。Groovy 源码扩展名、普通 .gradle 脚本与 Jenkinsfile 均可发现和阅读。
-- 来源锚点保留原文件字节范围、UTF-16 位置、内容指纹与未保存编辑器状态；解析失败保留诊断，不伪造成功的符号分析；全项目归档记录错误后继续扫描，目录任务不提交失败批次，预算截断保留断点。升级分析缓存语义，防止复用旧语言结果及旧续分析断点。
-- 锁定 java-lang 0.6.0、ktrs 0.5.1、tree-sitter 0.27.2 / Groovy grammar 0.7.0。补充 WASI SDK 构建配置；OpenIDEA SDK / CLI 保持 0.1.60 基线。
-- 修复结构边已占满关系预算时仍反复分片的问题，保留正确的预算停止原因与结构化证据；同步更新自适应批次和 SDK Mock 行为对应的回归断言。
-- 合并 0.1.33 的自包含发布页面、跨窗口当前阅读视图交接及此前动态批次、关系分片和实际用量修复；完整原生浮动／独立窗口仍需包含配套宿主补丁的 OpenIDEA 构建。
+## 0.1.35 — Explanation Feedback, Cross-Window Views, and Directory Archives
 
-## 0.1.33 — 窗口切换保持当前阅读视图
+- Global model configuration is read back and verified after saving. Host key status is shown, and explanation buttons provide submission, failure, and timeout feedback.
+- Switching windows preserves directory sidebar visibility, collapsed groups, the selected note, and saved reading records. In older IDE builds without the accompanying message bridge, Atlas explains the limitation and keeps the docked view when standalone or floating actions are requested.
+- Complete directory archives distinguish on-demand loading from unparsed files, with separate file progress, diagnostic counts, and per-batch relationship limits.
 
-- 窗口模式切换保留当前阅读视图，临时状态与手动保存的视图区分；选中项、筛选、缩放与平移不再恢复成上次手动保存值。
-- 临时状态仅保存在当前项目会话内，并检查项目与地图快照；不会因为窗口切换自动保存配置、改写手动保存视图或重新分析。
-- 沿用 0.1.32 的自包含页面资源处理。完整浮动与独立窗口仍需安装包含配套消息桥修复的 IDE 构建，原版 0.1.60 的宿主通信问题不能只靠插件升级解决。
+## 0.1.34 — Combined JVM Analysis and Window Fixes
 
-## 0.1.32 — 独立窗口页面资源兼容
+- Added syntax-tree analysis for Java, Kotlin, and Groovy, integrated with directory discovery, on-demand reading, source navigation, context-menu actions, AI context, and batched archives. Supports ordinary source directories and Maven / Gradle projects; Gradle Kotlin DSL build manifests are handled separately.
+- The three languages share module identities and extract types, functions/methods, constructors, fields/properties, imports, inheritance, implementations, type references, and call candidates with uniquely identifiable targets. Cross-language relationships are resolved after all declarations are extracted, so analysis order does not affect results. Dynamic dispatch, reflection, annotation processing, and ambiguous overloads remain unknown.
+- Build manifests provide only static package names, versions, and direct dependencies. Atlas does not run Maven / Gradle or project scripts; .gradle caches and build output are excluded by default. Groovy source extensions, ordinary .gradle scripts, and Jenkinsfile can all be discovered and read.
+- Source anchors preserve original byte ranges, UTF-16 positions, content fingerprints, and unsaved editor state. Parse failures retain diagnostics rather than pretending symbol analysis succeeded. Entire-project archives record errors and continue scanning; directory tasks do not commit failed batches, and budget truncation retains checkpoints. Analysis cache semantics have been upgraded to prevent reuse of older language results and resume checkpoints.
+- Pinned java-lang 0.6.0, ktrs 0.5.1, and tree-sitter 0.27.2 / Groovy grammar 0.7.0. Added WASI SDK build configuration; the OpenIDEA SDK / CLI baseline remains 0.1.60.
+- Fixed repeated sharding when structural edges had already filled the relationship budget, preserving the correct budget-stop reason and structured evidence. Updated regression assertions for adaptive batches and SDK Mock behavior.
+- Merged 0.1.33's self-contained release page and cross-window handoff of the current reading view, together with earlier fixes for dynamic batches, relationship shards, and actual usage. Full native floating / standalone window support still requires an OpenIDEA build containing the accompanying host patches.
 
-- 发布页面改为自包含 HTML：合并四份样式表并打包全部 JavaScript 模块，页面不再依赖 iframe 的 CSS/JS 子资源请求。开发源码仍保持分文件，构建脚本提供生成与过期检查，避免新窗口只显示巨大黑色图标。
-- 公开 API 要求与已锁定的 v0.1.60 SDK 对齐为 1.23；保留宿主注入的正式消息桥与 iframe 沙箱。
-- 修复浏览器回归服务遗漏关系分页脚本的问题，并增加分离窗口的资源失败、握手与往返切换验证。
-- 宿主依赖：OpenIDEA 0.1.60 的插件消息监听及回包来源未完整跟随分离窗口。本包解决页面资源加载，完整浮动/独立窗口交互还需要配套宿主通信修复，不能仅凭窗口出现或命令已接收认定可用。
+## 0.1.33 — Preserve the Current Reading View When Switching Windows
 
-## 0.1.31 — OpenIDEA 0.1.60 窗口入口
+- Switching window modes preserves the current reading view and keeps temporary state separate from manually saved views. Selection, filters, zoom, and pan no longer revert to the last manually saved values.
+- Temporary state is held only in the current project session and is checked against the project and map snapshot. Switching windows does not automatically save configuration, overwrite a manually saved view, or run analysis again.
+- Retains the self-contained page resources from 0.1.32. Full floating and standalone window support still requires an IDE build with the accompanying message-bridge fixes. The host communication issues in the original 0.1.60 release cannot be resolved by upgrading the plugin alone.
 
-- SDK 升级至 v0.1.60，增加原生浮动窗口入口，与独立窗口、恢复停靠一起调用宿主固定动作。
-- 请求继续绑定当前项目并检查 ide.commands 权限；返回状态仅表示宿主已接收请求。
+## 0.1.32 — Standalone Window Page Resource Compatibility
 
+- The release page is now self-contained HTML: four stylesheets are combined and all JavaScript modules are bundled, removing reliance on iframe CSS/JS subresource requests. Development sources remain separate, with generation and staleness checks in the build script to prevent new windows from showing only an oversized black icon.
+- Aligned the public API requirement to 1.23 for the pinned v0.1.60 SDK. The official host-injected message bridge and iframe sandbox are retained.
+- Fixed the browser regression server omitting the relationship pagination script, and added checks for detached-window resource failures, handshakes, and switching out and back.
+- Host dependency: in OpenIDEA 0.1.60, plugin message listeners and reply origins do not fully follow detached windows. This package fixes page resource loading; complete floating/standalone window interaction also needs the accompanying host communication fixes. A visible window or an accepted command alone does not establish that it works.
 
-## 0.1.30 — 实际用量、动态批次与单文件关系分片
+## 0.1.31 — OpenIDEA 0.1.60 Window Actions
 
-- 修复全项目分析预算弹窗的“实际使用量”全部显示未记录：已有累计统计从同项目、任务和快照的归档读取。表格明确区分累计已保留用量、归档累计上限与当前设置，单批工作窗口的上限和触发观测量单独说明，避免把 4 MiB 内部窗口与 256 MiB 累计设置比较后误报“预算已提高”。
-- 动态批次同时参考实际已提交图的节点数、关系数及序列化字节压力。遇到过大批次跨调用缩批，连续成功并具有余量后渐进恢复批量；输入与输出的实际准入检查继续生效，估算不会扩大预算。
-- 关系密集的单个文件可按关系分片推进，保留稳定节点和关系身份；不会因缩至一个文件后仍超过内部关系窗口而直接把该文件当作完整结果。单文件的全部分片验证成功后统一发布归档与完成索引，失败或中断保持此前已提交的结果，恢复时不重复累计。
-- 读取单个文件的归档时显示“关系分片 1 / N”，支持下一片和返回首片。分页使用宿主返回的游标，替换当前工作图；处理中防止重复点击，末页禁用下一片，切换项目、文件或快照后拒绝旧回包。
-- 保留缺失用量的未知状态与真实零值；普通按需片段、失败候选、本批触限观测量和已提交累计结果分别计量，不用估计量冒充实际保留量。
-- 已完成定向回归、四套真实 Wasm 用例及本地签名包检查；固定 104 目标耗时基本持平，401 轻量目标由 54 次调用降至 24 次。实际测试范围、组件哈希、性能差异与限制见 `docs/verification-0.1.30-2026-12-14.md`；未发布远程市场。
+- Upgraded the SDK to v0.1.60 and added a native floating window action, alongside standalone window and restore-docking actions that invoke fixed host operations.
+- Requests remain bound to the current project and check the ide.commands permission. A returned status only means the host has received the request.
 
-## 0.1.29 — 分批分析、画布多选与 AI 配置修复
 
-- 修复 Rust 与 JavaScript 混合分析跨批次时，后备脚本包和项目节点随 Cargo 清单是否出现而改名，导致归档误报稳定身份变化的问题；真实 Cargo/npm 包名称仍取自清单。
-- 分析语义、断点及按需缓存同步升版，旧分析结果不混入新规则。更新后自动识别不兼容断点并提示重新分析一次；旧缓存与配置、笔记、阅读记录保留，打开插件不会自动启动全项目扫描。
+## 0.1.30 — Actual Usage, Dynamic Batches, and Relationship Shards for Individual Files
 
-- 修复目录和全项目扫描把传递依赖上下文达到单批边界误判为整项失败的问题。目标与最近包、语言配置优先准入，可选邻居受限记录覆盖不足并继续处理后续目标；未读取的跨文件关系继续标为未知。
+- Fixed all "Actual Usage" values appearing as unrecorded in the entire-project analysis budget dialog. Existing cumulative statistics are read from the archive for the same project, task, and snapshot. The table separates cumulative retained usage, cumulative archive limits, and current settings. Per-batch working-window limits and the observations that triggered them are explained separately, avoiding misleading "budget increased" messages from comparing a 4 MiB internal window with a 256 MiB cumulative setting.
+- Dynamic batches now account for node counts, relationship counts, and serialized byte pressure in the graph actually committed. Oversized batches shrink across invocations, then gradually grow after repeated successful batches with headroom. Actual input and output admission checks remain in force; estimates do not increase budgets.
+- A single file with many relationships can advance through relationship shards while retaining stable node and relationship identities. A file is not treated as complete merely because a batch has shrunk to one file that still exceeds the internal relationship window. The archive and completion index are published together only after all shards for the file have been validated. Failures or interruptions preserve previously committed results, and resuming does not double-count them.
+- Reading an individual file's archive shows "Relationship Shard 1 / N", with actions for the next shard and returning to the first. Pagination uses cursors returned by the host and replaces the current working graph. Duplicate clicks are blocked during processing, Next is disabled on the last page, and stale replies are rejected after a project, file, or snapshot change.
+- Missing usage remains unknown and is distinguished from a real zero. Ordinary on-demand slices, rejected candidates, observations at the current batch limit, and committed cumulative results are measured separately; estimates are not presented as actual retained usage.
+- Completed targeted regressions, four sets of actual Wasm cases, and local signed-package checks. Runtime for the fixed 104-target case was broadly unchanged; the 401-lightweight-target case dropped from 54 invocations to 24. See `docs/verification-0.1.30-2026-12-14.md` for the actual test scope, component hashes, performance differences, and limitations. This version has not been published to the remote marketplace.
 
-- 修复全项目扫描在前两个包入口后暂停的问题：每批只输出目标文件的内部关系，递归依赖上下文提供声明和导出索引，跨文件引用保留；邻居完整关系在自身成为目标时归档，关系工作窗口与宿主执行额度保持不变。
-- 只有已完整处理的目标文件更新归档读取索引，防止后续上下文片段覆盖已完成文件；重新打开保留同一任务的暂停原因、预算证据和已尝试计数，界面明确区分内部工作窗口与累计归档容量。
-- 加固循环遍历：循环导入、重导出和递归调用保留真实关系并去重；重导出增加共享工作量上限，Rust 在语法解析前检查 token 分组深度并限制模块作用域深度，超限返回诊断。
-- 运行中状态点改为红色停止图标，支持点击、键盘和窄屏；等待取消确认时显示停止中并防止重复请求。
-- 新增 Ctrl / Command 点击多选和空白处拖动框选；选中节点整体拖动保持相对位置，连线同步移动，支持取消回滚与保存布局。
-- 移除单独的保存密钥按钮，保存配置统一提交地址、模型和密钥；成功明确提示，部分失败保留草稿并同步已生效修订，允许直接重试；密钥仅写入宿主秘密服务。仅修改 AI 配置时保留当前地图与分析进度。
-- 统一设置草稿与生效后端的显示；保存关闭 AI 后，节点解读、阅读向导讲解和架构生成同步停用，切换项目继续复用已保存的全局后端。其它窗口修改全局模型时，先保存旧请求的取消状态再关闭处理器，避免后台已停止而界面一直显示进行中。
-- 目录、模块、包和构建目标支持聚合 AI 解读。未读目录仅准备有界代表原文及真实清单来源，不在普通调用中递归解析；结果、引用和笔记保留独立范围身份及实际覆盖情况，继续核对来源版本。
-- 增加固定 104 文件全项目的隔离 Wasm 回归，与原 40 文件目录回归共用真实组件及原始宿主额度；新增按精确提交选取当前源码的全项目回归。签名包仅供安装验收，本版本尚未发布。
+## 0.1.29 — Batched Analysis, Canvas Multiselection, and AI Configuration Fixes
 
-## 0.1.28 — 目录分析计算开销与配置自动升级
+- Fixed fallback script-package and project nodes changing names across batches of mixed Rust and JavaScript analysis depending on whether Cargo manifests were present, which incorrectly reported stable-identity changes in the archive. Actual Cargo/npm package names still come from manifests.
+- Versioned analysis semantics, checkpoints, and on-demand caches together so old results are not mixed with new rules. After an update, incompatible checkpoints are detected automatically and a one-time reanalysis is requested. Old caches, configuration, notes, and reading records are preserved; opening the plugin does not automatically start an entire-project scan.
 
-- 目录和全项目的缩批重试改为跨调用推进，每轮只分析一个候选批次，记住当前任务已接纳的实际批量；未提交重试保留游标、输入账本与归档前缀，取消和源码变化可在重试间生效。
-- 优化 Rust 候选关系池的满池回收：按文件、关系类别与调用者维护有序索引，按需取回收项，减少重复整池扫描和数组搬移；保留原有公平性、关系优先级与结果顺序。
-- 为带有解析上下文与完整来源身份的 Rust 候选关系预留独立缓冲余量，修复最终关系图仍在预算内、目录任务却提前触及候选池限制的问题；最终图、累计容量与宿主执行额度保持各自校验；升级按需片段缓存版本，明确重读时重建旧片段。
-- 将有界关系工作窗口从 2 MiB 调整为 4 MiB、总工作图从 8 MiB 调整为 12 MiB，统一片段读取、目录附加、地图合并与展示校验；缓存记录包装单独预留余量，源码输入窗口和宿主额度保持原值，较小的用户预算继续生效。
-- 完整状态与增量进度统一已完成、已尝试和实际批量，避免刷新后显示值回退。
-- 更新后首次打开项目或刷新 Atlas 自动迁移并保存旧配置：识别完整旧默认预算组合，自定义设置保留；记录独立配置版本，明确保存的小预算不再被重复迁移。失败显示原因，恢复写入能力后可在同一插件实例刷新重试；源码绑定、笔记和历史结果保持原值。
+- Fixed directory and entire-project scans treating transitive dependency context reaching a per-batch boundary as failure of the whole operation. Target files and their nearest package and language configuration take priority. Limits on optional neighbors are recorded as incomplete coverage while subsequent targets continue; unread cross-file relationships remain unknown.
 
-## 0.1.27 — 层级地图与 Source 定位修复
+- Fixed entire-project scans pausing after the first two package entry points. Each batch emits internal relationships only for target files; recursive dependency context supplies declarations and export indexes, while cross-file references are retained. A neighbor's complete relationships are archived when it becomes a target. The relationship working window and host execution budgets are unchanged.
+- Only fully processed target files update the archive read index, preventing later context slices from overwriting completed files. Reopening preserves the same task's pause reason, budget evidence, and attempted count. The UI distinguishes the internal working window from cumulative archive capacity.
+- Hardened cycle traversal: cyclic imports, re-exports, and recursive calls preserve actual relationships with deduplication. Re-exports now have a shared work limit. Rust checks token-group depth before parsing and limits module-scope depth, returning diagnostics when limits are exceeded.
+- Replaced the running-status dot with a red stop icon, supporting clicks, keyboard access, and narrow screens. It shows a stopping state while awaiting cancellation confirmation and prevents duplicate requests.
+- Added Ctrl / Command-click multiselection and drag selection on empty canvas space. Dragging selected nodes together preserves their relative positions and moves connections with them, with cancellation rollback and layout saving.
+- Removed the separate Save Key button. Saving configuration submits the address, model, and key together, with explicit success feedback. Partial failures preserve the draft and synchronize the revision that took effect, allowing a direct retry. Keys are written only to the host secret service. AI-only configuration changes preserve the current map and analysis progress.
+- Unified how the settings draft and effective backend are displayed. Saving AI as disabled also disables node explanations, reading-guide explanations, and architecture generation. Switching projects continues to reuse the saved global backend. If another window changes the global model, the old request's cancellation state is saved before its handler is closed, avoiding a UI that remains in progress after the backend has stopped.
+- Added aggregate AI explanations for directories, modules, packages, and build targets. Unread directories prepare only bounded representative source and actual manifest evidence; ordinary invocations do not parse them recursively. Results, references, and notes retain distinct scope identities and actual coverage, with source-version checks.
+- Added an isolated Wasm regression for a fixed 104-file entire project, using the same actual component and original host budgets as the existing 40-file directory regression. Added an entire-project regression that selects current source by exact commit. The signed package is for installation acceptance testing only; this version has not been published.
 
-- 修复目录聚焦及上下游视图把深层文件直接平铺的问题。目录、包、模块和分组保留独立节点，展开只显示下一层，收起时隐藏后代并保留其展开状态；目录阅读使用真实路径结构，包、目标和模块阅读保留代码语义层级。
-- 画布达到节点显示上限时优先保留所展示节点的必要祖先，避免源文件占满名额后目录消失。折叠后的关系投影到对应可见节点，保持原方向和来源证据；展开结构不隐式启动递归分析。
-- Source 跳转携带用户所见的完整源码锚点。整图快照因其它文件分析而更新、目标来源完全未变时继续允许定位；文件内容、位置、包身份或配置等变化仍拒绝旧位置，笔记和 AI 等操作保留原快照校验。
-- 真正过期的 Source 请求显示具体原因；下一次明确重选目标可重读当前文件，不重放旧跳转。已切换项目、选择或地图后迟到的旧导航错误不再覆盖新上下文。
+## 0.1.28 — Directory Analysis Cost and Automatic Configuration Upgrades
 
-## 0.1.26 — 分片容量扩容与画布阅读交互
+- Reduced-batch retries for directories and entire projects now advance across invocations, analyzing one candidate batch per round and remembering the actual batch size accepted by the current task. Uncommitted retries preserve the cursor, input ledger, and committed archive prefix, allowing cancellation and source changes to take effect between retries.
+- Optimized eviction from a full Rust candidate-relationship pool. Ordered indexes by file, relationship category, and caller identify eviction candidates on demand, reducing repeated full-pool scans and array movement while retaining existing fairness, relationship priorities, and result order.
+- Reserved separate buffer headroom for Rust relationship candidates carrying parsing context and complete source identities. This fixes directory tasks reaching candidate-pool limits even when the final graph is within budget. Final graph, cumulative capacity, and host execution budgets remain independently checked. The on-demand slice cache version was upgraded so explicit rereads rebuild old slices.
+- Increased the bounded relationship working window from 2 MiB to 4 MiB and the total working graph from 8 MiB to 12 MiB. Slice reads, directory attachment, map merging, and display validation use consistent checks. Cache-record wrappers have separate headroom; source input windows and host budgets are unchanged, and smaller user budgets continue to apply.
+- Full state and incremental progress now agree on completed counts, attempted counts, and actual batch size, preventing values from dropping after refresh.
+- On the first project open or Atlas refresh after an update, old configuration is migrated and saved automatically. Complete historical default budget combinations are recognized, while custom settings are preserved. A separate configuration version prevents explicitly saved small budgets from being migrated repeatedly. Failures show their reason, and refresh can retry within the same plugin instance once writes become available again. Source bindings, notes, and historical results are unchanged.
 
-- 将文件、节点、关系的推荐默认值与允许上限分别调整为 100,000、500,000、2,000,000，同步前后端校验、表单范围和任务断点总量校验。完整旧默认组合自动迁移，自定义配置与历史图预算证据保留。
-- 识别宿主单次文件发现触及 10,000 条边界的情况；处理完已发现清单时明确显示“文件发现受限，项目总量未知”，避免误报全项目完整覆盖。
-- 非致命任务提示约 8 秒自动收起，悬停或键盘焦点进入时暂停；关闭或超时后同任务的心跳不再重复弹出，新任务可重新提示。长文不挤压关闭按钮；预算停止状态、已保留图和详细证据继续可查看。
-- 默认容量调整为单文件 4 MiB、累计源码 512 MiB、节点与关系各 256 MiB、总图 768 MiB；允许上限分别为 8 / 1,024 / 600 / 500 / 1,536 MiB。完整旧推荐组合迁移，自定义容量继续保留。
-- 目录和全项目结果分批归档，按稳定记录身份和实际输入凭据去重计量；独立限制单批输入和工作图大小，按文件读取已保存结果并核对源码。页面区分累计分析量与当前载入量，工作图投影不会冒充累计预算不足。容量口径与仍需宿主支持的边界记录于 docs/large-project-capacity-plan.md。
-- 普通画布双击节点进入聚焦，最大化画布双击仍打开详情；首击展开阅读栏时保持节点位置，避免第二击落空。右键菜单加入聚焦、上游、下游、保留节点、隐藏和阅读向导，支持键盘操作与窄窗滚动。
-- 修复最大化样式强制隐藏阅读向导，展开、收起及退出最大化时保留路线、输入和当前步骤。关闭通知后旧状态不复现；用户新请求的同文案错误仍能显示。
+## 0.1.27 — Hierarchical Maps and Source Navigation Fixes
 
-## 0.1.25 — 当前范围语言与原生分析入口修复
+- Fixed directory focus and upstream/downstream views flattening deeply nested files. Directories, packages, modules, and groups retain separate nodes. Expanding shows only the next level; collapsing hides descendants while retaining their expansion state. Directory reading follows the actual path structure, while package, target, and module reading preserve the code's semantic hierarchy.
+- When the canvas reaches its node display limit, necessary ancestors of displayed nodes take priority so directories do not disappear after source files fill the quota. Collapsed relationships project onto the corresponding visible nodes, retaining their original direction and source evidence. Expanding structure does not implicitly start recursive analysis.
+- Go to Source carries the complete source anchor shown to the user. Navigation remains allowed when analysis of other files updates the overall graph snapshot but the target source is completely unchanged. Changes to file contents, position, package identity, configuration, or other source details still invalidate the old position. Notes and AI operations retain their original snapshot checks.
+- Source requests that are actually stale show a specific reason. The next explicit reselection can reread the current file without replaying the old navigation. Late navigation errors no longer overwrite the new context after a project, selection, or map change.
 
-- 顶栏语言改为按当前地图目录、包或文件范围识别，兼容待解析清单与已载入源码。返回项目地图时显示已发现项目语言；范围外调用方和第三方库不混入当前范围统计。
-- 语言提示区分“已载入”与“待解析”，不把扩展名识别当作解析完成；修复目录本层完成后的范围保留、Windows 绝对/相对路径去重和 Rust 文件聚焦计数。
-- 修复原生项目树目录和 Cargo/npm 包清单的“Atlas：分析当前”入口被宿主去重覆盖的问题；源码与范围入口使用独立贡献键，保留已有命令标题和语言覆盖。
+## 0.1.26 — Sharded Capacity Expansion and Canvas Reading Interaction
 
-## 0.1.24 — 前端多语言分析与关系阅读
+- Changed both the recommended defaults and permitted maximums to 100,000 files, 500,000 nodes, and 2,000,000 relationships, updating frontend/backend validation, form ranges, and task-checkpoint total validation. Complete historical default combinations migrate automatically; custom configuration and budget evidence in historical graphs are preserved.
+- Detects the host's 10,000-item boundary for a single file-discovery call. After processing the discovered list, Atlas explicitly reports "File discovery limited; total project size unknown" instead of claiming complete project coverage.
+- Nonfatal task notices close automatically after about 8 seconds, pausing on hover or keyboard focus. After dismissal or timeout, heartbeats from the same task do not reopen them; a new task can show a notice again. Long text does not crowd out the close button. Budget-stop state, the retained graph, and detailed evidence remain available.
+- Default capacities are now 4 MiB per file, 512 MiB cumulative source, 256 MiB each for nodes and relationships, and 768 MiB for the total graph. Permitted maximums are respectively 8 / 1,024 / 600 / 500 / 1,536 MiB. Complete historical recommended combinations migrate; custom capacities are preserved.
+- Directory and entire-project results are archived in batches, with deduplicated accounting based on stable record identities and actual input evidence. Per-batch input and working-graph sizes are limited separately. Saved results are read by file and checked against source. The page distinguishes cumulative analysis from currently loaded data; a working-graph projection is not misreported as a cumulative budget shortage. Capacity accounting and boundaries that still require host support are documented in docs/large-project-capacity-plan.md.
+- Double-clicking a node on the ordinary canvas focuses it; double-clicking on the maximized canvas still opens details. The first click keeps the node in place when expanding the reading sidebar so the second click does not miss. Node context menus now include Focus, Upstream, Downstream, Keep Node, Hide, and Reading Guide, with keyboard support and scrolling in narrow windows.
+- Fixed maximized styles forcibly hiding the reading guide. Expanding, collapsing, and leaving maximized mode preserve the route, input, and current step. Dismissed notifications do not reappear from old state, while an identical error from a new user request can still be shown.
 
-- 新增 JavaScript、TypeScript、JSX 与 TSX 的 AST 分析：提取函数、类、方法、类型、导入导出、静态调用与继承关系，支持常见模块扩展名、CommonJS 及项目内 `baseUrl` / `paths` 映射。依赖从 `package.json` 的声明建立身份，不将声明范围冒充已安装版本。
-- 新增 React 函数组件、类组件、常见包装器、Hook 调用与 JSX 组件使用关系；组件渲染使用独立关系类型，并接入筛选、阅读路线、上游使用者与 AI 阅读上下文。
-- 新增 Vue 单文件组件的普通 script、script setup、静态模板组件引用与内嵌样式分析；所有节点和关系保持原文件的字节位置、行号及内容哈希。模板插值字符串不会生成虚假的 HTML 元素或组件关系。
-- 新增 HTML 元素结构和脚本、样式资源引用；CSS 支持选择器、自定义属性与导入。Sass/SCSS、Less、Stylus 本批支持字面量依赖、源码阅读与 AI 解读，不执行预处理器或推算编译后样式。
-- 将文件、目录、全项目、增量与断点续扫入口扩展至上述语言；按需依赖补齐保留引用所属语言并读取所需配置上下文，避免同名脚本与样式选错。更新缓存修订和配置来源校验，兼容 Rust 与前端混合项目。
-- 同步语言统计、节点图标、关系筛选、插件菜单、能力说明、第三方依赖声明及回归用例。静态分析中的动态分派、模板表达式求值、完整 TypeScript 类型检查和构建工具解析继续明确标示为边界。
-- 关系图例支持按类型高亮与恢复；候选关系保留独立视觉标识，组件使用、导入导出和继承关系沿用同一筛选与高亮规则。
-- 代码地图点击关系线后，右侧阅读栏展示关系类型、起点/终点、箭头方向、确认程度、证据与源码位置；折叠投影关系可展开原始端点列表（有界显示）。最大化画布中双击连线打开关系详情弹窗，关闭后仍保留最大化；节点选择和未保存笔记草稿不受影响。
-- 补齐导入、导出和继承的方向说明；展开或折叠端点后，关系详情同步显示当前端点与汇总数量。
-- 修复最大化时选中线导致状态条增高、连线移位而无法双击的问题；窄屏打开阅读向导时最大化仍能占满画布。
+## 0.1.25 — Current-Scope Language and Native Analysis Action Fixes
 
-## 未发布 — 分层解析、断点续扫与 Wasm 内存保护
+- The toolbar now identifies languages from the current map's directory, package, or file scope, including pending file listings and loaded source. Returning to the project map shows the project's discovered languages. Callers outside the scope and third-party libraries are excluded from current-scope statistics.
+- Language indicators distinguish "Loaded" from "Pending Parsing" rather than treating extension recognition as completed parsing. Fixed scope retention after finishing a directory level, Windows absolute/relative path deduplication, and Rust file-focus counts.
+- Fixed host deduplication overwriting "Atlas: Analyze Current" entries for directories and Cargo/npm package manifests in the native project tree. Source and scope actions now use separate contribution keys, preserving existing command titles and language coverage.
 
-- “分析全项目”改成二级菜单：明确选择“继续分析”或“重新分析”。只有有效项目、配置、阶段图与原游标都匹配时才能续扫；插件恢复后 ready 只读取目录，不会偷偷启动分析。暂停期间已读取文件的哈希也要重新验证。
-- 全量分析分批大小降低到 8 个源文件，阶段图采用 9/12 MiB 紧凑化保护。超过内存保护阈值时保留项目、包、模块与文件结构；详细符号和调用关系交给按需解析，避免再次触发宿主 256 MiB Wasm trap。
-- 每批进度仅回传真实已解析文件路径，地图先显示“已解析·待整合”；最终图完成后同步代码关系。后台 15 秒轻量状态心跳检测 Wasm 重启，过期停止按钮将与宿主终态同步。
-- 新增节点右键“解析当前”：文件和代码节点只读取来源文件，目录只读取直接子级 Rust 文件，不递归进入孙目录。分层结果复用 .atlas 有界缓存并累计合并可确认关系；旧版本快照不静默混用。
-- 新增断点恢复、跨层复用、Wasm 重启状态等回归用例；新增交互明确不自动发布插件、推送 GitHub 或创建 Release。
+## 0.1.24 — Frontend Language Analysis and Relationship Reading
 
-## 0.1.22 — 按需分析集成回归与重载来源恢复
+- Added AST analysis for JavaScript, TypeScript, JSX, and TSX: functions, classes, methods, types, imports/exports, static calls, and inheritance. Supports common module extensions, CommonJS, and in-project `baseUrl` / `paths` mappings. Dependency identities come from `package.json` declarations; declared ranges are not presented as installed versions.
+- Added React function components, class components, common wrappers, Hook calls, and JSX component-use relationships. Component rendering has a distinct relationship type, integrated with filtering, reading routes, upstream users, and AI reading context.
+- Added analysis of ordinary script, script setup, static template component references, and embedded styles in Vue single-file components. All nodes and relationships retain original byte positions, line numbers, and content hashes. Template interpolation strings do not produce false HTML elements or component relationships.
+- Added HTML element structure and script/style resource references. CSS supports selectors, custom properties, and imports. In this release, Sass/SCSS, Less, and Stylus support literal dependencies, source reading, and AI explanations; Atlas does not run preprocessors or infer compiled styles.
+- Extended file, directory, entire-project, incremental, and checkpoint-resume analysis to these languages. On-demand dependency completion preserves the reference's language and reads the necessary configuration context, avoiding confusion between scripts and styles with the same name. Updated cache revisions and configuration-source checks for mixed Rust and frontend projects.
+- Updated language statistics, node icons, relationship filters, plugin menus, capability descriptions, third-party dependency declarations, and regression cases. Dynamic dispatch, template expression evaluation, complete TypeScript type checking, and build-tool resolution remain explicit static-analysis boundaries.
+- The relationship legend supports highlighting and resetting by type. Candidate relationships retain distinct visual markers; component use, imports/exports, and inheritance follow the same filtering and highlighting rules.
+- Clicking a relationship line on the code map shows its type, start/end, arrow direction, confidence, evidence, and source location in the right reading sidebar. Collapsed projected relationships can reveal a bounded list of original endpoints. Double-clicking a connection in the maximized canvas opens a relationship-details dialog; closing it keeps the canvas maximized. Node selection and unsaved note drafts are unaffected.
+- Added direction explanations for imports, exports, and inheritance. Expanding or collapsing endpoints updates relationship details with the current endpoints and aggregate counts.
+- Fixed selecting a line in maximized mode increasing the status bar height, moving the connection and preventing a double-click. The maximized canvas still fills the available area when the reading guide opens on narrow screens.
 
-- 保持 `ready` 只列出真实目录、不自动读取源码；原有核心集成夹具改用公开 `analyze-scope` 显式读取目标文件，另为 `ready` 目录语义增加独立测试。
-- 需要模块身份和真实预算证据的用例显式启动全项目分析并推进计时任务；刷新、文件聚焦、空目录、超限及来源绑定断言跟随新的按需状态机，恢复核心链路回归覆盖。
-- 修复宿主重载后 IDE Agent 回执的单文件源码校验：仅对已经授权并处于回传中的请求恢复有限目标文件证据，仍严格比对原请求图快照、源码锚点、内容哈希及项目身份；不触发自动全仓扫描。
-- 保留网络授权、取消、迟到回执、密钥不落盘与 MCP 来源校验的真实端到端断言。
+## Unreleased — Layered Parsing, Resumable Scans, and Wasm Memory Protection
 
-## 0.1.21 — 目录浏览与自动分批分析
+- "Analyze Entire Project" is now a submenu with explicit "Continue Analysis" and "Restart Analysis" choices. Resuming requires a valid match for the project, configuration, staging graph, and original cursor. After plugin recovery, ready reads only the directory listing and does not start analysis implicitly. Hashes of files read before the pause must also be verified again.
+- Reduced entire-project analysis batches to 8 source files, with 9/12 MiB compaction safeguards for the staging graph. When the memory-protection threshold is exceeded, project, package, module, and file structure are retained. Detailed symbols and call relationships are left to on-demand parsing to avoid another host 256 MiB Wasm trap.
+- Batch progress returns only paths of files actually parsed. The map first shows "Parsed · Pending Integration", then synchronizes code relationships when the final graph is complete. A lightweight background status heartbeat every 15 seconds detects Wasm restarts, and stale stop buttons synchronize with the host's terminal state.
+- Added "Parse Current" to node context menus. File and code nodes read only their source file; directories read only immediate child Rust files, without recursing into deeper directories. Layered results reuse the bounded .atlas cache and cumulatively merge relationships that can be confirmed. Snapshots from older versions are not silently mixed in.
+- Added regression cases for checkpoint recovery, reuse across layers, and Wasm restart state. The new interactions explicitly do not automatically publish the plugin, push to GitHub, or create a Release.
 
-- 普通目录选择、展开和收起只浏览真实文件结构；待解析文件仍按需读取。明确点击“分析此目录”或原生目录/包的“Atlas：分析当前”后，一次启动后台任务，宿主自动推进批次，不再要求反复点击“下一批”。
-- 目录分析严格限于所选目录与必要的 Cargo、祖先模块上下文，每批最多 16 个目标文件，累计展示已完成结果。停止、来源变化、失败或触限时保留已提交前缀，不把已尝试但未保留的批次算作完成。
-- 明确目录任务使用已保存的累计分析预算，普通文件片段保留较小的范围上限；预算拒绝的候选与已保留图的实际用量分别展示，不通过裁掉早期结果容纳后续批次。
-- 逐批地图采用绑定项目、任务和源码快照的增量消息，结束时同步完整状态。漏失增量只同步当前状态，旧定时器和迟到消息不续跑新任务；重开插件不会自动恢复目录扫描。
-- 保留目录焦点、用户后续选择、阅读位置和未保存输入；预算或单批关系缓冲触限在页内说明原因，普通浏览不会反复弹出限制窗口。
+## 0.1.22 — On-Demand Analysis Integration Regressions and Source Recovery After Reload
 
-## 0.1.20 — 按需依赖范围与真实预算用量
+- `ready` continues to list actual directories without automatically reading source. Existing core integration fixtures now explicitly read target files through the public `analyze-scope` API, with separate tests for the directory-listing semantics of `ready`.
+- Cases that need module identities and actual budget evidence explicitly start entire-project analysis and advance timer tasks. Assertions for refresh, file focus, empty directories, limits, and source bindings follow the new on-demand state machine, restoring regression coverage of the core flow.
+- Fixed single-file source verification for IDE Agent replies after host reload. Limited target-file evidence is restored only for already authorized requests awaiting a result, while the original request's graph snapshot, source anchors, content hashes, and project identity are still strictly compared. This does not trigger an automatic repository-wide scan.
+- Retained actual end-to-end assertions for network authorization, cancellation, late replies, keeping keys off disk, and MCP source verification.
 
-- 按需展开与架构入口准备只构造已读源码所属包的直接依赖，不再铺开整个 Cargo.lock 的传递依赖网；锁文件仍用于核对真实版本、来源与原始源码证据。手动全项目分析保留完整依赖语义。
-- 预算详情分开显示实际使用量、本次上限与当前有效上限；用量绑定当前项目和源码快照，按实际输入及附加目录清单前的分析片段记录。旧数据缺项显示未记录，触限尝试下界不冒充最终保留量。
-- 节点与关系数据预算均按完整 JSON 数组计量，包含括号及分隔逗号；初始目录和失败后显示的当前按需上限也直接按保存配置计算，不借用全项目图预算。
-- 按需触限使用持续页内提示，保留主动查看详情入口；连续展开不再自动弹窗或抢走焦点，最大化地图同样可查看限制。
-- 区分正常按需部分覆盖与真实预算触发，架构取样说明明确以当前已解析源码为分母、提供有限摘录，避免将 16/16 误解为整个项目已覆盖。
-- 按需缓存增加依赖策略版本校验，旧片段不会继续复用此前的整份锁文件依赖图；已发现输入计数补入实际读取的 Cargo.lock 等上下文，缓存命中时校对当前目录覆盖数量。
+## 0.1.21 — Directory Browsing and Automatic Batched Analysis
 
-## 0.1.19 — 重载后的按需点击恢复
+- Ordinary directory selection, expansion, and collapse only browse the actual file structure; pending files are still read on demand. Explicitly clicking "Analyze This Directory" or the native directory/package action "Atlas: Analyze Current" starts a background task once. The host advances batches automatically, without repeated "Next Batch" clicks.
+- Directory analysis is strictly limited to the selected directory and necessary Cargo and ancestor-module context, with at most 16 target files per batch and cumulative display of completed results. Stopping, source changes, failures, or limits preserve the committed prefix. Attempted batches that were not retained do not count as complete.
+- Directory tasks explicitly use saved cumulative analysis budgets, while ordinary file slices retain smaller scope limits. Budget-rejected candidates and actual usage of the retained graph are shown separately. Earlier results are not discarded to make room for later batches.
+- Per-batch maps use incremental messages bound to the project, task, and source snapshot, followed by full state at completion. A missed increment triggers only current-state synchronization. Old timers and late messages do not resume new tasks, and reopening the plugin does not automatically resume directory scans.
+- Preserves directory focus, subsequent user selections, reading position, and unsaved input. Budget or per-batch relationship-buffer limits are explained inline; ordinary browsing does not repeatedly open limit dialogs.
 
-- 修复宿主重新载入插件、页面仍显示旧地图时，点击节点错误提示 `NO_GRAPH` 的恢复流程。先同步当前真实目录，再将同一阅读选择匹配到新节点并按需读取。
-- 恢复按项目、目录和用户选择关联；切换选择后不跳回旧节点，失败不会无限重试。AI 请求、写入与全项目分析需要用户重新明确发起。
-- 目录占位节点使用目录图标和真实路径，不显示尚未解析的包身份；产品完整名称继续统一为 Code Atlas。
+## 0.1.20 — On-Demand Dependency Scope and Actual Budget Usage
 
-## 0.1.18 — 默认按需分析与真实任务进度
+- On-demand expansion and architecture entry-point preparation now construct only the direct dependencies of the package containing the source being read, instead of laying out the entire transitive dependency network from Cargo.lock. Lockfiles still verify actual versions, origins, and original source evidence. Manual entire-project analysis retains complete dependency semantics.
+- Budget details show actual usage, the limit for this operation, and the current effective limit separately. Usage is bound to the current project and source snapshot, measured from actual inputs and the analysis slice before the directory listing is attached. Missing fields in old data are shown as unrecorded; lower bounds from attempts that reached limits are not presented as final retained usage.
+- Node and relationship data budgets measure complete JSON arrays, including brackets and separating commas. The initial directory view and the current on-demand limits shown after failure are also calculated directly from saved configuration, without borrowing the entire-project graph's budget.
+- On-demand limits use a persistent inline notice with an explicit action for details. Repeated expansion no longer opens dialogs automatically or takes focus. Limits remain accessible in the maximized map.
+- Distinguishes normal partial coverage during on-demand reading from an actual budget limit. Architecture sampling states that the denominator is the currently parsed source and provides limited excerpts, preventing 16/16 from being mistaken for coverage of the entire project.
+- Added dependency-policy version checks to on-demand caches so old slices do not keep reusing the earlier whole-lockfile dependency graph. Discovered-input counts include context actually read, such as Cargo.lock. Cache hits verify the current directory coverage counts.
 
-- 插件介绍页与产品文档的完整名称统一为 Code Atlas。
-- 打开工作区先显示真实目录与文件，不读取旧的全量图、不自动解析整仓源码；点击文件或目录再读取所需范围，目录后续页由用户明确继续。
-- 按需解析每页最多 16 个目标 Rust 文件，含必要上下文最多 32 个 Rust 文件和 8 个 Cargo 清单或锁文件；小片缓存按真实源码和配置核对复用，不改写既有笔记的来源版本。
-- 全项目分析改为独立按钮，先返回小回执，运行中只推送任务进度；保留已有地图，完成时统一替换。新增停止分析，重开插件不自动恢复旧全量任务。
-- 修复回执超时后按钮恢复但“正在分析”不结束的状态错位；按项目、目录、请求和任务校验进度，旧任务迟到回包及定时器不能覆盖新任务。
-- 架构图生成按需准备分布在主要源码分区的入口证据，无需等待全项目分析。先验证模型和密钥配置，保留来源校验、流式输出和成功缓存；失败提示明确显示上次请求时间。
-- 架构证据查找仅对有限请求来源进行完整匹配，减少大图重复计算；使用公开宿主任务预算覆盖准备、连接、结果校验与保存，并保留取消。
-- 全项目推荐预算提高为 10,000 文件、2 MiB 单文件、128 MiB 源码、50,000 节点、250,000 关系、44/16/64 MiB 节点/关系/总图数据。识别已知旧默认组合并保留自定义值，区分旧图实际预算、按需有效上限和全项目设置。
-- 优化候选调用池的计数和淘汰，保持原候选语义；全量分批快照纳入实际源码片段，避免同文件列表的内容变化复用旧快照。
+## 0.1.19 — Recover On-Demand Clicks After Reload
 
-## 0.1.17 — 代码阅读向导
+- Fixed recovery from `NO_GRAPH` when clicking a node after the host reloads the plugin while the page still shows the old map. Atlas first synchronizes the actual current directory, then maps the same reading selection to the new node and reads it on demand.
+- Recovery is associated with the project, directory, and user selection. Changing selection does not jump back to the old node, and failures do not retry indefinitely. AI requests, writes, and entire-project analysis require a new explicit user action.
+- Directory placeholder nodes use a directory icon and actual path, without displaying package identities that have not yet been parsed. The full product name remains Code Atlas.
 
-- 将“阅读路径”升级为“代码阅读向导”，默认推荐追溯入口、核心调用、数据访问线索与外部调用路线；无需配置 AI 即可逐步阅读。
-- 自定义路线支持按函数名、完整名称和文件路径搜索，明确选择起点和终点，保留同名符号的独立身份；按实际有向调用边查找。
-- 每一步显示阅读重点、相邻调用证据和候选提示，支持上一步、下一步、源码定位、AI 讲解本步与 AI 讲解整条路线。
-- “写阅读摘要”预填路线标题、步骤、约束、验证线索和待确认问题，沿用既有版本绑定；AI 解读继续支持添加到笔记。
-- AI 上下文保留选定来源顺序，优先提供相邻步骤的调用证据，避免结构包含边或重复调用挤掉路线信息。
-- 单向路线搜索限制为 15 次调用、5,000 个节点，整条路线 AI 讲解最多支持 16 处有源码的步骤；保留静态候选、外部包边界与覆盖不足提示。部分图中的缺失步骤保留为待载入，快照更新后重新核对证据。
+## 0.1.18 — On-Demand Analysis by Default and Actual Task Progress
 
-## 0.1.16 — 源码导航入口标签和类别图标
-
-- 「入口」标签从导航行右侧移到源码名称后面，仍让节点类型停靠右侧；长名称可截断且不遮盖标记。
-- 为目标、文件、模块和函数替换为 IDE 风格的统一线条 SVG 图标；保持主题自适应的节点类型颜色。
-
-
-## 0.1.15 — 架构图强制流式生成与 API 密钥文案优化
-
-- 架构图请求明确使用 `stream=true`，并要求服务端真正返回 `text/event-stream`；兼容服务忽略流式参数而返回一次性 JSON 时明确显示 `AI_STREAM_REQUIRED`，不再落入原有非流式 2 MiB 缓冲限制。节点单独解读仍兼容 JSON。
-- 项目架构生成期间直接展示 Agent SSE 正文增量，显示接收字符数；仅作为实时预览，不把不完整 JSON 当成可验证架构或保存结果。已有成功架构图继续可读。
-- 独立 API 配置中的“存入宿主”改为“保存密钥”，补充 OpenIDEA 安全保存、所有项目通用的说明，错误和成功提示同步改为通俗文案。
-
-
-## 0.1.14 — 修复大项目分批分析与上下游阅读
-
-- 将大项目同步源码扫描改为由宿主 Timer 驱动的 32 文件批次；持久化游标及阶段图，插件实例重启后可继续；按唯一文件统计覆盖。
-- 分批期间把已展示的地图与新的阶段图隔离，不再因为前 32 个文件覆盖旧图导致上游、下游突然消失；完成后才发布新图。
-- 每批重复提供有界 Cargo 清单与模块入口，以恢复真实模块作用域；保守补齐具有唯一静态路径的跨批调用候选，不伪造未解析的动态关系。
-- 分批执行失败或源码变化后暂停自动重试，保留旧图和阅读记录；状态栏显示进度、部分覆盖或暂停。
-- 修复项目待更新时 Source 跳转整体被拒绝：单独校验目标文件哈希；未改变的文件仍能跳转，内容变化仍拒绝过期定位。
-- 项目架构图空状态说明文案改为“Agent 将按职责组织模块，说明主要依赖，并为每个结论附上源码依据。”
-
-
-## 0.1.13 — 工具窗口图标统一
-
-- 将右侧工具窗口入口由宿主默认插头图标改为灰色 Atlas 线条图标（`web/toolwindow-icon.svg`），通过 `currentColor` 与 IDE 其它工具栏图标保持一致；插件市场图标仍保留蓝色。
-
-## 0.1.12 — 中型项目默认预算、大项目上限与全局模型配置
-
-- 中型项目推荐默认值：5,000 文件、单文件 2 MiB、源码总量 64 MiB、25,000 节点、100,000 关系、节点数据 12 MiB、关系数据 6 MiB、总图 24 MiB；保留已有项目自定义预算。
-- 提高可配置上限至 50,000 文件、256 MiB 源码、100,000 节点、1,000,000 关系及 64 MiB 图 JSON；大图采用分片缓存并扩展视图传输预算。
-- 模型后端、地址、模型名、宿主 Agent provider ID 移至插件级持久化配置，不再要求每个项目重新填写；首次迁移旧项目模型配置，优先使用已保存的全局值。密钥仍使用宿主秘密服务，不写入普通配置。
-- 项目分析预算、源码快照、笔记和架构图缓存继续项目隔离。新版本需要授权插件必需的 storage 能力。
-
-## 0.1.11 — Code Atlas 品牌与发布
-
-- 插件显示名统一为 Code Atlas；工具栏 ATLAS 旁显示已分析源码的主要语言，悬浮提示完整语言占比，未分析时显示“代码地图”。
-- 图标从绿色统一为蓝色；未固定状态图钉倾斜方向与实际视觉要求对齐。
-- 复核真实 Runlume modules、approval、workers 分析与显式预算截断，补充回归和发布说明。
-- 新增 MIT 开源许可及各项可选/高风险权限用途说明，提供签名发行包供官方插件仓库验证。
-
-## 0.1.10 — 模块展开与可配置分析预算
-
-- 修复文件关系图中跨文件模块显示展开按钮却无法展开的问题；用户明确展开时逐层显示真实子文件及符号，折叠恢复，原直接上下游范围保留。
-- 展开按钮、数量和键盘操作使用相同候选集合；最大化地图内也显示源码分析截断状态。
-- 提高默认分析预算，并在设置中提供文件数量、单文件大小、源码总量、节点和连线数量、节点和连线数据量、图数据总量八项配置；保留已保存的自定义值，可恢复推荐预算。
-- 超出预算时提供具体原因与调整预算入口，保留已有部分结果；重复状态更新不反复弹窗，普通解析错误不当作预算问题。
-- 模块入口优先发现，结构入口优先于大分支正文，减少早期目录耗尽预算后遗漏后续模块的情况。
-- 关系候选共享有界配额，空闲文件份额可供其它文件使用；满载时按文件和调用者公平回收，低优先级引用不能清空已有调用类别，修复大范围分析中真实调用被丢弃的问题。
-- 图缓存与消息传输同步支持新预算；图钉以竖直表示已固定、倾斜表示未固定，取消固定状态高亮。
-- 架构总览的失败与取消提示增加关闭按钮，同一页面内关闭的旧提示不会因重绘反复出现，新任务和新错误仍可见，保留请求与成功缓存。
-- 设置弹窗固定标题、关闭和保存按钮，中间内容可滚动且隐藏滚动条，窄窗口仍可通过滚轮与键盘访问全部字段。
-
-## 0.1.7 — 源码注释预览与最大化阅读
-
-- 总览缺少必要配置时显示“配置模型”，配置完整后隐藏该入口；设置中的字段统一为“模型后端”。
-- 移除密钥名称输入，内部使用插件声明的默认名称；只需设置或更新密钥，兼容旧配置的空名称。
-- 有源码注释的节点显示一行注释摘要，悬浮或键盘聚焦时显示可滚动的只读预览；无注释节点保持原卡片高度。
-- Rust 除正式文档注释外，可提取与声明明确相邻的普通注释及独立文件头说明，避免将函数体、字符串或前项尾注归给下一节点。
-- 注释摘要和预览只来自源码注释，与阅读笔记、AI 解读及结构摘要分开；长注释可通过源码查看原文。
-- 最大化画布下单击节点只选中，双击或聚焦后按 Enter 打开详情弹窗，包含原阅读栏的源码、解读和笔记。
-- 详情弹窗复用原阅读栏，关闭后继续留在最大化画布，退出最大化恢复原侧栏、当前标签和未保存笔记；窄窗口可滚动操作。
-- 总览空态说明保持单行；源码“换行”按钮补充悬浮提示“源码预览的自动折行开关”；关系范围开关简化为“外部使用者”。
-
-## 0.1.6 — 文件节点来源与长流式响应修复
-
-- 文件节点直接显示真实包名、版本和相对目录，区分跨包或同包不同目录下的同名文件；长目录保留尾部，完整信息可在悬停提示与辅助阅读中查看。
-
-- 修复正常长回答因累计协议包装、推理分片和完成事件超过 2 MiB 而被提前中断的问题；SSE 累计传输与实际解读正文分别计量。
-- 流式传输上限为 32 MiB，单个 SSE 事件与非流式 JSON 各限制为 2 MiB，实际模型文本仍为 512 KiB；错误提示明确区分触发的边界。
-- 对未结束长行和多行事件在解析前限制缓冲，兼容跨读取块的 CR、LF、CRLF 与 UTF-8；保留超时、取消和完成标记验证，不自动重试模型请求。
-- 总览生成回执绑定发起时的源码快照，切换快照后丢弃旧成功回执，避免旧任务状态覆盖当前架构图。
-- 总览流式更新保留取消操作、模块和源码证据的键盘焦点，继续保持滚动和展开状态；任务结束或切换项目后不跳转到无关控件。
-
-## 0.1.5 — 项目架构总览与流式阅读
-
-- 总览主区域新增当前项目的 AI 架构图，概括模块职责与主要依赖，保留源码证据及已分析覆盖范围。
-- 架构图使用 Atlas 自己的兼容 API；缺配置时可直接配置工具 AI，节点的 IDE Agent 选择保持独立。
-- 成功架构图缓存在当前项目 .atlas，重新打开优先读取；刷新、取消或失败保留上一份成功结果，源码或模型配置变化提示更新。
-- 兼容 API 解读逐段呈现 Markdown 预览；完成后替换为正式记录，取消或失败保留本页未完成片段，迟到分片不覆盖终态。
-- 已完成解读可添加为独立笔记草稿，编辑后保存；保留原源码版本与来源引用，不覆盖手写笔记或把历史记录自动改绑为当前源码。
-- 文件、目录和包关系图新增“显示外部使用者”开关，控制本范围之外的项目调用或引用代码；下游依赖与同时属于下游的节点继续保留。
-- 网络授权主入口改为“通知中心”，在 Atlas 通知中授权并继续；支持重新发送通知，手动原生命令保留为备用入口。
-- 保持箭头原尺寸，修正线条越过尖端的问题；短落差、长跨度及避障连线采用平顺弯曲，点击连线仍可突出两端节点。
-
-## 0.1.4 — 显式源码跳转与箭头居中衔接
-
-- 地图节点与左侧源码导航统一为单击选择、Atlas 内预览；双击、Enter、展开与拖动不再自动打开编辑器或目录。
-- 源码跳转统一放在节点右键菜单“跳转 Source”，移除源码栏重复入口；菜单只使用被右键点击的节点，不借用上次选中项。
-- 节点菜单支持 Mac Ctrl+点击、键盘上下文菜单、Escape 和边界收敛；关闭菜单不会同时退出画布最大化。
-- 菜单绑定当前项目和源码快照，旧菜单在来源变化后失效；外部或不可定位节点保持禁用。
-- 保留箭头原有大小，仅修正连线末段与箭头中心轴的衔接；尖端和节点边缘按统一锚点对齐，兼顾反向、同排避障、短间距与自环。
-- 等待网络授权改用可见的 IDE 原生命令继续；卡片可打开动作搜索，通知仅作为当前窗口的辅助入口，不再把“已提交通知”当作“弹窗已显示”。
-- 授权入口、通知中心或权限页打开失败时保留待处理请求与手动入口；网页不代替用户批准权限，不自动执行原生续发命令。
-
-## 0.1.3 — 当前范围分析、画布阅读与 API 授权
-
-- 右键入口统一为“Atlas：分析当前”，支持项目树中的 Rust 文件、目录、Cargo 包，以及源码正文和文件标签。
-- 修复大项目的目标文件被图预算挤掉、文件节点存在但结构与调用连线缺失的问题；优先保留所选源码范围及关系，再补依赖边。
-- 文件分析保留真实的包、目标和模块上下文；目录与包按路径范围显示直接上下游，空范围或超限明确提示，不再静默回到全图。
-- 文件命令失败会在 Atlas 内显示，首次打开也能恢复；迟到的状态和确认不会覆盖后续阅读选择。
-- 画布支持在 Atlas 内最大化，提供明确退出按钮和 Escape 恢复；“适应地图”继续作为独立操作。
-- 阅读侧栏改用固定按钮：未固定时点节点展开、点画布空白收起，固定后保持展开。宽度、当前选择和笔记草稿不因收起丢失。
-- 节点类型采用统一、克制的颜色，同时作用于地图类型文字/标记及源码导航；选中状态仍使用宿主主题。
-- 修复源码横向滚动时行号列透字、选中行底色未铺满的问题，兼容折行及浅色/深色主题。
-- 兼容 API 接受基础地址并保留自定义路径前缀；完整 Chat Completions / Responses 地址继续按原协议使用。
-- 域名缺少权限时显示等待授权，用户通过宿主原生通知确认后继续同一请求；取消、配置/源码变化和已发送后的重定向失败不会自动重放。
-
-## 0.1.1 — 文件分析入口加载修复
-
-- 修复本地链接更新后仍驻留旧版地图脚本，导致“Atlas：分析此文件”只选中节点、仍显示全项目地图的问题。
-- 更新插件与构建版本，让宿主切换页面和资源地址，正确启用所选文件的上游、当前文件、下游关系视图。
-- 补充本地链接交付的版本更新说明，防止新后端与旧页面混用。
-
-## 0.1.0 — Atlas V1 初始实现
-
-- 新增 Rust 项目总览与结构地图，支持符号搜索、关系过滤、局部聚焦、缩放平移、固定/隐藏节点和阅读路径。
-- 新增源码预览、编辑器导航与可用语言服务的关系查询，区分源码事实、语法候选及未覆盖范围。
-- 第三方依赖默认折叠，支持基于已解析包身份按需阅读授权范围内的库源码。
-- 新增绑定源码版本的节点笔记、正文修订、显式版本迁移及完整阅读成果导入/导出。
-- 新增开发/维护阅读摘要，保留问题、路径、候选修改、约束、验证线索与未解事项。
-- 新增宿主 Agent 任务交接和 MCP 上下文/草稿回写，以及用户显式配置的兼容 API 流式接入。
-- 当前项目配置、阅读成果与缓存统一保存至项目根的 .atlas/；模型密钥由宿主秘密服务管理。
-- 为关键数据与异步流程补充中文注释、错误恢复和容量限制。
-- 调整 Mac 触控板操作：双指滑动平移、捏合缩放，并处理 WebKit 手势重复事件。
-- 改用紧凑分层与外部依赖网格，提供“全部连线”；首次升级布局时适应画布并保留阅读路径。
-- 增加项目与源码快照校验、跨项目 AI 定时器隔离及失败后的保存状态同步。
-- 新增节点拖动及“格式化”恢复自动布局，手动位置随视图保存，兼容旧数据。
-- 单击工作区源码节点自动定位编辑器文件/函数，拖动和展开操作不会误触跳转。
-- 接入宿主原生独立工具窗口与返回停靠命令；需要 ide.commands 权限和支持相应动作的宿主构建。
-
-- 修复外部依赖来源：移除项目根到所有依赖的虚包含关系，保留真实源码使用者、清单声明和锁文件包间依赖。
-- 默认绘制可见函数/方法之间的有向调用关系；改进大项目关系配额，保留后续文件和不同关系种类的证据。
-- 重设左侧源码导航，按项目源码与第三方依赖分区，用类型图标、路径及版本说明节点。
-- 点击连线可突出关联的两个节点和关系方向；统一控件尺寸、间距与图标，图例和统计不再覆盖画布。
-- 左右侧栏支持拖动调宽，设置最小/最大范围；宽度随项目视图保存，窄窗口不会覆盖桌面偏好。
-- 修复主按钮悬停时浅色文字与浅色背景冲突，并适配浅色/深色宿主主题和窄窗口。
-
-- 统一按钮、输入、下拉和复选框操作行的尺寸与状态，清理标签页圆角框/粗下划线及提示、列表的装饰性彩条。
-
-- IDE Agent 按钮使用“在 IDE Agent 中解读”，兼容 API 使用“AI 解读”；改善源码过期后的只读刷新和独立窗口不支持时的兼容提示。
-- IDE Agent 结果支持 MCP、当前项目专用结果文件和手动接收，区分交接与已收到结果；修复半写入、调度失败、源码刷新失败及空闲实例回收后的接收状态。
-- 兼容 API 同时支持 Chat Completions 与 Responses，按地址选择请求体和流式解析，补齐一次性 JSON、错误、拒绝及截断处理。
-
-- AI 解读正文默认以 Markdown 预览显示，支持标题、列表、代码、引用和表格；长代码及宽表格局部滚动，兼容已有结果和宿主浅深主题，网页链接通过公开宿主能力打开。
-
-- 增加项目树及编辑器文件标签右键“Atlas：分析此文件”，从右键目标进入上游/当前文件/下游关系视图；保留折叠后的真实关系投影、原始证据和来源，支持首次打开恢复、方向切换、返回及保存视图。
-
-- 收紧顶部工具条与侧栏留白，合并节点动作/缩放底栏，统计与图例优先同排；阅读栏默认直接显示源码，完整来源及重复签名/文档按需展开，版本和错误提示保持可见。
-
-### 已知边界
-
-- 第一版支持 Rust；教学课程、完整项目演进分析和真实运行数据回放留待后续。
-- 静态候选关系不等同动态调用解析，宏、条件编译与外部库语义的覆盖受当前分析与宿主能力限制。
-- 宿主 Agent 交接产生待发送任务，需要在宿主发送；Atlas 不直接控制宿主 Agent 的执行和取消。
-- 收费、商业授权、激活和加密不在本版实现范围内。
-- OpenIDEA 0.1.59 的发布源码尚不包含原生独立工具窗口动作；旧宿主返回不支持，插件不会用内部浮动替代。
+- Standardized the full name in the plugin overview and product documentation as Code Atlas.
+- Opening the workspace first shows actual directories and files, without reading an old full graph or automatically parsing the entire repository. Clicking a file or directory reads the required scope; further directory pages require an explicit user action.
+- Each page of on-demand parsing includes at most 16 target Rust files, or 32 Rust files plus 8 Cargo manifests or lockfiles including necessary context. Small cached slices are reused after checking actual source and configuration, without changing the source versions of existing notes.
+- Entire-project analysis now has a separate button. It first returns a small acknowledgement, then pushes only task progress while running. The existing map is preserved until it is replaced on completion. Added Stop Analysis; reopening the plugin does not automatically restore an old full-analysis task.
+- Fixed the mismatch where a button recovered after an acknowledgement timeout but the "Analyzing" state did not end. Progress is checked against the project, directory, request, and task; late replies and timers from an old task cannot overwrite a new one.
+- Architecture generation prepares entry-point evidence on demand across the main source areas, without waiting for entire-project analysis. It first validates model and key configuration, preserving source verification, streaming, and successful-result caching. Failure messages explicitly show the time of the last request.
+- Architecture evidence lookup performs full matching only for the bounded set of requested sources, reducing repeated work on large graphs. Public host task budgets cover preparation, connection, result validation, and saving, while retaining cancellation.
+- Increased recommended entire-project budgets to 10,000 files, 2 MiB per file, 128 MiB of source, 50,000 nodes, 250,000 relationships, and 44/16/64 MiB of node/relationship/total graph data. Known historical default combinations are recognized and custom values preserved. Actual budgets of old graphs, effective on-demand limits, and entire-project settings are distinguished.
+- Optimized counting and eviction in the candidate-call pool while preserving candidate semantics. Batched full-analysis snapshots include actual source slices so content changes within the same file list cannot reuse an old snapshot.
+
+## 0.1.17 — Code Reading Guide
+
+- Upgraded "Reading Paths" to the "Code Reading Guide", with default routes for tracing entry points, core calls, data-access clues, and external calls. Step-by-step reading does not require AI configuration.
+- Custom routes support searches by function name, fully qualified name, and file path. Choose a start and end point explicitly; symbols with the same name retain separate identities. Searches follow actual directed call edges.
+- Each step shows reading focus, evidence for adjacent calls, and candidate notices, with Previous, Next, source navigation, AI explanation of the current step, and AI explanation of the whole route.
+- "Write Reading Summary" prefills the route title, steps, constraints, verification clues, and questions to confirm, retaining existing version bindings. AI explanations can still be added to notes.
+- AI context preserves the order of selected sources and prioritizes call evidence between adjacent steps, preventing structural containment edges or repeated calls from crowding out route information.
+- One-way route searches are limited to 15 calls and 5,000 nodes. AI explanation of an entire route supports at most 16 steps with source. Static-candidate notices, external-package boundaries, and incomplete-coverage information are retained. Missing steps in a partial graph remain pending loading, and evidence is checked again after snapshot updates.
+
+## 0.1.16 — Source Navigation Entry Labels and Type Icons
+
+- Moved the "Entry" label from the right side of a navigation row to immediately after the source name, while keeping the node type aligned to the right. Long names can be truncated without covering the label.
+- Replaced target, file, module, and function icons with consistent IDE-style outline SVGs, retaining node-type colors that adapt to the theme.
+
+
+## 0.1.15 — Required Architecture Streaming and Clearer API Key Wording
+
+- Architecture requests explicitly use `stream=true` and require the server to return `text/event-stream`. If a compatible service ignores streaming and returns a single JSON response, Atlas shows `AI_STREAM_REQUIRED` rather than falling into the previous non-streaming 2 MiB buffer limit. Individual node explanations still accept JSON.
+- During project architecture generation, Atlas directly displays Agent SSE text increments and the received character count. This is a live preview only: incomplete JSON is not treated as a validated architecture or saved result. Existing successful diagrams remain readable.
+- Changed "Store in Host" to "Save Key" in the independent API settings, with an explanation that OpenIDEA stores the key securely for use across all projects. Error and success messages use the same plain language.
+
+
+## 0.1.14 — Large-Project Batched Analysis and Upstream/Downstream Reading Fixes
+
+- Replaced synchronous source scanning for large projects with host Timer-driven batches of 32 files. Cursors and staging graphs are persisted so analysis can continue after a plugin instance restart. Coverage counts unique files.
+- Keeps the displayed map separate from the new staging graph during batching, preventing upstream and downstream relationships from disappearing when the first 32 files replace the old graph. The new graph is published only when complete.
+- Each batch receives bounded Cargo manifests and module entry points again to restore actual module scope. Cross-batch call candidates with unique static paths are completed conservatively; unresolved dynamic relationships are not invented.
+- Automatic retries pause after batch execution fails or source changes, preserving the old graph and reading records. The status bar shows progress, partial coverage, or a paused state.
+- Fixed all Go to Source operations being rejected while a project awaited updates. Target-file hashes are checked independently: unchanged files can still be opened, while changed content still rejects stale locations.
+- Changed the architecture overview's empty-state description to: "The Agent will organize modules by responsibility, explain the main dependencies, and attach source evidence to each conclusion."
+
+
+## 0.1.13 — Consistent Tool Window Icon
+
+- Replaced the host's default plug icon for the right-side tool window with a gray Atlas outline icon (`web/toolwindow-icon.svg`). It uses `currentColor` to match other IDE toolbar icons; the marketplace icon remains blue.
+
+## 0.1.12 — Medium-Project Defaults, Large-Project Limits, and Global Model Configuration
+
+- Recommended defaults for medium projects: 5,000 files, 2 MiB per file, 64 MiB total source, 25,000 nodes, 100,000 relationships, 12 MiB node data, 6 MiB relationship data, and 24 MiB total graph data. Existing custom project budgets are preserved.
+- Raised configurable maximums to 50,000 files, 256 MiB of source, 100,000 nodes, 1,000,000 relationships, and 64 MiB of graph JSON. Large graphs use sharded caches, with a larger view-transport budget.
+- Moved the model backend, address, model name, and host Agent provider ID into persistent plugin-level configuration, so they no longer need to be entered for every project. Legacy project model configuration migrates on first use, with saved global values taking priority. Keys still use the host secret service and are not written into ordinary configuration.
+- Project analysis budgets, source snapshots, notes, and architecture caches remain isolated by project. This version requires authorization for the plugin's mandatory storage capability.
+
+## 0.1.11 — Code Atlas Branding and Release
+
+- Standardized the plugin display name as Code Atlas. The toolbar shows the main language of analyzed source next to ATLAS, with the full language breakdown on hover. Before analysis, it shows "Code Map".
+- Unified icons in blue instead of green, and aligned the tilt direction of the unpinned icon with the intended appearance.
+- Rechecked analysis of the actual Runlume modules, approval, and workers areas and explicit budget truncation, adding regressions and release notes.
+- Added the MIT open-source license and explanations for optional/high-risk permissions, with a signed distribution package for verification by the official plugin repository.
+
+## 0.1.10 — Module Expansion and Configurable Analysis Budgets
+
+- Fixed cross-file modules in file relationship graphs showing an expand button that did not work. Explicit expansion now reveals actual child files and symbols level by level; collapsing restores the prior view while preserving the original direct upstream/downstream scope.
+- Expansion buttons, counts, and keyboard actions use the same candidate set. Source-analysis truncation status also appears in the maximized map.
+- Increased default analysis budgets and added eight settings for file count, individual file size, total source size, node and connection counts, node and connection data sizes, and total graph data. Saved custom values are preserved, and recommended budgets can be restored.
+- Budget overruns show specific reasons and an action to adjust the budget, preserving existing partial results. Repeated state updates do not repeatedly open dialogs, and ordinary parse errors are not treated as budget problems.
+- Module entry points are discovered first, and structural entry points take priority over large branch bodies, reducing omissions of later modules when early directories consume the budget.
+- Relationship candidates share a bounded quota, allowing unused per-file shares to be used by other files. When full, eviction is fair across files and callers. Lower-priority references cannot clear existing call categories, fixing lost actual calls in broad analyses.
+- Graph caching and message transport support the new budgets. A vertical pin means pinned and a tilted pin means unpinned; unpinned-state highlighting is removed.
+- Added close buttons to architecture-overview failure and cancellation notices. Old notices dismissed on the current page do not reappear on rerender, while new tasks and errors remain visible. Requests and successful caches are preserved.
+- The Settings dialog keeps its heading, close button, and save button fixed. The middle content scrolls with the scrollbar hidden, and all fields remain accessible by wheel and keyboard in narrow windows.
+
+## 0.1.7 — Source Comment Previews and Maximized Reading
+
+- The overview shows "Configure Model" when required configuration is missing and hides it when complete. The corresponding field in Settings is consistently named "Model Backend".
+- Removed the key-name input. Atlas uses the default name declared by the plugin internally; users only need to set or update the key. Empty names in older configuration remain compatible.
+- Nodes with source comments show a one-line comment summary and a scrollable read-only preview on hover or keyboard focus. Nodes without comments keep their original card height.
+- In addition to formal documentation comments, Rust can extract ordinary comments clearly adjacent to declarations and standalone file-header descriptions, avoiding attribution of function-body comments, strings, or trailing comments from a previous item to the next node.
+- Comment summaries and previews come only from source comments and remain separate from reading notes, AI explanations, and structural summaries. Full long comments are available through the source view.
+- In the maximized canvas, a single click selects a node; double-clicking, or focusing it and pressing Enter, opens a details dialog with the original reading sidebar's source, explanations, and notes.
+- The details dialog reuses the original reading sidebar. Closing it keeps the canvas maximized; leaving maximized mode restores the sidebar, active tab, and unsaved note. Controls remain scrollable in narrow windows.
+- The overview's empty-state description stays on one line. The source "Wrap" button now has the tooltip "Toggle automatic line wrapping in the source preview", and the relationship-scope switch is shortened to "External Users".
+
+## 0.1.6 — File Node Origins and Long Streaming Response Fixes
+
+- File nodes directly show their actual package name, version, and relative directory, distinguishing identically named files across packages or within different directories in one package. Long paths retain their trailing portion, with full information available in tooltips and accessible descriptions.
+
+- Fixed valid long responses being interrupted when accumulated protocol wrappers, reasoning chunks, and completion events exceeded 2 MiB. Total SSE transfer and actual explanation text are now measured separately.
+- The streaming transfer limit is 32 MiB. Individual SSE events and non-streaming JSON are each limited to 2 MiB, while actual model text remains limited to 512 KiB. Error messages identify the specific boundary reached.
+- Buffers for unfinished long lines and multiline events are limited before parsing, supporting CR, LF, CRLF, and UTF-8 across read chunks. Timeout, cancellation, and completion-marker checks remain in place, and model requests are not retried automatically.
+- Architecture-generation acknowledgements are bound to the source snapshot at request time. Old success replies are discarded after a snapshot change so an earlier task cannot overwrite the current diagram's state.
+- Streaming overview updates preserve keyboard focus on cancellation controls, modules, and source evidence, as well as scroll and expansion state. Task completion or project switching does not move focus to unrelated controls.
+
+## 0.1.5 — Project Architecture Overview and Streaming Reading
+
+- Added an AI architecture diagram for the current project to the main overview, summarizing module responsibilities and key dependencies while retaining source evidence and analyzed coverage.
+- Architecture diagrams use Atlas's own compatible API. Missing configuration can be completed directly for the tool AI, while the IDE Agent selection for nodes remains independent.
+- Successful architecture diagrams are cached in the current project's .atlas and read first when reopening. Refresh, cancellation, or failure preserves the last successful result. Source or model configuration changes prompt an update.
+- Compatible API explanations display a Markdown preview incrementally. On completion, it is replaced by the formal record. Cancellation or failure keeps unfinished text on the current page, and late chunks do not overwrite terminal state.
+- Completed explanations can be added as independent note drafts, then edited and saved. Original source versions and references are preserved, without overwriting handwritten notes or automatically rebinding historical records to current source.
+- Added "Show External Users" to file, directory, and package relationship graphs, controlling project callers or references outside the current scope. Downstream dependencies and nodes that also belong downstream remain visible.
+- The primary network authorization entry is now "Notification Center", where an Atlas notification lets the user authorize and continue. Notifications can be resent, and the manual native command remains a fallback.
+- Kept arrowheads at their original size and fixed lines extending past their tips. Connections with small vertical differences, long spans, or obstacle avoidance use smooth curves. Clicking a connection still highlights both endpoint nodes.
+
+## 0.1.4 — Explicit Source Navigation and Centered Arrow Connections
+
+- Map nodes and left-side source navigation now consistently use a single click to select and preview within Atlas. Double-click, Enter, expansion, and dragging no longer automatically open editors or directories.
+- Source navigation is consolidated in the node context menu's "Go to Source" action, removing the duplicate source-panel entry. The menu uses only the right-clicked node, without borrowing the previous selection.
+- Node menus support Mac Ctrl+click, the keyboard context menu, Escape, and viewport boundary handling. Closing a menu does not also exit maximized canvas mode.
+- Menus are bound to the current project and source snapshot. Old menus become invalid after source changes, and external or unlocatable nodes stay disabled.
+- Retained original arrowhead sizes, adjusting only how the final line segment joins the arrow's center axis. Tips and node edges use consistent anchors for reverse directions, same-row obstacle avoidance, short gaps, and self-loops.
+- Pending network authorization now resumes through a visible native IDE command. Cards can open action search; notifications serve only as an additional entry in the current window. "Notification submitted" is no longer treated as "Dialog displayed".
+- If opening authorization, Notification Center, or the permissions page fails, the pending request and manual action remain available. The web page does not approve permissions for the user or automatically run the native resume command.
+
+## 0.1.3 — Current-Scope Analysis, Canvas Reading, and API Authorization
+
+- Standardized context-menu actions as "Atlas: Analyze Current", supporting Rust files, directories, and Cargo packages in the project tree, as well as source editors and file tabs.
+- Fixed graph budgets crowding out the target file in large projects, leaving a file node without its structure or call connections. The selected source scope and its relationships take priority, followed by dependency edges.
+- File analysis retains actual package, target, and module context. Directories and packages show direct upstream/downstream relationships within their path scope. Empty scopes and limit overruns produce explicit notices instead of silently returning to the full graph.
+- File-command failures appear inside Atlas and can recover even on first open. Late state and acknowledgements do not overwrite subsequent reading selections.
+- The canvas can be maximized inside Atlas, with an explicit exit button and Escape to restore it. "Fit Map" remains a separate action.
+- The reading sidebar uses a pin button. When unpinned, clicking a node opens it and clicking empty canvas space closes it; when pinned, it stays open. Collapsing does not lose width, current selection, or note drafts.
+- Node types use consistent, restrained colors for map type text/markers and source navigation, while selection continues to use the host theme.
+- Fixed source text showing through the line-number column during horizontal scrolling and selected-line backgrounds not filling the row, with support for wrapping and light/dark themes.
+- Compatible APIs accept base addresses and preserve custom path prefixes. Complete Chat Completions / Responses addresses continue to use their original protocols.
+- Missing domain permission shows a waiting-for-authorization state. After the user confirms through a native host notification, the same request continues. Cancellation, configuration/source changes, and redirect failures after sending do not automatically replay the request.
+
+## 0.1.1 — File Analysis Action Loading Fix
+
+- Fixed old map scripts remaining loaded after a local linked-plugin update, causing "Atlas: Analyze This File" to select only the node while still showing the entire-project map.
+- Updated plugin and build versions so the host switches page and resource addresses and correctly enables the selected file's upstream / current file / downstream relationship view.
+- Added version-update guidance for local linked-plugin delivery to prevent mixing a new backend with an old page.
+
+## 0.1.0 — Initial Atlas V1 Implementation
+
+- Added Rust project overviews and structural maps, with symbol search, relationship filters, local focus, zoom/pan, pinning/hiding nodes, and reading paths.
+- Added source previews, editor navigation, and relationship queries through available language services, distinguishing source facts, syntax candidates, and uncovered areas.
+- Third-party dependencies are collapsed by default. On-demand reading of library source is supported within authorized scope, based on parsed package identities.
+- Added node notes tied to source versions, text revisions, explicit version migration, and import/export of complete reading results.
+- Added reading summaries for development and maintenance, preserving questions, paths, candidate changes, constraints, verification clues, and unresolved items.
+- Added host Agent task handoff, MCP context/draft writeback, and streaming through compatible APIs explicitly configured by the user.
+- Current project configuration, reading results, and caches are stored together in .atlas/ at the project root. Model keys are managed by the host secret service.
+- Added Chinese comments, error recovery, and capacity limits for important data and asynchronous flows.
+- Adjusted Mac trackpad controls: two-finger scrolling pans, pinching zooms, and duplicate WebKit gesture events are handled.
+- Switched to compact hierarchical layouts and an external-dependency grid, with a "Show All Connections" option. The first layout upgrade fits the canvas while preserving reading paths.
+- Added project and source-snapshot verification, isolation of AI timers across projects, and saving-state synchronization after failure.
+- Added node dragging and "Format" to restore automatic layout. Manual positions are saved with the view and remain compatible with older data.
+- Single-clicking a workspace source node automatically navigates to the editor file/function. Dragging and expansion do not trigger accidental navigation.
+- Integrated native host standalone tool windows and return-to-dock commands. Requires ide.commands permission and a host build supporting the corresponding actions.
+
+- Fixed external dependency origins: removed false containment edges from the project root to all dependencies, retaining actual source users, manifest declarations, and package-to-package lockfile dependencies.
+- Draws directed call relationships between visible functions/methods by default. Improved relationship quotas for large projects to retain evidence from later files and different relationship types.
+- Redesigned left-side source navigation into project-source and third-party-dependency sections, describing nodes with type icons, paths, and versions.
+- Clicking a connection highlights both related nodes and the relationship direction. Control sizes, spacing, and icons are consistent, and legends and statistics no longer cover the canvas.
+- Both sidebars can be resized by dragging within minimum/maximum bounds. Widths are saved with the project view, and narrow windows do not overwrite desktop preferences.
+- Fixed light text on light backgrounds when hovering over primary buttons, with support for host light/dark themes and narrow windows.
+
+- Standardized sizes and states of action rows for buttons, inputs, selects, and checkboxes. Removed decorative tab frames/heavy underlines and colored stripes from notices and lists.
+
+- IDE Agent buttons use "Explain in IDE Agent", while compatible API buttons use "AI Explanation". Improved read-only refresh for stale source and compatibility messages when standalone windows are unsupported.
+- IDE Agent results support MCP, a dedicated result file in the current project, and manual receipt, distinguishing task handoff from a received result. Fixed receipt state after partially written results, scheduling failures, source-refresh failures, and idle-instance recycling.
+- Compatible APIs support both Chat Completions and Responses, selecting request bodies and stream parsing by address, with handling for single JSON responses, errors, refusals, and truncation.
+
+- AI explanation text is shown as a Markdown preview by default, supporting headings, lists, code, quotations, and tables. Long code and wide tables scroll locally. Existing results and host light/dark themes remain supported, and web links open through public host capabilities.
+
+- Added "Atlas: Analyze This File" to project-tree and editor-file-tab context menus, opening the right-clicked target in an upstream / current file / downstream relationship view. Preserves actual relationship projections after collapse, original evidence, and origins, with first-open recovery, direction changes, return navigation, and view saving.
+
+- Reduced toolbar and sidebar whitespace and combined node actions with the bottom zoom bar. Statistics and the legend prefer a shared row. The reading sidebar shows source directly by default, with full origin details and repeated signatures/documentation expandable on demand. Versions and error notices remain visible.
+
+### Known Limitations
+
+- The first version supports Rust. Teaching courses, complete project-evolution analysis, and replay of actual runtime data are left for later.
+- Static candidate relationships are not equivalent to dynamic call resolution. Coverage of macros, conditional compilation, and external-library semantics is limited by the current analysis and host capabilities.
+- Host Agent handoff creates a task waiting to be sent; it must be sent in the host. Atlas does not directly control the host Agent's execution or cancellation.
+- Payments, commercial licensing, activation, and encryption are outside the scope of this version.
+- The released source of OpenIDEA 0.1.59 does not yet include native standalone tool window actions. Older hosts report the action as unsupported; the plugin does not substitute an internal floating window.

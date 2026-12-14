@@ -1,91 +1,91 @@
 # Code Atlas
 
-**读懂项目结构，沿源码理解实现，把学习成果留在项目里。**
+**Understand project structure, follow the source to see how it works, and keep what you learn with the project.**
 
-Atlas 为 OpenIDEA 提供源码阅读工作区。当前支持 Rust、Java、Kotlin、Groovy、TypeScript、JavaScript、React（TSX / JSX）与 Vue 核心分析，以及 Python、Go、PHP、C#、C、C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 的语法结构与静态关系候选分析，并提供 HTML / CSS 基础分析，适合接手陌生项目、定位开发或维护的入手点，以及学习项目的架构和设计模式。
+Atlas provides a workspace for reading source code in OpenIDEA. It currently offers core analysis for Rust, Java, Kotlin, Groovy, TypeScript, JavaScript, React (TSX / JSX), and Vue; analysis of syntax structure and candidate static relationships for Python, Go, PHP, C#, C, C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, and Zig; and basic HTML / CSS analysis. Use it to get familiar with an unfamiliar project, find a starting point for development or maintenance, and study the project's architecture and design patterns.
 
-Sass / SCSS、Less、Stylus 提供文件识别、依赖关系、源码阅读与 AI 上下文；不执行预处理编译，不展开 mixin 或计算最终 CSS。
+Sass / SCSS, Less, and Stylus support file recognition, dependencies, source reading, and AI context. Atlas does not run preprocessors, expand mixins, or calculate the final CSS.
 
-## 项目架构总览
+## Project Architecture Overview
 
-用 Atlas 自己配置的 AI 生成当前项目的模块、职责与主要依赖图，并保留源码引用和覆盖范围。缺少必要配置时可从总览进入“配置模型”，配置完整后隐藏入口；后续可从设置修改，不需要把节点解读所用的 IDE Agent 改成工具模型。
+Use the AI configured in Atlas to generate an overview of the current project's modules, responsibilities, and main dependencies, with source references and coverage information. When required settings are missing, open "Configure Model" from the overview. This entry disappears once configuration is complete; later changes are available in Settings. You do not need to replace the IDE Agent used for node explanations with the tool's model.
 
-生成架构图时按需准备有限的主要入口和必要上下文，无需等待全项目分析。架构图缓存在当前项目的 .atlas/，重新打开可直接查看；仅载入目录时会提示尚未核对来源版本。需要更新时明确点击刷新，取消或失败不会清空已有图。
+Architecture generation prepares a limited set of main entry points and necessary context on demand, without waiting for analysis of the entire project. The diagram is cached in the current project's .atlas/ and can be viewed when you reopen it. If only the directory listing has been loaded, Atlas indicates that source versions have not yet been checked. Click Refresh explicitly when you need an update; cancellation or failure keeps the existing diagram.
 
-## 从地图开始阅读
+## Start Reading from the Map
 
-- 打开先显示真实目录和文件；展开目录直接浏览结构，点击文件后再读取源码。点一次“分析此目录”，后台自动分批更新所选目录的结果，显示进度并支持停止。
-- 用源码导航区分项目代码与第三方依赖，结合类型图标、路径和版本识别节点。
-- 目录、包、模块与分组都有独立节点，可逐层展开和收起。折叠后关系汇总到可见节点，展开后显示真实下级；画布上限优先保留必要的父级，不把深层文件直接平铺。
-- 文件卡片直接显示所属包名、版本和相对目录；多个 mod.rs、lib.rs 等同名文件可以按来源区分，长目录优先显示末尾，悬停可查看完整信息。
-- 有源码注释的节点显示一行摘要，悬浮可滚动预览；注释与阅读笔记、AI 解读分别呈现。
-- 搜索符号，过滤关系，聚焦局部地图，查看上下游；文件、目录和包可开关显示当前范围外的项目调用代码。
-- 查看函数调用、模块导入导出、类 / 接口继承、React 组件渲染与真实依赖来源；点击连线，同时突出起点与终点。
-- Java 支持 `.java`，展示 package、类、接口、枚举、record、注解、字段、方法和构造器，以及可从已提供源码定位的导入、继承、实现、类型使用与调用候选。Maven / Gradle 模块保留自己的名称、清单与声明版本。
-- Kotlin 支持 `.kt` / `.kts`，Groovy 支持 `.groovy` / `.gvy` / `.gy` / `.gsh`、普通 `.gradle` 脚本与 `Jenkinsfile`。三种 JVM 语言共享 Maven / Gradle 模块信息；Kotlin 对象与属性、Groovy 静态声明可进入源码地图。`build.gradle` / `settings.gradle` 及其 `.kts` 版本作为构建清单，避免重复计入 Groovy / Kotlin 源码。
-- Python / Go / PHP / C#、C / C++ / Objective-C、Dart / Swift、Elixir / Haskell / Scala / Ruby / Odin / Zig 支持实际源码声明、类型引用、静态导入和明确调用候选。类型、方法、构造器、属性及语言专用声明可从地图定位；未知 receiver、歧义重载和动态分派保留未解析状态。
-- `.pyi` / `.pyw`、`.csx`、PHP 常见历史后缀、C++ 大写 `.C` / `.H` 与内联头文件均有入口。`.mm` 支持 Objective-C / C 语法子集，含未支持 C++ 结构时明确显示语法错误和覆盖不完整。
-- `Package.swift`、`mix.exs`、`build.zig` 优先作为构建清单，避免重复计入源码；项目清单只提供静态身份和有限依赖线索，不执行构建任务。
-- TypeScript 支持 `.ts` / `.mts` / `.cts`，JavaScript 支持 `.js` / `.mjs` / `.cjs`，React 支持 `.tsx` / `.jsx`，Vue 支持 `.vue`。组件、类和接口具有独立类型，可在地图中筛选。
-- HTML / CSS 提供元素、选择器、样式变量及依赖关系，可与 `.scss` / `.sass` / `.less` / `.styl` / `.stylus` 文件一起阅读。
-- 拖动节点安排阅读布局，点击“格式化”恢复自动排列；保存视图后可恢复手动位置。
-- 单击地图或导航节点只在 Atlas 内预览；通过节点右键菜单 **跳转 Source**，显式定位对应文件、函数或类型。
-- Source 定位核验目标源码；其它文件分析引起整图更新时，未变的目标仍可打开。若目标源码已变，提示具体原因，重新选择或“解析当前”后可再次主动跳转。
-- 最大化画布后，单击节点只选中，双击或聚焦后按 Enter 弹出源码、解读和笔记；关闭弹窗后继续浏览最大化地图。
-- 在项目树、文件标签或支持的源码正文选择“Atlas：分析当前”，从选中的文件、目录或受支持的项目清单查看直接上下游；优先保留源码结构和调用，折叠时仍保留关系连线。
-- 打开“代码阅读向导”，选择推荐路线，或搜索并选定起点与终点；按步骤查看源码、阅读重点和调用证据。
-- 按需阅读只展示当前源码所属包的直接依赖，保留锁文件中的真实版本和来源；第三方依赖默认折叠，在具备源码信息和读取权限时按需展开。
-- 片段达到预算时保留页内提示，继续展开不会反复弹窗；可主动查看实际使用量、本次上限和触发限制的原因。
-- 文件关系图中的模块可逐层展开到真实子文件和符号；折叠后恢复原范围，展开数量只统计当前实际可显示的子节点。
+- Opening Atlas first shows the actual directories and files. Expand a directory to browse its structure; source is read when you click a file. Click "Analyze This Directory" once to update the selected directory's results automatically in background batches, with progress and a stop action.
+- Source navigation separates project code from third-party dependencies. Identify nodes by type icons, paths, and versions.
+- Directories, packages, modules, and groups have separate nodes that you can expand and collapse level by level. Collapsed relationships are summarized at visible nodes; expanding reveals the actual children. When the canvas reaches its limit, necessary parents take priority, so deeply nested files are not flattened into one level.
+- File cards show their package name, version, and relative directory. Distinguish files with the same name, such as mod.rs or lib.rs, by their origin. Long directories keep the trailing portion visible; hover to see the full information.
+- Nodes with source comments show a one-line summary and a scrollable preview on hover. Source comments, reading notes, and AI explanations are displayed separately.
+- Search for symbols, filter relationships, focus on a local map, and inspect upstream and downstream code. For files, directories, and packages, you can toggle project callers outside the current scope.
+- View function calls, module imports and exports, class / interface inheritance, React component rendering, and actual dependency origins. Click a connection to highlight both endpoints.
+- Java supports `.java`, showing packages, classes, interfaces, enums, records, annotations, fields, methods, and constructors, along with imports, inheritance, implementations, type uses, and call candidates that can be located in the supplied source. Maven / Gradle modules retain their own names, manifests, and declared versions.
+- Kotlin supports `.kt` / `.kts`. Groovy supports `.groovy` / `.gvy` / `.gy` / `.gsh`, ordinary `.gradle` scripts, and `Jenkinsfile`. All three JVM languages share Maven / Gradle module information. Kotlin objects and properties and static Groovy declarations can appear in the source map. `build.gradle` / `settings.gradle` and their `.kts` variants are treated as build manifests rather than counted again as Groovy / Kotlin source.
+- Python / Go / PHP / C#, C / C++ / Objective-C, Dart / Swift, and Elixir / Haskell / Scala / Ruby / Odin / Zig support actual source declarations, type references, static imports, and explicit call candidates. Locate types, methods, constructors, properties, and language-specific declarations from the map. Unknown receivers, ambiguous overloads, and dynamic dispatch remain unresolved.
+- Entry points also cover `.pyi` / `.pyw`, `.csx`, common legacy PHP extensions, uppercase C++ `.C` / `.H`, and inline headers. `.mm` supports an Objective-C / C syntax subset; unsupported C++ constructs produce explicit syntax errors and incomplete coverage.
+- `Package.swift`, `mix.exs`, and `build.zig` take precedence as build manifests so they are not counted again as source. Project manifests provide only static identity and limited dependency clues; Atlas does not execute build tasks.
+- TypeScript supports `.ts` / `.mts` / `.cts`, JavaScript supports `.js` / `.mjs` / `.cjs`, React supports `.tsx` / `.jsx`, and Vue supports `.vue`. Components, classes, and interfaces have distinct types that can be filtered on the map.
+- HTML / CSS provide elements, selectors, style variables, and dependencies. Read them alongside `.scss` / `.sass` / `.less` / `.styl` / `.stylus` files.
+- Drag nodes to arrange your reading layout, or click "Format" to restore automatic layout. Save the view to restore manual positions later.
+- A single click on a map or navigation node previews it only within Atlas. Choose **Go to Source** from the node's context menu to explicitly navigate to its file, function, or type.
+- Source navigation verifies the target source. If analysis of other files updates the overall graph, an unchanged target can still be opened. If the target source has changed, Atlas explains why; select it again or use "Parse Current", then explicitly navigate again.
+- In the maximized canvas, a single click selects a node. Double-click, or focus it and press Enter, to open source, explanations, and notes in a dialog. Close the dialog to continue browsing the maximized map.
+- Choose "Atlas: Analyze Current" from the project tree, a file tab, or a supported source editor to view the direct upstream and downstream relationships of the selected file, directory, or supported project manifest. Source structure and calls take priority, and relationship connections remain visible when collapsed.
+- Open the "Code Reading Guide" and choose a recommended route, or search for and select a start and end point. Read the source, points to focus on, and call evidence step by step.
+- On-demand reading shows only the direct dependencies of the package containing the current source, preserving actual versions and origins from lockfiles. Third-party dependencies are collapsed by default and can be expanded on demand when source information and read permission are available.
+- When a slice reaches its budget, an inline notice remains visible; continuing to expand does not repeatedly open dialogs. You can inspect actual usage, the limit for this operation, and the reason it was reached.
+- Modules in a file relationship graph can be expanded level by level into actual child files and symbols. Collapsing restores the original scope, and expansion counts include only children that can currently be displayed.
 
-Java、Kotlin 和 Groovy 解析在插件中完成，不要求本机 JDK，不运行 Maven / Gradle、Kotlin 编译器或 Groovy 脚本。构建清单仅提取静态模块与直接依赖声明；属性插值、父配置合成、Gradle 动态配置和版本目录不执行。Java 重载、动态派发、反射、依赖注入、Lombok / 注解处理器生成代码，以及 Kotlin 扩展函数选择、Groovy 元编程和闭包委派仍需编译器或运行验证；未读取的依赖源码不会被虚构。
+Java, Kotlin, and Groovy are parsed inside the plugin. No local JDK is required, and Atlas does not run Maven / Gradle, the Kotlin compiler, or Groovy scripts. Build manifests provide only static module information and direct dependency declarations; property interpolation, parent configuration merging, dynamic Gradle configuration, and version catalogs are not evaluated. Java overload resolution, dynamic dispatch, reflection, dependency injection, Lombok / annotation-processor-generated code, Kotlin extension-function selection, and Groovy metaprogramming and closure delegation still require compiler or runtime verification. Atlas does not invent dependency source that has not been read.
 
-新增语言使用插件内置 Tree-sitter 语法树，不要求项目安装相应编译器或运行时，不执行源码、包管理器、宏或构建脚本。批次邻居只提供声明，源码错误和预算触限会明确记录；候选调用不代表完整运行时调用图。详细扩展名、项目清单和语言边界见 [多语言分析支持与限制](polyglot-analysis-2026-12-14.md)。
+The additional languages use Tree-sitter syntax trees built into the plugin. Projects do not need the corresponding compilers or runtimes installed, and Atlas does not execute source, package managers, macros, or build scripts. Neighboring files in a batch contribute declarations only. Source errors and budget limits are recorded explicitly; candidate calls are not a complete runtime call graph. See [Multilingual Analysis Support and Limitations](polyglot-analysis-2026-12-14.md) for detailed extensions, project manifests, and language boundaries.
 
-结构事实、语法候选和未覆盖范围分别呈现。地图中的静态路径用于讲解源码，不代表已经记录了程序的实际运行或组件渲染过程。JS / TS 及组件脚本使用插件内置语法分析器，不执行项目脚本；复杂类型推导、动态属性和运行时组件选择需要进一步核对。
+Structural facts, syntax candidates, and uncovered areas are presented separately. Static paths on the map help explain source code; they do not indicate that actual program execution or component rendering has been recorded. JS / TS and component scripts use the plugin's built-in parser, without executing project scripts. Complex type inference, dynamic properties, and runtime component selection require further verification.
 
-紧凑工具栏和可调整宽度的侧栏为地图与源码留出更多空间。完整来源、签名与文档可以按需展开，包版本、源码指纹及历史快照提示仍然可见。
+A compact toolbar and resizable sidebars leave more room for the map and source. Expand full origin details, signatures, and documentation as needed; package versions, source fingerprints, and historical snapshot notices remain visible.
 
-阅读面板图钉竖直表示已固定，倾斜表示未固定。默认只分析正在阅读的范围，小片缓存会核对源码版本后复用。需要全仓关系时单独点击“分析全项目”，显示处理数量并可停止；旧任务不会在重开时自行续跑。
+A vertical pin means the reading panel is pinned; a tilted pin means it is unpinned. By default, Atlas analyzes only the area you are reading and reuses small cached slices after checking source versions. Click "Analyze Entire Project" separately when you need relationships across the repository; it shows processed counts and can be stopped. Old tasks do not resume automatically when Atlas is reopened.
 
-目录与全项目分析的数量推荐默认值和允许上限均为 100,000 个文件、500,000 个节点、2,000,000 条关系，单文件推荐值为 4 MiB，累计源码为 512 MiB，节点/关系/总图数据推荐值为 256/256/768 MiB；容量按分片归档累计计量，当前画布仍按阅读范围加载。已知历史默认组合会升级，自定义组合保留；旧图实际预算与当前设置分别显示。“恢复推荐预算”先填入草稿，保存只更新目录。普通文件和架构入口阅读保留小片范围上限。明确启动的目录任务使用已保存的累计预算，初始每批 8 个目标文件，随后按实际节点、关系与字节压力自适应调整，最多 32 个目标文件；含必要上下文最多 32 个源码文件和 8 个包清单、锁文件或 JS / TS 配置文件。单个关系密集文件可分片推进，全部分片保存成功后才计为完成；停止或触及累计预算时保留已完成结果。
+For directory and entire-project analysis, both the recommended defaults and permitted maximums are 100,000 files, 500,000 nodes, and 2,000,000 relationships. The recommended per-file size is 4 MiB, cumulative source size is 512 MiB, and node / relationship / total graph data budgets are 256/256/768 MiB. Capacity is measured cumulatively across archive shards; the canvas still loads only the reading scope. Known historical default combinations are upgraded, while custom combinations are preserved. The budget actually used by an older graph is shown separately from current settings. "Restore Recommended Budgets" first fills the draft; saving updates only the catalog. Ordinary file reading and architecture entry-point reading retain smaller slice limits. Explicitly started directory tasks use the saved cumulative budgets, beginning with 8 target files per batch and then adapting to actual node, relationship, and byte pressure, up to 32 target files. Including required context, each batch is limited to 32 source files and 8 package manifests, lockfiles, or JS / TS configuration files. A single file with many relationships can advance in shards and is counted as complete only after all shards are saved successfully. Stopping or reaching a cumulative budget preserves completed results.
 
-## 代码阅读向导
+## Code Reading Guide
 
-默认推荐追溯入口、核心调用、数据访问线索和外部调用等路线；也可按函数名、完整名称或文件路径搜索并选择起点与终点。每一步提供阅读重点和相邻调用证据，支持上一步、下一步及源码定位，无需 AI 也能使用。
+Recommended routes include tracing entry points, core calls, data-access clues, and external calls. You can also search by function name, fully qualified name, or file path and choose a start and end point. Each step provides reading focus and evidence for adjacent calls, with Previous, Next, and source navigation. The guide works without AI.
 
-需要辅助解释时，可明确点击“AI 讲解本步”或“AI 讲解路线”；“写阅读摘要”会预填路线、源码引用与待核验事项，补充阅读结论后保存。已完成的 AI 解读仍可添加为版本笔记。
+For additional explanation, explicitly click "Explain This Step with AI" or "Explain This Route with AI". "Write Reading Summary" prefills the route, source references, and items to verify; add your conclusions before saving. Completed AI explanations can also be added as notes tied to the source version.
 
-路线依据当前已分析的静态调用、JSX 或 Vue 模板组件使用关系，候选关系需要核对源码；数据访问分类只表示命名线索。单向查找最多覆盖 15 步关系、5,000 个节点，整条路线 AI 讲解最多支持 16 处有源码的步骤。保存视图后可恢复路线；部分节点尚未载入时保留位置，源码快照更新后重新核对关系。
+Routes use the currently analyzed static calls and JSX or Vue template component-use relationships. Candidate relationships require source verification; data-access classifications are naming clues only. A one-way search covers at most 15 relationship steps and 5,000 nodes, and AI explanation of an entire route supports up to 16 steps with source. Saving the view lets you restore the route. Positions are retained when some nodes are not yet loaded, and relationships are checked again after a source snapshot update.
 
-## 让理解与源码版本一起保存
+## Save Your Understanding with the Source Version
 
-节点可以附加学习笔记；已完成的 AI 解读可建立独立笔记草稿，编辑后保存并沿用原源码版本。修改笔记会保留旧修订。源码或依赖版本变化时，确认迁移后再关联新版本，旧正文、旧绑定和源码摘录继续保留。
+Attach learning notes to nodes. Completed AI explanations can become independent note drafts; edit and save them while retaining the original source version. Editing a note preserves earlier revisions. When source or dependency versions change, confirm migration before linking a note to the new version. The earlier text, bindings, and source excerpts remain available.
 
-阅读记录可以整理当前问题、关键路径、候选修改位置、需要保持的约束、验证线索及未解事项。支持保存视图、恢复阅读，以及完整成果导入和导出。
+Reading records can organize current questions, key paths, candidate change locations, constraints to preserve, verification clues, and unresolved items. Save views, resume reading, and import or export complete reading results.
 
-这些内容统一保存在当前项目根的 .atlas/ 中。查看第三方库不会把笔记写入库缓存。
+All of this is stored in .atlas/ at the current project root. Reading a third-party library does not write notes into its cache.
 
-## AI 帮助解释当前代码
+## AI Help for the Code You Are Reading
 
-支持代码解释、架构拆解、设计模式分析、随读学习、阅读摘要和静态流程讲解。
+Atlas supports code explanation, architecture breakdown, design-pattern analysis, guided learning, reading summaries, and static flow explanations.
 
-可以选择 IDE Agent 协作，或明确配置兼容 API 的模型。宿主协作会先建立待发送任务，需要在宿主中发送；结果可通过 Atlas 工具或当前项目的专用结果文件回写，也支持在原任务卡片接收已有 JSON 回复。兼容 API 同时支持 Chat Completions 与 Responses。未配置 AI 时，地图、源码阅读、笔记和阅读记录仍可使用。
+Choose IDE Agent collaboration or explicitly configure a model through a compatible API. Host collaboration first creates a task waiting to be sent; you must send it in the host. Results can be written back through Atlas tools or the current project's dedicated result file. You can also receive an existing JSON reply on the original task card. Compatible APIs support both Chat Completions and Responses. Maps, source reading, notes, and reading records remain available without AI configuration.
 
-AI 分析会附带来源与范围，设计判断仍需结合源码复核。
+AI analysis includes its sources and scope. Design judgments still need to be checked against the source.
 
-兼容 API 的解读正文会随生成进度逐段显示 Markdown 预览，标题、代码、列表和表格清晰排版；取消或失败时保留本页的未完成片段。长代码与宽表格可在内容区域内滚动，已有解读无需重新生成。
+Compatible API explanations show a Markdown preview as text arrives, with headings, code, lists, and tables. Cancellation or failure preserves the unfinished text on the current page. Long code and wide tables scroll within their content area, and existing explanations do not need to be generated again.
 
-首次域名访问等待授权时，点击任务卡的“通知中心”，在 Atlas 通知中选择“授权并继续”。未找到通知可重新发送通知；权限页与手动原生命令保留为恢复入口。
+When first access to a domain is waiting for permission, click "Notification Center" on the task card, then choose "Authorize and Continue" in the Atlas notification. If you cannot find the notification, you can resend it. The permissions page and manual native command remain available as recovery options.
 
-## 打开 Atlas
+## Open Atlas
 
-在 OpenIDEA 的操作搜索中执行 **Atlas：打开源码阅读工作区**，即可浏览目录并选择需要阅读的文件。“更新目录”更新文件清单，“分析全项目”只在需要全仓分析时使用。
+In OpenIDEA's action search, run **Atlas: Open Source Reading Workspace** to browse directories and choose files to read. "Refresh Catalog" updates the file listing; use "Analyze Entire Project" only when you need analysis across the repository.
 
-可通过“浮动窗口”或“独立窗口”将 Atlas 移出主窗口，再通过“停靠窗口”返回。窗口切换保留当前项目、地图及未保存的阅读视角，手动保存的视图保持独立；有未保存的笔记、阅读记录或设置时，先完成保存再切换。该能力需要 ide.commands 权限及包含跨窗口消息桥和视图交接修复的 OpenIDEA 构建；原版 0.1.60 的宿主问题不能只靠插件升级解决。
+Use "Floating Window" or "Standalone Window" to move Atlas out of the main window, and "Dock Window" to return. Switching windows preserves the current project, map, and unsaved reading view; manually saved views remain separate. Save any unsaved notes, reading records, or settings before switching. This feature requires the ide.commands permission and an OpenIDEA build containing the fixes for the cross-window message bridge and view handoff. The host issues in the original 0.1.60 release cannot be resolved by upgrading the plugin alone.
 
-作者：TreeDeep
+Author: TreeDeep
 
-邮箱：shushen@treedeep.cn
+Email: shushen@treedeep.cn
 
-官网：[treedeep.cn](https://treedeep.cn)
+Website: [treedeep.cn](https://treedeep.cn)
