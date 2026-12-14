@@ -33,40 +33,30 @@ describe("session-only runtime view handoff", () => {
     h.runtime.schedule(); h.tick(); await microtasks();
     expect(h.requests).toHaveLength(1);
   });
-  test("pre-move hook waits for the actual backend acknowledgement", async () => {
-    const h = harness(); let completed = false;
-    const move = h.runtime.prepareMove().then(() => { completed = true; });
-    expect(h.requests).toHaveLength(1);
-    await microtasks(); expect(completed).toBe(false);
-    h.ack(); await move; expect(completed).toBe(true);
-  });
-  test("last edit during acknowledgement is checkpointed before moving", async () => {
-    const h = harness(); let completed = false;
-    const move = h.runtime.prepareMove().then(() => { completed = true; });
-    h.edit({ view: { ...h.requests[0].view, selectedNode: "late-selection", panX: 128 } });
-    h.ack(); await microtasks();
-    expect(h.requests).toHaveLength(2);
-    expect(h.requests[1].view.selectedNode).toBe("late-selection");
-    expect(completed).toBe(false);
-    h.ack(); await move;
-    expect(completed).toBe(true);
+  test("mode requests do not wait for a pending background checkpoint", async () => {
+    const h = harness(), waiting = h.runtime.flush();
+    h.edit({ view: { ...h.requests[0].view, selectedNode: "late-selection" } });
+    const mode = h.runtime.modePayload("window");
+    expect(mode.view.selectedNode).toBe("late-selection");
+    expect(mode.viewSequence).toBeGreaterThan(h.requests[0].viewSequence);
+    h.ack(); await waiting;
   });
   test("waiting on a background checkpoint captures the latest view afterward", async () => {
     const h = harness();
     h.runtime.schedule(); h.tick();
     h.edit({ viewDirty: false });
-    const move = h.runtime.prepareMove();
+    const move = h.runtime.flush();
     expect(h.requests).toHaveLength(1);
     h.ack(); await microtasks();
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].viewDirty).toBe(false);
     h.ack(); await move;
   });
-  test("failed acknowledgement rejects movement and permits a later retry", async () => {
-    const h = harness(), move = h.runtime.prepareMove();
+  test("failed background checkpoint permits a later retry", async () => {
+    const h = harness(), move = h.runtime.flush();
     h.ack(undefined, { message: "stale snapshot" });
     await expect(move).rejects.toThrow("stale snapshot");
-    const retry = h.runtime.prepareMove();
+    const retry = h.runtime.flush();
     expect(h.requests).toHaveLength(2);
     h.ack(); await retry;
   });
@@ -79,14 +69,6 @@ describe("session-only runtime view handoff", () => {
       ui: { selectedEdgeId: "relation-2", graphSelection: ["node-2"] } });
     expect(h.requests).toHaveLength(0);
     expect(value).not.toHaveProperty("expectedRevision");
-  });
-  test("unchanged pre-move still confirms live backend after a mode request", async () => {
-    const h = harness();
-    const first = h.runtime.flush(); h.ack(); await first;
-    const command = h.runtime.modePayload("window");
-    const move = h.runtime.prepareMove();
-    expect(h.requests.at(-1).viewSequence).toBeGreaterThan(command.viewSequence);
-    h.ack(); await move;
   });
   test("a foreign client cannot settle a pending checkpoint", async () => {
     const h = harness(); let done = false;
@@ -108,12 +90,12 @@ describe("session-only runtime view handoff", () => {
     const h = harness();
     h.edit({ view: { query: "x".repeat(RUNTIME_VIEW_LIMIT) } });
     expect(() => h.runtime.modePayload("window")).toThrow("512 KiB");
-    await expect(h.runtime.prepareMove()).rejects.toThrow("512 KiB");
+    await expect(h.runtime.flush()).rejects.toThrow("512 KiB");
     expect(h.requests).toHaveLength(0);
   });
   test("old hosts leave mode requests compatible and do not send checkpoints", async () => {
     const h = harness(); h.runtime.enable(false);
-    h.runtime.schedule(); await h.runtime.prepareMove();
+    h.runtime.schedule(); await h.runtime.flush();
     expect(h.requests).toHaveLength(0);
     expect(h.runtime.modePayload("float")).toEqual({ mode: "float" });
   });

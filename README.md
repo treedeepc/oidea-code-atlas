@@ -32,7 +32,7 @@ Source 定位核对点击时的源码锚点和当前文件。仅其它文件分�
 
 节点可直接拖动，连线随位置更新；按住 Ctrl（Mac 也支持 Command）点击可增减多选，按住同一修饰键在画布空白处拖动可框选。拖动任一选中节点会移动整组，缩放和边界限幅下都保持节点的相对位置。普通空白拖动仍用于平移画布；Escape 可取消当前拖动或框选。多选操作不会触发源码解析，拖动不会误触编辑器跳转。点击“格式化”清除手动位置、恢复自动布局并适应画布，保留筛选、选择、笔记和阅读路径。通过“保存视图”将手动位置一起存入当前项目的 .atlas，重新打开时恢复。
 
-“浮动窗口”“独立窗口”和“停靠窗口”调用宿主对应的原生工具窗口动作，需要可选 ide.commands 权限。SDK／CLI 使用 OpenIDEA 0.1.60；完整窗口功能还要求实际运行的 IDE 包含配套的跨窗口消息桥与迁移前状态交接修复，仅升级插件、SDK 或 CLI 不会修复原版 0.1.60 的宿主通信。切换前保留当前项目与阅读视图，未保存的设置或笔记会阻止迁移并保留输入；临时视图不改写手动保存的结果。旧宿主缺少动作时显示不支持提示，动作受理不等同于窗口与页面已完成初始化。
+“浮动窗口”“独立窗口”和“停靠窗口”调用宿主对应的原生工具窗口动作，需要可选 ide.commands 权限。SDK／CLI 使用 OpenIDEA 0.1.60；跨窗口消息与主题同步需要包含 OpenIDEA #10019 路由修复的 IDE。使用 Atlas 按钮切换时随命令提交当前视图，未保存的草稿会在插件内提示。IDE 原生菜单和关闭操作不等待插件，最近的编辑可能尚未缓存，请事先保存重要内容。临时视图不会改写手动保存的结果。旧宿主缺少动作时显示不支持提示，动作受理不等同于窗口与页面已完成初始化。
 
 本地联调可运行 `openidea-plugin link .`，随后在 OpenIDEA 的设置 → 插件中加载变更；`openidea-plugin links` 可核对链接目录。
 
@@ -230,7 +230,7 @@ bun tools/build-web.mjs
 bun tools/build-web.mjs --check
 openidea-plugin build .
 openidea-plugin check .
-openidea-plugin pack . --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.35.oiplugin
+openidea-plugin pack . --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.36.oiplugin
 ~~~
 
 本地链接交付前端修改时，需同步递增 plugin.toml、Cargo.toml 及 Cargo.lock 中 Atlas 自身的版本，再构建和打包。OpenIDEA 0.1.59 使用插件版本生成链接页面及相对资源的地址；同版本重编译 Wasm 会保留已打开的旧页面，资源还可能命中长期缓存。版本更新让宿主切换到新的页面地址，使网页与后端协议一起更新。

@@ -86,8 +86,6 @@ function assertWindowCanMove() {
   if (message) throw new Error(message);
 }
 function requestWindowMode(mode) {
-  if (mode !== "dockPinned" && state.capabilities.runtimeViewCheckpoint && typeof host?.onBeforeMove !== "function")
-    return showBanner("当前 IDE 缺少跨窗口消息桥，独立和浮动窗口无法同步主题和项目数据。已保留停靠模式，请使用带窗口修复的 OpenIDEA。", "warning", "window-move");
   try { assertWindowCanMove(); send("set-window-mode", runtimeView.modePayload(mode)); }
   catch (error) { showBanner(errorMessage(error), "error", "generic", uid("notice")); }
 }
@@ -3172,17 +3170,6 @@ function setupEvents() {
   window.addEventListener("blur", checkpoint);
   window.addEventListener("pagehide", checkpoint);
   document.addEventListener("visibilitychange", () => { if (document.hidden) checkpoint(); });
-  if (typeof host?.onBeforeMove === "function") host.onBeforeMove(() => {
-    try {
-      assertWindowCanMove();
-      if (state.capabilities.runtimeViewCheckpoint && !ui.runtimeReady)
-        throw new Error("项目上下文仍在载入，请稍后再切换窗口。");
-      return runtimeView.prepareMove();
-    } catch (error) {
-      showBanner(errorMessage(error), "warning", "window-move");
-      return Promise.reject(error);
-    }
-  });
   for (const node of $$("[data-tab]")) node.addEventListener("click", () => setTab(node.dataset.tab));
   for (const node of $$("[data-go]")) node.addEventListener("click", () => setTab(node.dataset.go));
   for (const node of $$("[data-inspector]")) node.addEventListener("click", () => setInspector(node.dataset.inspector));

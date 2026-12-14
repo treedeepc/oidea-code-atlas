@@ -58,7 +58,7 @@ if (phase === "all") {
   const result = await promisify(execFile)(bun, ["-e", build], { timeout: 60000, maxBuffer: 1024 * 1024 });
   helperBundle = result.stdout;
   assert(helperBundle.includes("postToFrame") && helperBundle.includes("bindFrameMessages") &&
-    helperBundle.includes("registerFrameDocument") && helperBundle.includes("prepareFrameMove"), "Production helper must expose its real lifecycle operations");
+    helperBundle.includes("registerFrameDocument"), "Production helper must expose its real lifecycle operations");
   report.hostPatch = { helperPath, popupPath,
     helperSha256: createHash("sha256").update(helperSource).digest("hex"),
     popupSha256: createHash("sha256").update(popupBridge).digest("hex") };
@@ -149,7 +149,7 @@ async function setupHost(page, entry, fixedHostBridge = false) {
     const memory = { mode: "dockPinned", fixture, loads: [], observed: [], handled: [], replies: [],
       rejected: [], popup: null, dark: false, runtimeView: null, client: null, sequence: 0,
       moves: [], moveErrors: [], saves: 0, savedA: null, savedRevision: null, checkpointAcks: 0,
-      holdCheckpoints: false, pendingReplies: [], nativeNextSelection: null };
+      holdCheckpoints: false, pendingReplies: [] };
     let unregisterPopup = null, popupAttached = null;
     const read = event => {
       const envelope = event.data;
@@ -233,12 +233,6 @@ async function setupHost(page, entry, fixedHostBridge = false) {
       respond(request, data);
       if (helper && request.type === "set-window-mode") {
         queueMicrotask(() => changeMode(payload.mode, "atlas-button").catch(error => memory.moveErrors.push(String(error))));
-      } else if (helper && request.type === "select-node" && memory.nativeNextSelection) {
-        const mode = memory.nativeNextSelection; memory.nativeNextSelection = null;
-        // Simulated native title-bar/menu request made as soon as the actual
-        // selection reaches the host. It sends no Atlas set-window-mode and
-        // does not wait for the 250 ms background checkpoint timer.
-        queueMicrotask(() => changeMode(mode, "native-menu-immediate").catch(error => memory.moveErrors.push(String(error))));
       }
     };
     if (helper) helper.bindFrameMessages(frame, onMessage);
@@ -250,29 +244,24 @@ async function setupHost(page, entry, fixedHostBridge = false) {
     async function changeMode(mode, reason = "test-control") {
       const move = { mode, reason, from: memory.mode, requestedAt: performance.now(), loadsBefore: memory.loads.length };
       memory.moves.push(move);
-      surface.inert = true;
-      try {
-        if (helper) await helper.prepareFrameMove(frame);
-        move.confirmedAt = performance.now(); move.checkpointSequence = memory.sequence;
-        move.view = structuredClone(memory.runtimeView);
-        if (mode === "window") {
-          await new Promise((resolve, reject) => {
-            popupAttached = resolve;
-            const opened = window.open(popupUrl, "_blank", "width=1280,height=850");
-            if (!opened) { popupAttached = null; reject(new Error("popup blocked")); }
-          });
-        } else {
-          const popup = memory.popup;
-          memory.mode = mode;
-          const root = document.getElementById("root");
-          if (surface.parentElement !== root) root.append(surface);
-          // Keep the canvas dimensions constant so the test can compare the
-          // exact saved transform rather than a responsive viewport adjustment.
-          surface.style.cssText = mode === "float" ? "position:fixed;inset:0;width:100%;height:100%" : "";
-          unregisterPopup?.(); unregisterPopup = null; memory.popup = null; popup?.close();
-        }
-        move.committedAt = performance.now();
-      } finally { surface.inert = false; }
+      move.view = structuredClone(memory.runtimeView);
+      if (mode === "window") {
+        await new Promise((resolve, reject) => {
+          popupAttached = resolve;
+          const opened = window.open(popupUrl, "_blank", "width=1280,height=850");
+          if (!opened) { popupAttached = null; reject(new Error("popup blocked")); }
+        });
+      } else {
+        const popup = memory.popup;
+        memory.mode = mode;
+        const root = document.getElementById("root");
+        if (surface.parentElement !== root) root.append(surface);
+        // Keep the canvas dimensions constant so the test can compare the
+        // exact saved transform rather than a responsive viewport adjustment.
+        surface.style.cssText = mode === "float" ? "position:fixed;inset:0;width:100%;height:100%" : "";
+        unregisterPopup?.(); unregisterPopup = null; memory.popup = null; popup?.close();
+      }
+      move.committedAt = performance.now();
     }
     window.__ATLAS_DETACHED__ = {
       observe,
@@ -286,11 +275,7 @@ async function setupHost(page, entry, fixedHostBridge = false) {
       detach() { window.open(popupUrl, "_blank", "width=1280,height=850"); },
       requestNative(mode) { return changeMode(mode, "native-menu").then(() => ({ ok: true }),
         error => ({ ok: false, error: String(error) })); },
-      armNativeMove(mode) { memory.nativeNextSelection = mode; memory.holdCheckpoints = true; },
-      releaseCheckpoints() {
-        memory.holdCheckpoints = false;
-        for (const item of memory.pendingReplies.splice(0)) respond(item.request, item.data);
-      },
+      holdReplies() { memory.holdCheckpoints = true; },
       pushState() { post({ text: JSON.stringify({ type: "state", ok: true, data: fixture }) }); },
       repeatReadyWithSavedView() {
         // A same-document late state deliberately includes old A. The app
@@ -485,29 +470,17 @@ async function verifyFixedHost(main, scenario, screenshotPath) {
     }
   }
 
-  // Immediate native/menu move: arm before the last edits, then the host
-  // starts the production guard when the real select-node request arrives.
-  // Deliberately hold checkpoint ACKs; there is no debounce sleep or manual
-  // checkpoint flush between editing C and requesting the move.
-  const beforeNative = await main.evaluate(() => window.__ATLAS_DETACHED__.snapshot());
-  await main.evaluate(() => window.__ATLAS_DETACHED__.armNativeMove("window"));
-  await main.frameLocator("#atlas").locator("body").evaluate(() => {
-    document.getElementById("zoom-in").click();
-    document.getElementById("graph-viewport").dispatchEvent(new KeyboardEvent("keydown",
-      { key: "ArrowLeft", bubbles: true }));
-    document.querySelector('.node-item[data-node-id="build"] .node-select').click();
+  // A native move must still work if the plugin has not received its background reply.
+  await main.evaluate(() => window.__ATLAS_DETACHED__.holdReplies());
+  await selectAndRead(main, "dockPinned", "build");
+  await main.waitForFunction(() => {
+    const s = window.__ATLAS_DETACHED__.snapshot();
+    return s.heldCheckpointReplies > 0 && s.runtimeView?.view.selectedNode === "build";
   });
-  await main.waitForFunction(() => window.__ATLAS_DETACHED__.snapshot().heldCheckpointReplies > 0);
-  const blocked = await main.evaluate(() => window.__ATLAS_DETACHED__.snapshot());
-  assert.equal(blocked.mode, "dockPinned", "Native move waits for ACK while retaining the current mode");
-  assert.equal(blocked.loads.length, beforeNative.loads.length, "No iframe reload before checkpoint ACK");
-  assert.equal(blocked.moves.at(-1).reason, "native-menu-immediate");
-  assert.equal(blocked.moves.at(-1).confirmedAt, undefined);
   const unsavedC = await currentView(main);
-  assert.equal(unsavedC.selectedNode, "build");
-  assert.notEqual(unsavedC.transform, unsavedB.transform);
   const nativePopupPromise = main.waitForEvent("popup");
-  await main.evaluate(() => window.__ATLAS_DETACHED__.releaseCheckpoints());
+  const moved = await main.evaluate(() => window.__ATLAS_DETACHED__.requestNative("window"));
+  assert.equal(moved.ok, true);
   const nativePopup = await nativePopupPromise;
   await waitStableFrame(nativePopup);
   const nativeRestored = await unchangedView(nativePopup, unsavedC, "immediate native-menu move");
@@ -516,8 +489,7 @@ async function verifyFixedHost(main, scenario, screenshotPath) {
   await nativePopup.frameLocator("#atlas").locator("#dock-window").click();
   await nativeClosed;
   await unchangedView(main, unsavedC, "redock after native menu");
-  scenario.nativeMenu = { heldBeforeAck: { mode: blocked.mode, loads: blocked.loads.length,
-    checkpointReplies: blocked.heldCheckpointReplies }, unsavedC, restored: nativeRestored };
+  scenario.nativeMenu = { unsavedC, restored: nativeRestored };
   scenario.after = scenario.cycles[0].after;
   scenario.state = await main.evaluate(() => window.__ATLAS_DETACHED__.snapshot());
   assert.equal(scenario.state.sandbox, "allow-scripts");
@@ -526,9 +498,6 @@ async function verifyFixedHost(main, scenario, screenshotPath) {
   assert.equal(scenario.state.saves, 1, "Only the explicit A save may write persistent view");
   assert(scenario.state.handled.some(item => item.owner === "popup" && item.request.type === "ready"));
   for (const mode of ["float", "window", "dockPinned"]) {
-    assert(scenario.state.handled.some(item => item.mode === mode && item.request.type === "runtime-view-checkpoint" &&
-      item.request.payload.projectId === "ui-test-project" &&
-      item.request.payload.expectedSnapshotId === "snapshot-test-1"), "Project-bound checkpoint works in " + mode);
     assert(scenario.state.handled.some(item => item.request.type === "set-window-mode" &&
       item.request.payload.mode === mode && item.request.payload.view &&
       item.request.payload.projectId === "ui-test-project"), "Atlas mode request captures its view atomically");
@@ -541,7 +510,7 @@ async function verifyFixedHost(main, scenario, screenshotPath) {
   scenario.assertions.push(
     "Saved A remains unchanged while unsaved B preserves node, relation, filters, layout, zoom/pan and dirty state across two complete mode cycles.",
     "The first assertion after every iframe reload compares the existing view without selecting a node or reopening the map.",
-    "Immediate native-menu simulation waits for an intentionally held backend checkpoint ACK and restores the last edit C.",
+    "Native menu movement completes with a background reply still pending and restores the last cached view.",
     "A later state carrying saved A cannot overwrite the current document's B view.",
     "Production receiver/popup sender preserve project and snapshot binding; strict e.source parent validation remains intact.",
     "24px styling and host theme remain consistent; injected CSS/ESM failures generate no subresource request in the candidate."
@@ -570,16 +539,22 @@ async function verifyDraftProtection(context, entry, scenario) {
         await field.fill(marker);
       }
       const before = await page.evaluate(() => window.__ATLAS_DETACHED__.snapshot());
-      const result = await page.evaluate(() => window.__ATLAS_DETACHED__.requestNative("window"));
-      assert.equal(result.ok, false, kind + " draft must veto native movement");
-      assert(result.error.includes(kind === "settings" ? "设置" : "笔记"), "Veto explains which draft needs saving");
+      if (kind === "settings") await frame.locator("#settings-dialog [data-close-dialog]").click();
+      await frame.locator("#open-window").click();
+      await frame.locator("#banner-text").filter({ hasText: kind === "settings" ? "设置" : "笔记" }).waitFor();
       const after = await page.evaluate(() => window.__ATLAS_DETACHED__.snapshot());
-      assert.equal(after.mode, before.mode);
-      assert.equal(after.loads.length, before.loads.length, "Veto leaves the original iframe document alive");
-      assert.equal(await field.inputValue(), marker, "Unsaved content remains in the original field");
-      assert(!JSON.stringify(after).includes(marker), "Sensitive/draft text never enters the runtime checkpoint or requests");
-      scenario.draftProtection.push({ kind, blocked: true, sameDocument: true, inputPreserved: true,
-        contentAbsentFromCheckpoint: true, message: result.error });
+      assert.equal(after.moves.length, before.moves.length, "Atlas warns before sending a command for a dirty draft");
+      assert.equal(await field.inputValue(), marker);
+      const opened = page.waitForEvent("popup");
+      const moved = await page.evaluate(() => window.__ATLAS_DETACHED__.requestNative("window"));
+      assert.equal(moved.ok, true, "The host never asks the plugin to approve a native move");
+      const popup = await opened;
+      await waitStableFrame(popup);
+      await popup.frameLocator("#atlas").locator("#project-name").filter({ hasText: "atlas-ui-fixture" }).waitFor();
+      const snapshot = await page.evaluate(() => window.__ATLAS_DETACHED__.snapshot());
+      assert(!JSON.stringify(snapshot).includes(marker), "Draft text never enters a checkpoint or request");
+      scenario.draftProtection.push({ kind, atlasButtonWarned: true, nativeMoveCompleted: true });
+      await popup.close();
     } finally { await page.close(); }
   }
 }

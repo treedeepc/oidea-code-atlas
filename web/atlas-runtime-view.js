@@ -28,20 +28,20 @@ export function createRuntimeView({ clientId, read, send, setTimer = setTimeout,
     cancelTimer();
     timer = setTimer(() => { timer = null; background(); }, delay);
   }
-  function flush(force = false) {
+  function flush() {
     cancelTimer();
     let captured;
     try { captured = capture(); } catch (error) { return Promise.reject(error); }
     if (!captured) return Promise.resolve();
-    if (!force && captured.fingerprint === lastAcknowledged) return Promise.resolve();
+    if (!pending.size && captured.fingerprint === lastAcknowledged) return Promise.resolve();
     for (const item of pending.values()) {
       if (item.fingerprint === captured.fingerprint) return item.promise;
     }
     // Background updates never queue a stream of WASM calls while a previous
-    // checkpoint is outstanding. A pre-move caller waits, then captures again.
+    // checkpoint is outstanding. A queued update captures the latest view after the reply.
     if (pending.size) {
       const previous = [...pending.values()].at(-1).promise;
-      return previous.then(() => flush(force));
+      return previous.then(() => flush());
     }
     const payload = { ...captured.value, runtimeClientId: clientId, viewSequence: ++sequence };
     let resolve, reject;
@@ -66,20 +66,13 @@ export function createRuntimeView({ clientId, read, send, setTimer = setTimeout,
       item.resolve();
     }
   }
-  async function prepareMove() {
-    // Check again after the acknowledgement: a user can make one last edit
-    // while the host processes the previous checkpoint.
-    await flush(true);
-    const latest = capture();
-    if (latest && latest.fingerprint !== lastAcknowledged) await prepareMove();
-  }
   function modePayload(mode) {
     cancelTimer();
     const captured = capture();
     return captured ? { ...captured.value, mode, runtimeClientId: clientId, viewSequence: ++sequence } : { mode };
   }
   return {
-    clientId, schedule, flush, settle, prepareMove, modePayload,
+    clientId, schedule, flush, settle, modePayload,
     enable(value) { enabled = Boolean(value); if (!enabled) cancelTimer(); },
     reset() {
       cancelTimer(); lastAcknowledged = "";
