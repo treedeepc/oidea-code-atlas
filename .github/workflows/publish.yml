@@ -1,0 +1,23 @@
+name: Publish signed Atlas 0.1.36
+on:
+  push:
+    branches: [release/atlas-0.1.36]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'treedeepc/oidea-code-atlas'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify artifact and release existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          test "$(gh api repos/treedeepc/oidea-code-atlas/git/ref/tags/v0.1.36 --jq .object.sha)" = 5c5944a8d44902a07dc826e0b7ccb78a56eb69b3
+          echo '607323f3d8ad4505aedc8f805bea434e4875109520dc00789f0f160f2e16b7e6  treedeep.atlas-0.1.36.oiplugin' | sha256sum -c -
+          gh release create v0.1.36 treedeep.atlas-0.1.36.oiplugin --verify-tag --title 'Code Atlas 0.1.36' --notes-file atlas-release.md --latest
