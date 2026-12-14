@@ -2,7 +2,7 @@ import { descendants, indexGraph } from './atlas-core.js';
 
 // 语言由已发现的文件路径识别；目录清单与已载入源码分开计数，不推断解析成功。
 const extensions = new Map(Object.entries({
-  rs: 'Rust', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', ts: 'TypeScript', tsx: 'TypeScript', mts: 'TypeScript', cts: 'TypeScript',
+  rs: 'Rust', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', groovy: 'Groovy', gvy: 'Groovy', gy: 'Groovy', gsh: 'Groovy', gradle: 'Groovy', ts: 'TypeScript', tsx: 'TypeScript', mts: 'TypeScript', cts: 'TypeScript',
   js: 'JavaScript', jsx: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', py: 'Python', go: 'Go', c: 'C', h: 'C',
   cc: 'C++', cpp: 'C++', cxx: 'C++', hpp: 'C++', cs: 'C#', swift: 'Swift',
   rb: 'Ruby', php: 'PHP', dart: 'Dart', vue: 'Vue', svelte: 'Svelte',
@@ -58,7 +58,8 @@ export function projectLanguages(graph, options = {}) {
   for (const node of graph?.nodes || []) {
     if (node.kind !== 'file' || !sourcePath(node) || !scope.includes(node)) continue;
     const path = fileKey(sourcePath(node), graph?.project?.root);
-    const language = extensions.get(path.split('/').pop().split('.').pop().toLowerCase());
+    const filename = path.split('/').pop().toLowerCase();
+    const language = filename === 'jenkinsfile' ? 'Groovy' : extensions.get(filename.split('.').pop());
     if (!language) continue;
     const previous = files.get(path);
     files.set(path, { language, loaded: Boolean(node.source?.path) || Boolean(previous?.loaded) });

@@ -1142,8 +1142,9 @@ impl AtlasBridge {
                     // Only a new document needs the transient handoff. Progress,
                     // save and graph updates must not echo a potentially large
                     // checkpoint or overwrite the user's newer local view.
-                    state["runtimeView"] = serde_json::to_value(session.runtime_view.payload(session))
-                        .map_err(|_| BridgeError::new("INVALID_VIEW", "临时视图无法编码"))?;
+                    state["runtimeView"] =
+                        serde_json::to_value(session.runtime_view.payload(session))
+                            .map_err(|_| BridgeError::new("INVALID_VIEW", "临时视图无法编码"))?;
                 }
                 Ok(state)
             }
@@ -2391,6 +2392,7 @@ impl AtlasBridge {
                 | "refresh"
                 | "focus-current"
                 | "analyze-file"
+                | "analyze-jvm-file"
                 | "analyze-current"
                 | "analyze-editor-file"
                 | "export"
@@ -2425,7 +2427,7 @@ impl AtlasBridge {
             }
             if matches!(
                 id,
-                "analyze-file" | "analyze-current" | "analyze-editor-file"
+                "analyze-file" | "analyze-jvm-file" | "analyze-current" | "analyze-editor-file"
             ) {
                 return this.analyze_file_command(
                     ctx,
@@ -2503,7 +2505,11 @@ impl AtlasBridge {
         });
         if matches!(
             id,
-            "analyze-file" | "analyze-current" | "analyze-editor-file" | "focus-current"
+            "analyze-file"
+                | "analyze-jvm-file"
+                | "analyze-current"
+                | "analyze-editor-file"
+                | "focus-current"
         ) && let Err(error) = &result
         {
             // 宿主命令失败默认只进通知中心。这里同时回放到 Atlas，避免全图被误认为成功结果。
@@ -2979,7 +2985,7 @@ fn selected_analysis_scope(
         )?));
     }
     let (directory, kind) = if stat.kind == FileKind::Directory {
-        let package = ["Cargo.toml", "package.json"].iter().any(|name| {
+        let package = language::PACKAGE_MANIFEST_NAMES.iter().any(|name| {
             let manifest = if relative.is_empty() {
                 (*name).to_string()
             } else {
@@ -2990,12 +2996,7 @@ fn selected_analysis_scope(
                 .is_ok_and(|s| s.kind == FileKind::File)
         });
         (relative, if package { "package" } else { "directory" })
-    } else if stat.kind == FileKind::File
-        && matches!(
-            relative.rsplit('/').next(),
-            Some("Cargo.toml" | "package.json")
-        )
-    {
+    } else if stat.kind == FileKind::File && language::is_package_manifest(&relative) {
         (
             relative
                 .rsplit_once('/')
@@ -3006,7 +3007,7 @@ fn selected_analysis_scope(
     } else {
         return Err(BridgeError::new(
             "INVALID_FILE_SELECTION",
-            "请选择支持的源码、真实目录、Cargo.toml 或 package.json；不支持符号链接",
+            "请选择支持的源码、真实目录、Cargo/npm/Maven/Gradle 包清单；不支持符号链接",
         ));
     };
     let label = if directory.is_empty() {

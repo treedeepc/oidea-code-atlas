@@ -170,7 +170,7 @@ pub(super) fn config_hash(config: &AnalysisConfig) -> String {
     stable_id(
         "atlas-analysis-config",
         &format!(
-            "multilanguage-inputs-v2\0{}",
+            "multilanguage-inputs-v3-jvm\0{}",
             serde_json::to_string(config).unwrap_or_default()
         ),
     )
@@ -205,14 +205,19 @@ pub(super) fn resumable_checkpoint(
         return Ok(None);
     };
     // 身份/上下文语义升级后，旧归档保留为历史记录，禁止向旧 run 续写新规则结果。
-    let legacy_config = stable_id(
-        "atlas-analysis-config",
-        &format!(
-            "multilanguage-inputs-v1\0{}",
-            serde_json::to_string(config).unwrap_or_default()
-        ),
-    );
-    if progress.project_id == project_id && progress.config_hash == legacy_config {
+    let legacy_config = ["multilanguage-inputs-v1", "multilanguage-inputs-v2"]
+        .iter()
+        .any(|version| {
+            progress.config_hash
+                == stable_id(
+                    "atlas-analysis-config",
+                    &format!(
+                        "{version}\0{}",
+                        serde_json::to_string(config).unwrap_or_default()
+                    ),
+                )
+        });
+    if progress.project_id == project_id && legacy_config {
         return Err(BridgeError::new(
             "ANALYSIS_CHECKPOINT",
             "分析规则已升级，请重新分析一次；旧分析缓存、配置、笔记与阅读记录已保留。",
@@ -524,6 +529,10 @@ fn source_parse_error(message: &str) -> bool {
         "markup-parse:",
         "style-parse:",
         "web-parse:",
+        "java-parse:",
+        "java-config-parse:",
+        "kotlin-parse:",
+        "groovy-parse:",
     ]
     .iter()
     .any(|prefix| message.starts_with(prefix))
@@ -1510,6 +1519,10 @@ impl AtlasBridge {
                 || part.coverage.limitations.iter().any(|line| {
                     line.starts_with("pending-relation-byte-limit:")
                         || line.starts_with("script-pending-limit:")
+                        || line.starts_with("java-pending-limit:")
+                        || line.starts_with("kotlin-pending-limit:")
+                        || line.starts_with("groovy-pending-limit:")
+                        || line.starts_with("jvm-pending-limit:")
                 });
             let retained: BTreeSet<_> = part
                 .nodes
@@ -2187,6 +2200,10 @@ impl AtlasBridge {
                 || part.coverage.limitations.iter().any(|line| {
                     line.starts_with("pending-relation-byte-limit:")
                         || line.starts_with("script-pending-limit:")
+                        || line.starts_with("java-pending-limit:")
+                        || line.starts_with("kotlin-pending-limit:")
+                        || line.starts_with("groovy-pending-limit:")
+                        || line.starts_with("jvm-pending-limit:")
                 });
             let retained: BTreeSet<_> = part
                 .nodes

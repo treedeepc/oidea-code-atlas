@@ -4,6 +4,8 @@ use super::*;
 const DISCOVERY_LIMIT: usize = 256;
 const SOURCE_BYTES: usize = 512 * 1024;
 const FILE_BYTES: usize = 256 * 1024;
+const MANIFEST_BYTES: usize = 64 * 1024;
+const MANIFEST_FILES: usize = 8;
 
 impl AtlasBridge {
     pub(super) fn prepare_ai_scope(
@@ -123,7 +125,15 @@ impl AtlasBridge {
         if !input.files.iter().any(|file| is_source_path(&file.path)) {
             return Err(BridgeError::new(
                 "SOURCE_UNAVAILABLE",
-                "目录代表源码均未通过读取预算或权限校验",
+                format!(
+                    "目录代表源码均未通过读取预算或权限校验。{}",
+                    warnings
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
             ));
         }
         // 只建立真实文件锚点，不调用语法解析器或依赖闭包，普通点击不会发起深层分析。
@@ -173,63 +183,111 @@ fn scope_inputs(
     task: &host::Task,
 ) -> Result<(ProjectInput, Vec<String>)> {
     let mut config = demand::effective_config(&session.workspace.config.analysis);
-    config.max_files = config.max_files.min(ai::scope::MAX_EVIDENCE + 8);
+    config.max_files = config
+        .max_files
+        .min(ai::scope::MAX_EVIDENCE + MANIFEST_FILES);
     config.max_file_bytes = config.max_file_bytes.min(FILE_BYTES);
     config.max_total_bytes = config.max_total_bytes.min(SOURCE_BYTES);
-    let mut manifests = BTreeSet::new();
-    for target in targets {
-        let mut directory = target.rsplit_once('/').map_or("", |(parent, _)| parent);
-        for _ in 0..8 {
-            for name in ["Cargo.toml", "package.json"] {
-                manifests.insert(if directory.is_empty() {
-                    name.into()
-                } else {
-                    format!("{directory}/{name}")
-                });
-            }
-            if directory.is_empty() {
-                break;
-            }
-            directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let mut optional_manifests = BTreeSet::new();
+    let mut admitted_manifests = BTreeSet::new();
+    let mut requirements = BTreeMap::<String, Vec<String>>::new();
+    let mut admitted_targets = Vec::new();
+    let mut warnings = Vec::new();
+    for target in targets.iter().take(ai::scope::MAX_EVIDENCE) {
+        if task.is_cancelled() {
+            return Err(Error::Cancelled.into());
         }
+        if language::is_jvm_path(target) {
+            let required = match demand::required_manifests(project, &config, target) {
+                Ok(required) => required,
+                Err(error) => {
+                    warnings.push(format!("ai-source-identity: 未读取 {target}：无法确认必要构建清单：{}；未回退到祖先包或无清单身份。", error.message));
+                    continue;
+                }
+            };
+            let additional: Vec<_> = required
+                .iter()
+                .filter(|path| !admitted_manifests.contains(*path))
+                .cloned()
+                .collect();
+            if admitted_manifests.len().saturating_add(additional.len()) > MANIFEST_FILES {
+                warnings.push(format!("ai-source-identity: 未读取 {target}：其必要构建清单整体超过 {MANIFEST_FILES} 份清单预算；未回退到祖先包或无清单身份。"));
+                continue;
+            }
+            let unavailable = required.iter().find(|path| {
+                !project.stat(path).is_ok_and(|stat| {
+                    stat.kind == FileKind::File
+                        && stat.size <= config.max_file_bytes.min(MANIFEST_BYTES) as u64
+                })
+            });
+            if let Some(manifest) = unavailable {
+                warnings.push(format!("ai-source-identity: 未读取 {target}：必要构建清单 {manifest} 不是可访问的普通文件或超过 64 KiB / 当前单文件预算；未回退到祖先包或无清单身份。"));
+                continue;
+            }
+            // 源码和完整清单组共同准入；后面仍以实际读取成功的清单再次核对。
+            admitted_manifests.extend(additional);
+            requirements.insert(target.clone(), required);
+        } else {
+            let mut directory = target.rsplit_once('/').map_or("", |(parent, _)| parent);
+            for _ in 0..8 {
+                for name in ["Cargo.toml", "package.json"] {
+                    optional_manifests.insert(if directory.is_empty() {
+                        name.into()
+                    } else {
+                        format!("{directory}/{name}")
+                    });
+                }
+                if directory.is_empty() {
+                    break;
+                }
+                directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+        }
+        admitted_targets.push(target.clone());
     }
-    manifests.insert("Cargo.toml".into());
-    manifests.insert("package.json".into());
+    optional_manifests.insert("Cargo.toml".into());
+    optional_manifests.insert("package.json".into());
     let known = session.demand.known_paths();
-    let mut manifest_paths: Vec<_> = manifests.into_iter().collect();
-    manifest_paths.sort_by_key(|path| {
+    let mut optional_manifests: Vec<_> = optional_manifests.into_iter().collect();
+    optional_manifests.sort_by_key(|path| {
         (
             !known.contains(path),
             path.matches('/').count(),
             path.clone(),
         )
     });
-    let mut admitted_manifests = Vec::new();
-    for path in manifest_paths.into_iter().take(32) {
+    for path in optional_manifests.into_iter().take(32) {
+        if admitted_manifests.len() == MANIFEST_FILES {
+            break;
+        }
         if let Ok(stat) = project.stat(&path)
             && stat.kind == FileKind::File
-            && stat.size <= 64 * 1024
+            && stat.size <= config.max_file_bytes.min(MANIFEST_BYTES) as u64
         {
-            admitted_manifests.push(path);
-            if admitted_manifests.len() == 8 {
-                break;
-            }
+            admitted_manifests.insert(path);
         }
     }
-    // 包身份先获得预算；不能因源码正好填满输入而悄悄丢失真实清单身份。
-    let mut paths = admitted_manifests;
-    paths.extend(targets.iter().take(ai::scope::MAX_EVIDENCE).cloned());
+    // 包身份先获得预算；必要清单未真正读取成功时，所属 JVM 源码也不准入。
+    let mut paths: Vec<_> = admitted_manifests.into_iter().collect();
+    paths.extend(admitted_targets);
     let open_paths: BTreeSet<_> = host::open_editors()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|editor| relative_path(&session.root, &editor.path))
         .collect();
-    let mut files = Vec::new();
+    let mut files = Vec::<InputFile>::new();
     let mut bytes = 0usize;
-    let mut warnings = Vec::new();
     for (index, path) in paths.into_iter().take(config.max_files).enumerate() {
         if task.is_cancelled() {
             return Err(Error::Cancelled.into());
+        }
+        if let Some(required) = requirements.get(&path)
+            && let Some(missing) = required
+                .iter()
+                .find(|required| !files.iter().any(|file| &file.path == *required))
+        {
+            warnings.push(format!("ai-source-identity: 未读取 {path}：必要构建清单 {missing} 未通过实际读取或总量预算；未回退到祖先包或无清单身份。"));
+            continue;
         }
         task.report(index as u32, None, Some(&path));
         let stat = match project.stat(&path) {
@@ -239,10 +297,17 @@ fn scope_inputs(
                 continue;
             }
         };
-        if stat.size > config.max_file_bytes as u64
+        let file_limit = if language::is_package_manifest(&path) {
+            config.max_file_bytes.min(MANIFEST_BYTES)
+        } else {
+            config.max_file_bytes
+        };
+        if stat.size > file_limit as u64
             || stat.size > config.max_total_bytes.saturating_sub(bytes) as u64
         {
-            warnings.push(format!("AI 原文取样达到单文件 256 KiB / 总量 512 KiB 边界，未读取：{path}；可先显式分析此文件。"));
+            warnings.push(format!(
+                "AI 原文取样达到单文件或总量预算，未读取：{path}；可先显式分析此文件。"
+            ));
             continue;
         }
         let text = match project.read_file(&path) {
@@ -252,9 +317,7 @@ fn scope_inputs(
                 continue;
             }
         };
-        if text.len() > config.max_file_bytes
-            || text.len() > config.max_total_bytes.saturating_sub(bytes)
-        {
+        if text.len() > file_limit || text.len() > config.max_total_bytes.saturating_sub(bytes) {
             warnings.push(format!("当前编辑内容超过 AI 原文取样边界，未读取：{path}"));
             continue;
         }

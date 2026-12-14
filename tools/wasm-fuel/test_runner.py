@@ -88,6 +88,7 @@ class FixtureIsolationTests(unittest.TestCase):
         self.assertTrue((fixture / "tools/wasm-fuel/Cargo.lock").is_file())
 
     def test_full_fixture_rejects_a_changed_target_count(self):
+        # The historical fixture remains pinned to exactly 104 source targets.
         with mock.patch.object(harness.subprocess, "check_output", return_value=tree_listing(["Cargo.toml", "src/lib.rs"])):
             with self.assertRaisesRegex(RuntimeError, "104 source files"):
                 harness.prepare_fixture(self.repo, self.artifacts, harness.FULL_FIXTURE_REVISION, "full")
@@ -113,6 +114,25 @@ class FixtureIsolationTests(unittest.TestCase):
         self.assertEqual(len(inventory), 113)
         self.assertEqual(sum(Path(row["path"]).suffix in harness.SOURCE_SUFFIXES for row in inventory), 111)
         self.assertFalse((fixture / ".atlas").exists())
+
+    def test_jvm_full_fixture_counts_scripts_separately_from_build_descriptors(self):
+        sources = ["src/App.java", "src/Service.kt", "scripts/main.kts",
+                   "src/Helper.groovy", "scripts/check.gvy", "scripts/check.gy",
+                   "scripts/check.gsh", "gradle/publish.gradle", "Jenkinsfile"]
+        manifests = ["pom.xml", "build.gradle", "build.gradle.kts",
+                     "settings.gradle", "settings.gradle.kts"]
+        omitted = [".gradle/cache/Generated.java", "build/generated/Generated.kt"]
+
+        def git_output(command, **_kwargs):
+            if command[1] == "ls-tree":
+                return tree_listing(sources + manifests + omitted)
+            return b"fixture"
+
+        with mock.patch.object(harness.subprocess, "check_output", side_effect=git_output):
+            _, inventory = harness.prepare_fixture(self.repo, self.artifacts, "b" * 40, "full")
+        self.assertEqual({row["path"] for row in inventory}, set(sources + manifests))
+        self.assertEqual(sum(harness.is_source_path(row["path"]) for row in inventory), len(sources))
+        self.assertTrue(all(not harness.is_source_path(name) for name in manifests))
 
     def test_dynamic_full_fixture_requires_sources_and_rejects_excessive_input_count(self):
         for names in [["Cargo.toml"], [f"src/f{i}.rs" for i in range(harness.MAX_FIXTURE_INPUTS + 1)]]:

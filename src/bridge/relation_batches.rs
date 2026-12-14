@@ -87,10 +87,28 @@ pub(super) fn pending_limited(graph: &Graph) -> bool {
     graph.coverage.limitations.iter().any(|line| {
         line.starts_with("pending-relation-byte-limit:")
             || line.starts_with("script-pending-limit:")
+            || line.starts_with("java-pending-limit:")
+            || line.starts_with("kotlin-pending-limit:")
+            || line.starts_with("groovy-pending-limit:")
+            || line.starts_with("jvm-pending-limit:")
     })
 }
 
 pub(super) fn can_split(graph: &Graph) -> bool {
+    let structural_edges = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "contains")
+        .count();
+    // Every relation page retains all containment edges. Once they occupy the entire
+    // edge budget, refining the semantic partition cannot admit even one omitted edge.
+    // Preserve saved-budget evidence instead of exhausting the partition depth and
+    // turning a quota stop into a generic failed task.
+    if graph.coverage.budget_exceeded.iter().any(|entry| {
+        entry.code == "maxEdges" && entry.observed > entry.limit && structural_edges >= entry.limit
+    }) {
+        return false;
+    }
     let has_relation_limit = pending_limited(graph)
         || graph.coverage.budget_exceeded.iter().any(|e| {
             matches!(
@@ -197,4 +215,49 @@ pub(super) fn stage(
         validation_cursor: None,
         file_page: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge_limited_graph(kinds: &[&str]) -> Graph {
+        let mut graph = Graph {
+            edges: kinds
+                .iter()
+                .enumerate()
+                .map(|(index, kind)| GraphEdge {
+                    id: format!("edge-{index}"),
+                    from: "parent".into(),
+                    to: format!("child-{index}"),
+                    kind: (*kind).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        graph.config.max_edges = 2;
+        graph.coverage.record_budget("maxEdges", 2, 3, "edges");
+        graph
+    }
+
+    #[test]
+    fn containment_at_the_edge_limit_cannot_be_reduced_by_relation_pages() {
+        let graph = edge_limited_graph(&["contains", "contains"]);
+        let original = graph.coverage.budget_exceeded.clone();
+        assert!(!can_split(&graph));
+        assert_eq!(
+            serde_json::to_value(&graph.coverage.budget_exceeded).unwrap(),
+            serde_json::to_value(&original).unwrap(),
+        );
+        assert_eq!(original[0].code, "maxEdges");
+        assert_eq!(original[0].limit, 2);
+        assert_eq!(original[0].observed, 3);
+    }
+
+    #[test]
+    fn semantic_edges_can_still_be_partitioned_with_structural_headroom() {
+        let graph = edge_limited_graph(&["contains", "calls"]);
+        assert!(can_split(&graph));
+    }
 }

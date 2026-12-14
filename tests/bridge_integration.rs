@@ -3213,6 +3213,7 @@ fn api_authorization_must_persist_ticket_consumption_before_http() {
 
 #[test]
 fn api_authorization_redirect_denial_after_initial_send_is_terminal_and_not_replayed() {
+    const CREDENTIAL: &str = "test-only-not-a-real-credential";
     let (host, mut plugin, _, request) = api_pending_fixture();
     let host = api_network_capabilities(host, true);
     // SDK Mock 在进入处理器前记录首跳 HTTP；模拟宿主随后拒绝另一个重定向主机。
@@ -3228,12 +3229,21 @@ fn api_authorization_redirect_denial_after_initial_send_is_terminal_and_not_repl
             request["id"].as_str(),
         )
         .unwrap_err();
-    assert!(error.to_string().contains("PERMISSION_DENIED"), "{error}");
+    // The SDK Mock redacts post-send handler errors for requests that expand secrets.
+    assert!(error.to_string().contains("HOST_ERROR"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("HTTP request using secrets failed"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains(CREDENTIAL));
     assert!(!error.to_string().contains("AI_NETWORK_PERMISSION"));
     assert_eq!(host.requests().len(), 1);
     let state = success(&mut plugin, &host, "ready", json!({}));
     let failed = request_from_state(&state, &request["id"]);
     assert_eq!(failed["status"], "failed");
+    assert!(!state.to_string().contains(CREDENTIAL));
     assert!(failed.get("apiAuthorization").is_none());
     assert_eq!(host.notifications_with_actions().len(), 1);
     assert!(
@@ -3259,6 +3269,11 @@ fn api_authorization_redirect_denial_after_initial_send_is_terminal_and_not_repl
             .is_err()
     );
     assert_eq!(host.requests().len(), 1);
+    assert!(
+        host.view_messages()
+            .iter()
+            .all(|(_, message)| !message.contains(CREDENTIAL))
+    );
 }
 
 #[test]

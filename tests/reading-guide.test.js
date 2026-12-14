@@ -60,6 +60,19 @@ describe("代码阅读向导：显式图索引", () => {
 });
 
 describe("代码阅读向导：符号搜索和文件入口", () => {
+  test("Java 构造器可作为搜索及阅读起点，保留真实调用方向", () => {
+    const graph = { nodes: [
+      node("ctor", { name: "Service", kind: "constructor", qualifiedName: "demo.Service::<init>()",
+        source: { path: "src/main/java/demo/Service.java" } }),
+      node("init", { kind: "method", source: { path: "src/main/java/demo/Service.java" } }),
+      node("unusedCtor", { name: "Helper", kind: "constructor", source: { path: "src/main/java/demo/Helper.java" } })
+    ], edges: [edge("ctor", "init", { confidence: "candidate" })] };
+    expect(ids(searchReadingNodes(graph, "Service"))).toContain("ctor");
+    expect(ids(searchReadingNodes(graph, "Helper"))).toEqual(["unusedCtor"]);
+    expect(findReadingRoute(graph, "ctor", "init").nodeIds).toEqual(["ctor", "init"]);
+    expect(findReadingRoute(graph, "init", "ctor")).toBeNull();
+    expect(findReadingRoute(graph, "ctor", "init", { candidates: false })).toBeNull();
+  });
   test("短名、完整符号和路径搜索保留同名符号的身份，并稳定排序", () => {
     const graph = { nodes: [node("b", { name: "save", qualifiedName: "p::second::save",
       source: { path: "src/orders/repository.rs" } }), node("a", { name: "save", qualifiedName: "p::first::save",

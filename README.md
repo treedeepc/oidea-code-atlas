@@ -5,18 +5,18 @@
 
 **用于读懂真实项目的源码阅读工作区。** 以项目地图建立方向感，沿源码关系阅读具体实现，保存与源码版本绑定的学习笔记，并通过 AI 辅助解释架构、设计模式与开发维护问题。
 
-当前支持 **Rust、TypeScript、JavaScript、React（TSX / JSX）与 Vue 核心分析**，并提供 **HTML / CSS 基础分析**。Sass / SCSS、Less、Stylus 支持文件识别、依赖关系、源码阅读与 AI 上下文。收费、商业许可、激活、代码加密和项目数据加密均不属于第一版。
+当前支持 **Rust、Java、Kotlin、Groovy、TypeScript、JavaScript、React（TSX / JSX）与 Vue 核心分析**，并提供 **HTML / CSS 基础分析**。Sass / SCSS、Less、Stylus 支持文件识别、依赖关系、源码阅读与 AI 上下文。收费、商业许可、激活、代码加密和项目数据加密均不属于第一版。
 
 ## 使用流程
 
-1. 在 OpenIDEA 中打开 Rust 或前端项目，执行 **Atlas：打开源码阅读工作区**。
+1. 在 OpenIDEA 中打开 Rust、Java、Kotlin、Groovy 或前端项目，执行 **Atlas：打开源码阅读工作区**。
 2. 打开后先显示真实目录与文件。展开目录直接浏览已有结构，点击文件再读取源码；选择目录后点一次“分析此目录”，后台自动分批更新该目录的结果。“更新目录”只更新清单，需要遍历并归档已发现源码时点击“分析全项目”。跨批关系仍以批内和按需上下文中核验的证据为准。
 3. 在“地图探索”中搜索符号，按目录、包、模块或分组逐层展开，聚焦节点、查看上下游。中间层保留独立节点；收起目录会同时收起后代，再展开时恢复原来的子层状态。打开 **代码阅读向导**，从推荐路线或自定义起终点开始逐步阅读。
 4. 单击地图节点或左侧源码导航，在 Atlas 中选择并预览源码；普通画布双击节点进入聚焦，最大化画布中双击节点（或聚焦后按 Enter）打开节点详情弹窗。需要定位时，右键节点并选择 **跳转 Source**。右栏保留源码预览、解释、架构分析、模式分析与随读学习。
 5. 给节点添加笔记，点击向导中的 **写阅读摘要**，在预填的路线、来源和核验线索上整理结论；保存视图后可恢复路线与阅读位置。
 6. 通过导出保留可迁移的完整阅读成果，或显式导入其它项目的成果。
 
-也可以在项目树、文件标签或支持的源码正文右键，选择 **Atlas：分析当前**。项目树支持单个源码文件、目录以及 Cargo / npm 包（包目录、Cargo.toml 或 package.json）；源码正文使用本次右键编辑器的文件。起点取实际右键目标，即使另一个编辑器正在阅读其它源码也不会选错。
+也可以在项目树、文件标签或支持的源码正文右键，选择 **Atlas：分析当前**。项目树支持单个源码文件、目录以及 Cargo / npm / Maven / Gradle 包（包目录、Cargo.toml、package.json、pom.xml、build.gradle / build.gradle.kts 或 settings.gradle / settings.gradle.kts）；源码正文使用本次右键编辑器的文件。起点取实际右键目标，即使另一个编辑器正在阅读其它源码也不会选错。
 
 文件、目录和包采用当前已读取范围内源码的直接上下游关系。普通目录选择与展开不解析源码；“分析此目录”和原生目录/包的“Atlas：分析当前”一次启动后台任务，自动分批累计结果，可以停止，无需反复点击推进。同名前缀目录不会混入。未读取文件只显示真实路径，不生成函数或调用关系。按需片段只包含所选源码和必要入口，上游缺失可能意味着调用方尚未读取。范围为空、被排除或限制不足会明确提示，不把全图当成成功结果。首次打开和已打开 Atlas 采用同一条范围命令，回放不会重复覆盖用户后续选择。
 
@@ -32,7 +32,7 @@ Source 定位核对点击时的源码锚点和当前文件。仅其它文件分�
 
 节点可直接拖动，连线随位置更新；按住 Ctrl（Mac 也支持 Command）点击可增减多选，按住同一修饰键在画布空白处拖动可框选。拖动任一选中节点会移动整组，缩放和边界限幅下都保持节点的相对位置。普通空白拖动仍用于平移画布；Escape 可取消当前拖动或框选。多选操作不会触发源码解析，拖动不会误触编辑器跳转。点击“格式化”清除手动位置、恢复自动布局并适应画布，保留筛选、选择、笔记和阅读路径。通过“保存视图”将手动位置一起存入当前项目的 .atlas，重新打开时恢复。
 
-“独立窗口”请求宿主将 Atlas 移到原生工具窗口，“停靠回主窗口”请求恢复停靠；需要宿主的可选 ide.commands 权限及相应窗口动作。安装版 OpenIDEA 0.1.59 的发布源码尚未提供独立窗口动作，较新源码构建已提供；以实际动作是否存在判断，不能仅看应用版本号。旧宿主会显示不支持提示，不会把内部浮动面板当成独立窗口。成功响应表示宿主接受了切换请求，原生窗口的最终创建由宿主负责。
+“浮动窗口”“独立窗口”和“停靠窗口”调用宿主对应的原生工具窗口动作，需要可选 ide.commands 权限。SDK／CLI 使用 OpenIDEA 0.1.60；完整窗口功能还要求实际运行的 IDE 包含配套的跨窗口消息桥与迁移前状态交接修复，仅升级插件、SDK 或 CLI 不会修复原版 0.1.60 的宿主通信。切换前保留当前项目与阅读视图，未保存的设置或笔记会阻止迁移并保留输入；临时视图不改写手动保存的结果。旧宿主缺少动作时显示不支持提示，动作受理不等同于窗口与页面已完成初始化。
 
 本地联调可运行 `openidea-plugin link .`，随后在 OpenIDEA 的设置 → 插件中加载变更；`openidea-plugin links` 可核对链接目录。
 
@@ -88,11 +88,16 @@ Rust 优先读取正式文档注释；没有文档正文时，保守提取紧邻
 
 Rust 使用 syn 解析包、构建目标、模块、类型、trait、impl、函数/方法、常量与宏等结构。Cargo 清单和锁文件用于发现依赖；用户明确启用 Cargo metadata 后，可以使用本机已缓存的解析信息补充准确包身份和依赖关系。
 
+Java 使用内置 java-lang 语法分析器，Kotlin 使用内置 PSI 解析器；Groovy 使用内置 Tree-sitter 语法树解析器提取静态声明与引用。三种 JVM 语言共享 Maven / Gradle 模块身份，也支持普通源码目录；不要求项目安装 JDK，不调用 Maven、Gradle、Kotlin 编译器或 Groovy 执行环境。构建清单只提供静态模块身份和直接依赖声明，不解析完整 classpath、不运行注解处理器或构建任务。
+
 TypeScript、JavaScript 与 React 使用内置 Oxc 语法分析器；分析在插件中进行，不要求被分析项目安装 Node.js 或 TypeScript，也不会执行项目脚本。
 
 | 源码 | 文件扩展名 | 主要分析内容 |
 | --- | --- | --- |
 | Rust | `.rs` | 模块、类型、trait / impl、函数 / 方法、常量、宏与调用候选 |
+| Java | `.java` | package、类 / 接口 / 枚举 / record / 注解、嵌套类型、字段、方法 / 构造器，以及导入、继承、实现、类型使用与调用候选 |
+| Kotlin | `.kt`、`.kts`（构建清单单独处理） | 类 / 接口 / 对象、属性、函数 / 方法、构造器、类型别名以及导入与静态关系候选 |
+| Groovy | `.groovy`、`.gvy`、`.gy`、`.gsh`、普通 `.gradle` 脚本、`Jenkinsfile`（构建清单单独处理） | 脚本、类 / 接口 / trait、方法、属性及可定位的静态引用候选 |
 | TypeScript | `.ts`、`.mts`、`.cts`，含声明文件 | 函数、类、接口、类型别名、枚举、变量、导入导出及类型使用 |
 | JavaScript | `.js`、`.mjs`、`.cjs` | 函数、箭头函数、类、方法、变量、模块导入导出与调用 |
 | React | `.tsx`、`.jsx` | 组件、JSX 组件使用、组件内调用与 Hook 调用线索 |
@@ -100,6 +105,8 @@ TypeScript、JavaScript 与 React 使用内置 Oxc 语法分析器；分析在�
 | HTML 基础 | `.html`、`.htm` | 元素结构与本地脚本、样式等资源依赖 |
 | CSS 基础 | `.css` | 选择器、样式变量与样式依赖 |
 | 样式预处理语言 | `.scss`、`.sass`、`.less`、`.styl`、`.stylus` | 文件识别、可识别依赖、源码阅读及 AI 上下文 |
+
+JVM 语言的类、接口、record、注解、单例对象、字段、属性和构造器具有相应节点类型；方法和构造器可进入阅读路线，结构节点和源码定位保留当前版本证据。
 
 类、接口和组件使用独立节点类型。导入、导出、继承、实现和组件渲染使用对应的关系类型；可在地图中单独筛选。组件可作为阅读路线起点，JSX / Vue 模板的组件使用关系沿“使用组件 → 被使用组件”的方向展示，并保留 `renders` 证据。React 文件在语言统计中仍归入 TypeScript 或 JavaScript，不重复计算为另一种语言；`.vue` 单独归入 Vue，`.scss` / `.sass` 归入 Sass，`.styl` / `.stylus` 归入 Stylus。
 
@@ -110,6 +117,8 @@ TypeScript、JavaScript 与 React 使用内置 Oxc 语法分析器；分析在�
 第三方依赖默认折叠。Rust 依赖的内部源码只在具备来源信息且宿主允许读取对应 Cargo 缓存时按需加载；外部源码在 Atlas 内预览，宿主原生编辑器能否打开仍受宿主项目边界限制。
 
 前端项目的包身份与声明依赖读取自 `package.json`。依赖版本范围与已经安装或锁定的精确版本不同；未加载的依赖源码只显示边界，不补造内部符号。
+
+Java、Kotlin 和 Groovy 关系来自已读取源码中的声明和表达式。跨文件关系仅在已提供范围内建立；重载、泛型、动态派发、反射、依赖注入、Lombok 及其他生成代码不能据此视为编译器或运行时已确认。Kotlin 的泛型推导、扩展函数选择以及 Groovy 动态方法、闭包委派和元编程也不代表已确定的运行时分派；混合项目的跨语言调用仍以已提供的可核对证据和分析边界为准。Maven 属性和父配置、Gradle 动态表达式与版本目录不执行求值，依赖版本保留已声明原文或未指定状态；未加载的 JAR 源码不伪装成项目源码。
 
 JS / TS / React / Vue 关系来自已读取源码的静态语法分析。动态属性访问、运行时选定的组件、复杂类型推导、框架或构建工具改写仍需结合源码核对；地图不代替 TypeScript 类型检查器，也不表示 React / Vue 实际发生的渲染顺序。未能确定的关系保留候选和覆盖限制。
 
@@ -199,15 +208,29 @@ AI 结果保留项目、请求、图快照和来源引用。过期、取消、�
 
 依赖 Rust、wasm32-wasip2、Bun 及与 OpenIDEA 对应的 openidea-plugin CLI。当前 Cargo.lock 锁定 v0.1.60 SDK，插件要求公开 API 1.23 及以上的兼容宿主。开发页面为 web/index.html；发布入口 web/atlas.html 由构建脚本合并样式与模块生成，避免 Windows WebView2 弹出窗口中的跨源 iframe 无法加载子资源。修改前端后必须重新生成并检查发布页面。
 
+Groovy 的 Tree-sitter 语法树依赖 C 编译器：本机测试使用平台工具链（Windows 为 MSVC），Wasm 构建使用 **WASI SDK 35**。源码分析本身不需要 JDK、Groovy 或 Kotlin 运行时。Windows 下在当前 PowerShell 中设置目标专用的 CC、AR 与 sysroot，再通过 CLI 构建和检查插件。
+
+~~~powershell
+# cargo、rustup 与 openidea-plugin 需在 PATH 中。
+rustup target add wasm32-wasip2
+# 改为已解压的 WASI SDK 35 目录。
+$env:WASI_SDK_PATH = 'C:\Toolchains\wasi-sdk-35'
+$env:WASI_SYSROOT = "$env:WASI_SDK_PATH\share\wasi-sysroot"
+$env:CC_wasm32_wasip2 = "$env:WASI_SDK_PATH\bin\clang.exe"
+$env:AR_wasm32_wasip2 = "$env:WASI_SDK_PATH\bin\llvm-ar.exe"
+openidea-plugin build .
+openidea-plugin check .
+~~~
+
 ~~~sh
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 bun test --cwd tests
 bun tools/build-web.mjs
 bun tools/build-web.mjs --check
-openidea-plugin build
-openidea-plugin check
-openidea-plugin pack --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.33.oiplugin
+openidea-plugin build .
+openidea-plugin check .
+openidea-plugin pack . --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.34.oiplugin
 ~~~
 
 本地链接交付前端修改时，需同步递增 plugin.toml、Cargo.toml 及 Cargo.lock 中 Atlas 自身的版本，再构建和打包。OpenIDEA 0.1.59 使用插件版本生成链接页面及相对资源的地址；同版本重编译 Wasm 会保留已打开的旧页面，资源还可能命中长期缓存。版本更新让宿主切换到新的页面地址，使网页与后端协议一起更新。
@@ -224,7 +247,7 @@ cargo run --locked --example inspect -- /path/to/source-project
 
 | 目录/文件 | 职责 |
 | --- | --- |
-| src/analysis/ | Rust / Cargo、JS / TS / React / Vue 与 HTML / CSS 静态分析、样式依赖、来源范围和覆盖信息 |
+| src/analysis/ | Rust / Cargo、Java / Kotlin / Groovy 与 Maven / Gradle、JS / TS / React / Vue 与 HTML / CSS 静态分析、样式依赖、来源范围和覆盖信息 |
 | src/model.rs | 多语言关系图与版本化阅读数据契约 |
 | src/notes.rs | 笔记修订、同源判断和显式迁移 |
 | src/store.rs | .atlas/ 版本清单、记录校验、导入与导出 |

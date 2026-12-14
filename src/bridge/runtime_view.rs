@@ -162,7 +162,7 @@ impl Cache {
         next.client = Some(client.into());
         next.sequence = sequence;
         next.captured = Some(Captured {
-            project_id: project_id.into(),
+            project_id,
             project_root: session.root.clone(),
             expected_snapshot_id: expected.into(),
             view,

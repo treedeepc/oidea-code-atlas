@@ -645,24 +645,45 @@ fn directory_requires_explicit_flag_then_runs_automatically_with_real_cumulative
     assert_eq!(ack["analysisMode"], "scope");
     assert_eq!(ack["analysisTask"]["mode"], "scope");
     assert_eq!(ack["analysisTask"]["scope"]["path"], "src");
-    assert_eq!(ack["analysisProgress"]["batchSize"], 16);
+    let mut batch_limit = ack["analysisProgress"]["batchSize"].as_u64().unwrap();
+    assert!(
+        (1..35).contains(&batch_limit),
+        "fixture must exercise cumulative pages"
+    );
     assert_eq!(ack["analysisProgress"]["resumable"], false);
     let id = timer(&ack);
     let mut displayed = initial["graph"].clone();
     let mut previous = std::collections::BTreeSet::new();
-    for completed in [16, 32] {
+    let mut completed = 0u64;
+    let mut finished = None;
+    for _ in 0..35 {
         let messages = tick(&mut plugin, &host, &id);
         assert_eq!(messages.len(), 1);
         let update = &messages[0];
+        if update["type"] == "state" {
+            let next = update["data"]["analysisTask"]["result"]["completed"]
+                .as_u64()
+                .unwrap();
+            assert!(next > completed && next - completed <= batch_limit);
+            finished = Some(update["data"].clone());
+            break;
+        }
         assert_eq!(
             update["type"], "analysis-progress",
             "task={} warnings={}",
             update["data"]["analysisTask"], update["data"]["warnings"]
         );
         assert!(update["data"].get("graph").is_none());
-        assert_eq!(update["data"]["analysisProgress"]["completed"], completed);
+        let next = update["data"]["analysisProgress"]["completed"]
+            .as_u64()
+            .unwrap();
+        assert!(next > completed && next - completed <= batch_limit && next < 35);
+        completed = next;
         assert_eq!(update["data"]["analysisProgress"]["total"], 35);
-        assert_eq!(update["data"]["analysisProgress"]["batchSize"], 16);
+        batch_limit = update["data"]["analysisProgress"]["batchSize"]
+            .as_u64()
+            .unwrap();
+        assert!(batch_limit > 0);
         assert_eq!(
             update["data"]["analysisUsage"]["snapshotId"],
             update["data"]["graphDelta"]["snapshotId"]
@@ -715,10 +736,7 @@ fn directory_requires_explicit_flag_then_runs_automatically_with_real_cumulative
             "delta edges must equal the authoritative baseline"
         );
     }
-    let messages = tick(&mut plugin, &host, &id);
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["type"], "state");
-    let done = &messages[0]["data"];
+    let done = finished.expect("all directory targets must complete within one tick per source");
     assert_eq!(done["analysisTask"]["status"], "completed");
     assert_eq!(done["analysisTask"]["result"]["completed"], 35);
     assert_eq!(done["analysisTask"]["result"]["total"], 35);
@@ -894,17 +912,42 @@ fn native_directory_command_starts_one_background_task_and_keeps_directory_focus
     assert_eq!(started["analysisTask"]["mode"], "scope");
     assert_eq!(started["pendingFileFocus"]["nodeId"], pending);
     let id = timer(&started);
-    let first = tick(&mut plugin, &host, &id);
-    assert_eq!(first[0]["data"]["analysisProgress"]["completed"], 16);
-    let current = success(&mut plugin, &host, "ready", json!({}));
-    assert_eq!(current["pendingFileFocus"]["nodeId"], pending);
-    let finished = tick(&mut plugin, &host, &id);
-    assert_eq!(finished[0]["data"]["analysisTask"]["status"], "completed");
-    assert_eq!(
-        finished[0]["data"]["analysisTask"]["result"]["completed"],
-        21
-    );
-    assert_eq!(finished[0]["data"]["pendingFileFocus"]["nodeId"], pending);
+    let mut batch_limit = started["analysisProgress"]["batchSize"].as_u64().unwrap();
+    assert!(batch_limit > 0);
+    let mut completed = 0u64;
+    let mut finished = None;
+    for _ in 0..21 {
+        let updates = tick(&mut plugin, &host, &id);
+        assert_eq!(updates.len(), 1);
+        let update = &updates[0];
+        if update["type"] == "state" {
+            let next = update["data"]["analysisTask"]["result"]["completed"]
+                .as_u64()
+                .unwrap();
+            assert!(next > completed && next - completed <= batch_limit);
+            finished = Some(update["data"].clone());
+            break;
+        }
+        assert_eq!(update["type"], "analysis-progress");
+        let next = update["data"]["analysisProgress"]["completed"]
+            .as_u64()
+            .unwrap();
+        assert!(next > completed && next - completed <= batch_limit && next < 21);
+        completed = next;
+        assert_eq!(update["data"]["analysisProgress"]["total"], 21);
+        batch_limit = update["data"]["analysisProgress"]["batchSize"]
+            .as_u64()
+            .unwrap();
+        assert!(batch_limit > 0);
+        let current = success(&mut plugin, &host, "ready", json!({}));
+        assert_eq!(current["analysisProgress"]["completed"], completed);
+        assert_eq!(current["pendingFileFocus"]["nodeId"], pending);
+    }
+    let finished = finished.expect("native directory task must finish within one tick per source");
+    assert_eq!(finished["analysisTask"]["status"], "completed");
+    assert_eq!(finished["analysisTask"]["result"]["completed"], 21);
+    assert_eq!(finished["pendingFileFocus"]["nodeId"], pending);
+    assert!(!host.timers().contains_key(&id));
 }
 
 #[test]
@@ -913,7 +956,14 @@ fn directory_source_change_fails_the_task_but_preserves_committed_graph_and_usag
     let initial = success(&mut plugin, &host, "ready", json!({}));
     let ack = start_directory(&mut plugin, &host, &initial, "src");
     let id = timer(&ack);
+    let batch_limit = ack["analysisProgress"]["batchSize"].as_u64().unwrap();
     let first = tick(&mut plugin, &host, &id);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["type"], "analysis-progress");
+    let completed = first[0]["data"]["analysisProgress"]["completed"]
+        .as_u64()
+        .unwrap();
+    assert!(completed > 0 && completed <= batch_limit && completed < 35);
     let mut displayed = initial["graph"].clone();
     apply_delta(&mut displayed, &first[0]["data"]["graphDelta"]);
     let old_usage = first[0]["data"]["analysisUsage"].clone();
@@ -939,7 +989,7 @@ fn directory_source_change_fails_the_task_but_preserves_committed_graph_and_usag
         .unwrap();
     let data = &stopped["data"];
     assert_eq!(data["analysisTask"]["status"], "failed");
-    assert_eq!(data["analysisTask"]["result"]["completed"], 16);
+    assert_eq!(data["analysisTask"]["result"]["completed"], completed);
     assert_eq!(data["analysisMode"], "scope");
     assert_eq!(data["analysisUsage"], old_usage);
     assert_eq!(data["graph"]["snapshotId"], displayed["snapshotId"]);

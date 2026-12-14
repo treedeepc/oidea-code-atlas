@@ -920,10 +920,31 @@ fn main() -> Result<()> {
             .files
             .iter()
             .filter(|path| {
+                let name = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("");
+                if matches!(
+                    name,
+                    "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts"
+                ) {
+                    return false;
+                }
+                if name == "Jenkinsfile" {
+                    return true;
+                }
                 matches!(
                     path.extension().and_then(|value| value.to_str()),
                     Some(
-                        "rs" | "ts"
+                        "rs" | "java"
+                            | "kt"
+                            | "kts"
+                            | "groovy"
+                            | "gvy"
+                            | "gy"
+                            | "gsh"
+                            | "gradle"
+                            | "ts"
                             | "tsx"
                             | "js"
                             | "jsx"

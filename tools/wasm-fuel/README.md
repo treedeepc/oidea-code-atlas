@@ -23,11 +23,22 @@ python tools/wasm-fuel/run.py --repo . --project-root . --mode ai-scope --wasm d
 - completed：Wasm 正常返回，任务状态 completed；scope 为 40/40，full 为 104/104 全部完成。单纯没有 trap、但任务主动 cancelled 不算通过。
 - ai-scope 的 completed：ready 返回未读目录，随后实际 ai-request 得到匹配 src 目录和新快照的 ScopeBinding，1–16 个真实 File 锚点、analyzedFiles=0，fake handoff 恰好一次；三个调用分别在合计 5B fuel / 5 秒以内，无 trap、无内存越限。不会等待或执行模型结果。
 
+## JVM 混合项目回归
+
+构建插件后，可用 Node.js 运行固定的 Java / Kotlin / Groovy 混合用例：
+
+~~~powershell
+cargo build --manifest-path tools/wasm-fuel/Cargo.toml --locked --target-dir dist/fuel-repro/target
+node tools/wasm-fuel/jvm-smoke.mjs --harness dist/fuel-repro/target/debug/atlas-fuel-repro.exe --wasm dist/plugin.wasm
+~~~
+
+脚本在独立的新目录中创建 42 个源码文件及 Maven 清单，包含三种语言的互相调用；仅分析源码，不运行 JVM 项目。它校验正式 Wasm 组件完成 42/42、归档无错误、没有 fuel / 内存越限，并保存组件与 harness 哈希、输入指纹、真实 view 回包和测量结果。每次输出新目录，不复用旧缓存。语义边的精确断言在 Rust 的 jvm_analysis 测试中完成。macOS / Linux 的 harness 文件名不带 .exe。
+
 ## 固定输入与限制
 
 可另加 --source-commit <提交 SHA> 验证新版本自身源码。工具先把该值解析为精确提交，随后只从这个提交读取源码，并把实际 sourceCommit 与文件哈希写入证据；scope 模式要求所选提交仍有 44 个输入文件、40 个 Rust 文件。对照两版组件时保持 sourceCommit 一致，新源码验证单独保存标签。
 
-full 模式默认固定提交 315adb91c0969ba213610cb1b0a31da649332422，使用 Git 中跟踪的 104 个可分析源码与 4 份 Cargo manifest/lock，共 108 个输入。语言扩展名和 manifest 名称对应 src/language.rs，排除 .atlas、.git、target、node_modules；不复制工作区未跟踪文件、真实缓存或凭据。full 模式使用 ready → analyze-project → timer 的真实调用序列，默认配置不人工提高工作集或宿主额度。默认或显式选择此固定提交时仍严格检查 108/104。显式使用 --source-commit <新提交 SHA> 时，允许该提交实际跟踪的分析输入数量变化：至少一个源码，分析输入最多 10,000 个；expectedTargets 从真实源码数计算，只有完成全部目标才通过，并在证据记录 inputCount/sourceCount。working-set-limit 基线只允许固定 315adb9 输入，仍严格要求 2/104。
+full 模式默认固定提交 315adb91c0969ba213610cb1b0a31da649332422，使用 Git 中跟踪的 104 个可分析源码与 4 份 Cargo manifest/lock，共 108 个输入。语言扩展名和 manifest 名称对应 src/language.rs，排除 .atlas、.git、target、node_modules、.gradle、build；不复制工作区未跟踪文件、真实缓存或凭据。full 模式使用 ready → analyze-project → timer 的真实调用序列，默认配置不人工提高工作集或宿主额度。默认或显式选择此固定提交时仍严格检查 108/104。显式使用 --source-commit <新提交 SHA> 时，允许该提交实际跟踪的分析输入数量变化：至少一个源码，分析输入最多 10,000 个；expectedTargets 从真实源码数计算，只有完成全部目标才通过，并在证据记录 inputCount/sourceCount。working-set-limit 基线只允许固定 315adb9 输入，仍严格要求 2/104。
 
 默认输入固定为提交 5530ad00f0acfa9c5aeac47cd664038aeb53f4ac 的 src/ 与 Cargo.toml，共 44 文件、40 Rust 文件；不会复制真实项目的 .atlas、编辑器内容或凭据。checkout 必须保留该提交的 Git 对象。每轮把完整旧 fixture 移到 dist/fuel-repro/retired-fixtures，再在原路径创建空目录并写入固定的 44 文件；不会保留额外源码。写入前检查祖先和目标路径，启动扫描也拒绝符号链接与 Windows 重解析点。
 
@@ -44,7 +55,7 @@ Wasmtime / WASI 固定为 51.0.1，与 OpenIDEA 0.1.59 的依赖一致。限制�
 
 ## 另一个仓库的隔离 full 回归
 
-仅 full 模式接受 --source-repo <仓库路径>，同时必须提供 --source-commit <固定提交>。--repo 仍为 Atlas 仓库：所有构建、fixture、日志和证据都位于 Atlas 的 dist/fuel-repro；另一个仓库只作为 Git 对象来源，不读其工作区源码、缓存或环境文件。Git 清单只接受现有源码后缀及 Cargo.toml、Cargo.lock、package.json、tsconfig.json、jsconfig.json 五类清单，拒绝选中输入的 symlink/gitlink 等非普通对象；来源根和输出路径拒绝符号链接与 Windows reparse。
+仅 full 模式接受 --source-repo <仓库路径>，同时必须提供 --source-commit <固定提交>。--repo 仍为 Atlas 仓库：所有构建、fixture、日志和证据都位于 Atlas 的 dist/fuel-repro；另一个仓库只作为 Git 对象来源，不读其工作区源码、缓存或环境文件。Git 清单接受 Rust、Web、Java、Kotlin、Groovy 源码（包括普通 .kts / .gradle 脚本与 Jenkinsfile），以及 Cargo.toml、Cargo.lock、package.json、tsconfig.json、jsconfig.json、pom.xml、build.gradle、build.gradle.kts、settings.gradle、settings.gradle.kts；构建清单不重复计为源码目标，拒绝选中输入的 symlink/gitlink 等非普通对象；来源根和输出路径拒绝符号链接与 Windows reparse。
 
 --project-root 只决定组件看到的逻辑项目身份，所有文件访问仍映射到隔离 fixture。实际目标数以固定 Git 提交为准，可能不同于含未提交文件的工作区。
 
