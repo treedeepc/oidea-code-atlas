@@ -1361,7 +1361,9 @@ export class RequestGate {
     if (type === "select-node") this.latestSelectionRequest = id;
     if (type === "overview-request") this.latestOverviewRequest = id;
     if (type === "save-config") this.latestSettingsRequest = id;
-    if (type === "save-ai-config") { this.latestGlobalSave = id; this.globalSettingsGeneration++; }
+    if (type === "save-ai-config" || type === "save-config" && payload.analysisOnly !== true) {
+      this.latestGlobalSave = id; this.globalSettingsGeneration++;
+    }
     if (type === "get-ai-config") this.latestGlobalRead = id;
     // 传输使用调用方原值；关联队列不留存密钥，后续回执只需要公开设置与提交版本。
     const retainedPayload = { ...payload };
@@ -1383,7 +1385,8 @@ export class RequestGate {
     const data = message.data || {};
     if (message.type === "global-ai-config" && !message.requestId) {
       return data.globalAiUpdate?.scope === "global" &&
-        ![...this.pending.values()].some(entry => entry.type === "save-ai-config");
+        ![...this.pending.values()].some(entry => entry.type === "save-ai-config" ||
+          entry.type === "save-config" && entry.payload.analysisOnly !== true);
     }
     if (GLOBAL_SETTINGS_REQUESTS.has(entry?.type)) {
       return (message.responseType || message.type) === entry.type &&
@@ -1397,7 +1400,10 @@ export class RequestGate {
     if (entry?.type === "archive-file-page" && (entry.pageSelectionRequest !== this.latestSelectionRequest ||
       state?.analysisArchive?.filePage?.path !== entry.payload.path)) return false;
     if (entry?.type === "overview-request" && entry.id !== this.latestOverviewRequest) return false;
-    if (entry?.type === "save-config" && entry.id !== this.latestSettingsRequest) return false;
+    if (entry?.type === "save-config" && (entry.id !== this.latestSettingsRequest ||
+        entry.projectId !== projectId || entry.root !== root)) return false;
+    if (entry?.type === "save-config" && entry.payload.analysisOnly !== true &&
+        (entry.globalSettingsGeneration !== this.globalSettingsGeneration || entry.id !== this.latestGlobalSave)) return false;
     if (!entry && message.requestId && ["select-node", "analyze-project", "analysis-resume", "analyze-scope", "analyze-current", "archive-file-page", "overview-request", "ai-request", "save-config", "set-secret"]
       .includes(message.responseType || message.type)) return false;
     if (entry?.projectId && projectId && entry.projectId !== projectId) return false;

@@ -12,7 +12,7 @@ import { createRuntimeView, matchingRuntimeView } from "./atlas-runtime-view.js"
 import { canExplainNode, scopeMatchesNode, recordsForAiNode, aiRecordIsCurrent, scopeCoverageText } from "./atlas-ai-scope.js";
 import { archivedDirectory, analysisWorkingSetNotice } from "./atlas-analysis-state.js";
 import { installArchiveFilePager, relationPageProgressText } from "./atlas-archive-pages.js";
-import { mergeSettingsUpdate, mergeGlobalSettingsUpdate, settingsBackendLabel } from "./atlas-settings.js";
+import { mergeSettingsUpdate, mergeGlobalSettingsUpdate, settingsSaveConfirmed, settingsBackendLabel } from "./atlas-settings.js";
 import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
 import { renderMarkdownPreview, parseStreamingAnalysis } from "./atlas-markdown.js";
 import { renderProjectOverview } from "./atlas-overview.js";
@@ -55,7 +55,7 @@ const analysisBudgets = installAnalysisBudgetUI({
   },
   onRestore: () => {
     editAnalysisSettings();
-    setAnalysisSettingsStatus("推荐预算已填入草稿；点击「保存分析设置」后生效。");
+    setAnalysisSettingsStatus("推荐预算已填入草稿；点击「保存配置」后生效。");
   }
 });
 const archiveFilePager = installArchiveFilePager({ onRequest: payload => send("archive-file-page", payload) });
@@ -92,6 +92,7 @@ function requestWindowMode(mode) {
 const selectedNode = () => graphIndex.nodes.get(view.selectedNode) || null;
 const revision = () => state.workspace.revision;
 const isBusy = type => [...ui.pending].some(id => gate.get(id)?.type === type);
+const settingsBusy = () => isBusy("save-config") || isBusy("save-ai-config");
 const archivePageBusy = () => [...ui.pending].some(id => {
   const request = gate.get(id);
   return request?.type === "archive-file-page" && request.projectId === currentProject(state) &&
@@ -481,7 +482,11 @@ function send(type, payload = {}, meta = {}) {
       if (!ui.pending.has(requestId)) return;
       const entry = gate.get(requestId);
       if (entry?.projectId && entry.projectId !== currentProject(state) || entry?.root && entry.root !== state.projectRoot) {
-        finishRequest(requestId); return;
+        finishRequest(requestId);
+        if (entry?.unifiedSettings) {
+          setSettingsStatus("尚未收到原项目的保存结果，请核对当前设置后重试。", "error"); renderStatus();
+        }
+        return;
       }
       if (entry?.type === "open-source" && !currentSourceNavigation(entry) ||
           entry?.sourceNavigationRecovery && !currentSourceNavigationRecovery(entry)) {
@@ -507,7 +512,7 @@ function send(type, payload = {}, meta = {}) {
       }
       if (type === "save-ai-config") setSettingsStatus(
         "尚未收到全局模型保存结果，输入已保留。请检查宿主状态后重试；当前不能确认配置或密钥是否已保存。", "error");
-      if (type === "save-config") setAnalysisSettingsStatus("尚未收到分析设置的保存结果，草稿已保留。", "error");
+      if (type === "save-config") setSettingsStatus("尚未收到配置保存结果，草稿已保留；当前不能确认全部设置已保存。", "error");
       const name = ({ ready: "载入目录", refresh: "更新目录", "analyze-project": "重新分析", "analysis-resume": "继续分析", "analyze-scope": "分析所选源码", "analyze-current": "解析当前", "archive-file-page": "读取关系分片", "analysis-cancel": "停止分析" })[type] || type;
       toast("尚未收到「" + name + "」的宿主回执。" +
         (analysisRunning() ? "当前分析状态与已保存进度仍保留。" : "输入已保留，可稍后重试。"), "error");
@@ -683,6 +688,14 @@ async function receive(raw) {
       ui.aiFeedback = { nodeId: entry.aiNode, message: "解读回执与当前快照不符，未应用。请检查下方任务。" };
     if (entry?.type === "runtime-view-checkpoint")
       runtimeView.settle(entry.payload, { message: "项目或源码快照已改变，未切换窗口。" });
+    if (entry?.type === "save-config" && entry.unifiedSettings &&
+        entry.globalSettingsGeneration === gate.globalSettingsGeneration && entry.id === gate.latestGlobalSave &&
+        (entry.projectId !== currentProject(state) || entry.root !== state.projectRoot)) {
+      applyGlobalSettingsUpdate(message.error?.globalAiUpdate || message.data?.globalAiUpdate);
+      setSettingsStatus(message.error ? "上一项目的保存未完成：" + text(message.error.message) :
+        "项目已切换，当前项目预算保持不变；请核对模型草稿后再保存。", message.error ? "error" : "info");
+      renderConfigMode(); renderAnalysis(); renderArchitectureOverview();
+    }
     if (message?.requestId) finishRequest(message.requestId);
     renderStatus();
     return;
@@ -701,6 +714,8 @@ async function receive(raw) {
     receiveGlobalSettings(message, entry);
     return;
   }
+  if (entry?.type === "save-config" && entry.unifiedSettings)
+    applyGlobalSettingsUpdate(message.error?.globalAiUpdate || message.data?.globalAiUpdate);
   if (message.type === "progress") { receiveProgress(message.data || {}); return; }
   if (message.ok === false || message.error) {
     finishRequest(message.requestId);
@@ -763,7 +778,7 @@ async function receive(raw) {
     if (entry?.type === "save-config") {
       const updated = mergeSettingsUpdate(state, message.error?.settingsUpdate, entry);
       if (updated) acceptState(updated);
-      setAnalysisSettingsStatus(explanation + " [" + code + "]", "error");
+      setSettingsStatus(explanation + " [" + code + "]", "error");
       renderSettingsDraft();
     }
     renderStatus(); renderArchitectureOverview();
@@ -799,6 +814,9 @@ async function receive(raw) {
     return;
   }
   switch (entry?.type || message.type) {
+    case "save-config":
+      setSettingsStatus("宿主尚未确认全部配置保存成功，草稿已保留。", "error");
+      break;
     case "select-node":
       if (!entry && data.node) {
         ui.commandSelection = data;
@@ -933,6 +951,12 @@ function acceptState(data, entry) {
   const previousScreen = previousPosition ? { x: previousPosition.x * view.zoom + view.panX, y: previousPosition.y * view.zoom + view.panY } : null;
   const incoming = { ...data, graph: normalizeGraph(data.graph), workspace: normalizeWorkspace(data.workspace),
     warnings: array(data.warnings), capabilities: data.capabilities || {}, projectRoot: text(data.projectRoot) };
+  if (entry?.type === "save-config" && entry.unifiedSettings) {
+    // 项目配置中的 AI 影子值不能替代已确认的全局模型；全局回读已在 receive 中单独合并。
+    incoming.workspace.config.ai = state.workspace.config.ai;
+    incoming.capabilities.backend = state.capabilities.backend;
+    incoming.capabilities.apiSecretSet = state.capabilities.apiSecretSet;
+  }
   const nextProject = currentProject(incoming);
   const projectChanged = previousProject !== nextProject || state.projectRoot !== incoming.projectRoot;
   if (!projectChanged && ui.analysisBinding?.status === "running" && !incoming.analysisTask) {
@@ -979,7 +1003,10 @@ function acceptState(data, entry) {
     ui.navigationCollapsed = new Set(["dependencies"]);
     ui.selectedEdgeId = null;
     ui.analysisSettingsDirty = false; ui.analysisSettingsEditVersion += 1; ui.aiResult = null;
-    if ($("settings-dialog").open) fillAnalysisBudgetFields(state.workspace.config.analysis, document, state.analysisBudgetDefaults);
+    if ($("settings-dialog").open) {
+      $("config-metadata").checked = Boolean(state.workspace.config.analysis?.useCargoMetadata);
+      fillAnalysisBudgetFields(state.workspace.config.analysis, document, state.analysisBudgetDefaults);
+    }
     closeNodeDetailDialog();
     for (const dialog of $$("dialog[open]")) if (dialog.id !== "settings-dialog") dialog.close();
     view = restoreView(transient?.view || state.workspace.view, state.graph);
@@ -1071,13 +1098,7 @@ function acceptState(data, entry) {
     $("migration-dialog").close();
     toast("新增了当前版本绑定，旧版本与历史修订已保留。");
   }
-  if (entry?.type === "save-config") {
-    const unchanged = ui.analysisSettingsEditVersion === entry.analysisSettingsEditVersion &&
-      configFingerprint(readConfigForm().analysis) === entry.fingerprint;
-    if (unchanged) ui.analysisSettingsDirty = false;
-    setAnalysisSettingsStatus("当前项目的分析设置已保存。" + (unchanged ? "" : "提交后的新修改尚未保存。"), unchanged ? "success" : "info");
-    renderSettingsDraft();
-  }
+  if (entry?.type === "save-config") acknowledgeSettingsSave(data, entry);
   if (entry?.type === "save-view") {
     const unchanged = JSON.stringify(viewForSave(view, ui.tab)) === entry.fingerprint;
     if (unchanged) ui.viewDirty = false;
@@ -1391,13 +1412,13 @@ function renderStatus() {
   }
   $("export").disabled = !connected || !currentProject(state) || isBusy("export");
   $("confirm-import").disabled = !connected || isBusy("import");
-  $("save-config").disabled = !connected || isBusy("save-ai-config");
-  $("save-config").textContent = isBusy("save-ai-config") ? "正在保存…" :
-    ui.settingsFeedback?.kind === "success" && !ui.settingsDirty ? "已保存" : "保存模型配置";
-  $("settings-form").setAttribute("aria-busy", String(isBusy("save-ai-config")));
-  $("save-config").classList.toggle("settings-saved", !isBusy("save-ai-config") && ui.settingsFeedback?.kind === "success" && !ui.settingsDirty);
-  $("save-analysis-config").disabled = !connected || !currentProject(state) || isBusy("save-config");
-  $("save-analysis-config").textContent = isBusy("save-config") ? "正在保存…" : "保存分析设置";
+  $("save-config").disabled = !connected || settingsBusy();
+  $("save-config").textContent = settingsBusy() ? "正在保存…" : "保存配置";
+  $("settings-form").setAttribute("aria-busy", String(settingsBusy()));
+  $("save-config").classList.toggle("settings-saved", !settingsBusy() && ui.settingsFeedback?.kind === "success" &&
+    !ui.settingsDirty && !ui.analysisSettingsDirty);
+  for (const input of $$("#analysis-budget-settings input")) input.disabled = !currentProject(state);
+  $("restore-analysis-budgets").disabled = !currentProject(state);
   $("plugin-permissions").disabled = !connected || isBusy("open-plugin-permissions");
   $("confirm-migration").disabled = !connected || isBusy("migrate-note");
   $("save-reading").disabled = !connected || !currentProject(state) || isBusy("save-reading");
@@ -3030,21 +3051,21 @@ function requestAi(kindOverride, selection = null, globallySynced = false) {
 function configFingerprint(config) { return JSON.stringify(config); }
 function setSettingsStatus(message, kind = "info") {
   ui.settingsFeedback = { message, kind };
-  const status = $("settings-status"), saving = isBusy("save-ai-config");
+  const status = $("settings-status"), saving = settingsBusy();
   status.textContent = message;
   status.dataset.state = kind;
   status.setAttribute("aria-live", kind === "error" ? "assertive" : "polite");
-  $("save-config").textContent = saving ? "正在保存…" : kind === "success" && !ui.settingsDirty ? "已保存" : "保存模型配置";
-  $("save-config").classList.toggle("settings-saved", !saving && kind === "success" && !ui.settingsDirty);
+  $("save-config").textContent = saving ? "正在保存…" : "保存配置";
+  $("save-config").classList.toggle("settings-saved", !saving && kind === "success" && !ui.settingsDirty && !ui.analysisSettingsDirty);
 }
 function renderSettingsDraft() {
   $("api-secret-status").textContent = $("config-secret-value").value ?
-    "已填写新密钥，点击「保存模型配置」后生效。" : apiSecretStatus();
+    "已填写新密钥，点击「保存配置」后生效。" : apiSecretStatus();
   const effective = settingsBackendLabel(state.workspace.config.ai);
   const draft = $("config-mode").value === "disabled" ? "关闭 AI" : settingsBackendLabel({ mode: $("config-mode").value, model: $("config-model").value.trim(), providerId: $("config-provider").value.trim() });
   $("settings-draft-status").textContent = ui.settingsDirty ?
-    "尚未保存的设置草稿：" + draft + "。当前生效：" + effective + "；点击「保存模型配置」后才会切换。" :
-    "当前生效：" + effective + "。修改后点击「保存模型配置」全局保存。";
+    "尚未保存的模型草稿：" + draft + "。当前生效：" + effective + "；点击「保存配置」后才会切换。" :
+    "当前生效：" + effective + (ui.analysisSettingsDirty ? "。分析预算有未保存的修改，点击「保存配置」后生效。" : "。修改后点击「保存配置」生效。");
   $("disabled-config").textContent = state.workspace.config.ai.mode === "disabled" ?
     "AI 已关闭（所有项目通用）。源码地图、笔记与阅读记录仍可使用。" :
     "尚未保存：保存配置后将在所有项目关闭 AI。源码地图、笔记与阅读记录仍可使用。";
@@ -3055,12 +3076,16 @@ function setAnalysisSettingsStatus(message, kind = "info") {
 }
 function editAnalysisSettings() {
   ui.analysisSettingsDirty = true; ui.analysisSettingsEditVersion += 1;
-  if (!isBusy("save-config")) setAnalysisSettingsStatus("分析预算有未保存的修改。");
+  if (!settingsBusy()) {
+    setAnalysisSettingsStatus("分析预算有未保存的修改。");
+    setSettingsStatus("设置有未保存的修改，点击「保存配置」后生效。");
+  }
+  renderSettingsDraft(); renderStatus();
 }
 function editSettings(event) {
   if (event?.target?.closest("#analysis-budget-settings")) { editAnalysisSettings(); return; }
   ui.settingsDirty = true; ui.settingsEditVersion += 1;
-  if (!isBusy("save-ai-config")) setSettingsStatus("全局模型配置有未保存的修改，点击「保存模型配置」后生效。");
+  if (!settingsBusy()) setSettingsStatus("设置有未保存的修改，点击「保存配置」后生效。");
   renderConfigMode();
 }
 function fillModelFields() {
@@ -3078,11 +3103,10 @@ function openSettings(options = {}) {
     fillAnalysisBudgetFields(analysis, document, state.analysisBudgetDefaults);
   }
   renderConfigMode();
-  setSettingsStatus(isBusy("save-ai-config") ? "正在保存全局模型配置，请等待宿主确认。" :
-    ui.settingsDirty ? "尚有未保存的全局模型草稿，关闭窗口后仍会保留。" :
-    "模型配置全局通用，可独立保存。", isBusy("save-ai-config") ? "saving" : "info");
+  setSettingsStatus(settingsBusy() ? "正在保存配置，请等待宿主确认。" :
+    ui.settingsDirty || ui.analysisSettingsDirty ? "设置有未保存的修改。" : "", settingsBusy() ? "saving" : "info");
   setAnalysisSettingsStatus(ui.analysisSettingsDirty ? "当前项目的分析设置有未保存修改。" :
-    currentProject(state) ? "分析预算单独保存到当前项目。" : "打开项目后可保存该项目的分析设置。");
+    currentProject(state) ? "分析预算保存到当前项目。" : "打开项目后可修改该项目的分析设置。");
   if (!$("settings-dialog").open) $("settings-dialog").showModal();
   if (options?.forOverview === true)
     ($("config-mode").value === "compatible-api" ? $("config-endpoint") : $("config-mode")).focus();
@@ -3102,14 +3126,16 @@ function readModelForm() {
 function readConfigForm() {
   return { ...state.workspace.config, schemaVersion: state.workspace.config.schemaVersion || 1,
     projectId: currentProject(state),
-    ai: { ...state.workspace.config.ai },
+    ai: readModelForm(),
     analysis: { ...readAnalysisBudgetFields(state.workspace.config.analysis),
       useCargoMetadata: $("config-metadata").checked } };
 }
 function saveConfig(event) {
   event.preventDefault();
-  if (isBusy("save-ai-config")) return;
-  const config = { ai: readModelForm() }, secretValue = $("config-secret-value").value;
+  if (settingsBusy()) return;
+  const hasProject = Boolean(currentProject(state));
+  const config = hasProject ? readConfigForm() : { ai: readModelForm() };
+  const secretValue = $("config-secret-value").value;
   if (config.ai.mode === "compatible-api") {
     let url;
     try { url = new URL(config.ai.endpoint); } catch { setSettingsStatus("请输入完整的模型 API 地址（Chat Completions 或 Responses）。", "error"); return; }
@@ -3121,53 +3147,72 @@ function saveConfig(event) {
   if (secretValue && (!secretValue.trim() || new TextEncoder().encode(secretValue).byteLength > 16 * 1024 || /[\x00-\x1f\x7f]/.test(secretValue))) {
     setSettingsStatus("API 密钥必须为不超过 16 KiB 的单行文本；留空会保留已保存密钥。", "error"); return;
   }
-  setSettingsStatus(secretValue ? "正在保存配置和 API 密钥…" : "正在保存配置；已有密钥保持不变…", "saving");
+  if (hasProject) {
+    const error = validateAnalysisBudgetFields(config.analysis);
+    if (error) {
+      $("analysis-budget-settings").open = true;
+      setAnalysisSettingsStatus(error, "error"); setSettingsStatus(error, "error");
+      const invalid = $("analysis-budget-settings").querySelector("input:invalid");
+      invalid?.focus({ preventScroll: true }); invalid?.scrollIntoView({ block: "nearest" }); return;
+    }
+  }
+  setAnalysisSettingsStatus("");
+  setSettingsStatus("正在保存…", "saving");
   // 密钥独立于 config 传输，关联队列会剔除它；不写入项目文件、日志或浏览器存储。
-  const sent = send("save-ai-config", { ai: config.ai, ...(secretValue ? { secretValue } : {}) },
-    { fingerprint: configFingerprint(config.ai), hasSecret: Boolean(secretValue), settingsEditVersion: ui.settingsEditVersion });
+  const secret = secretValue ? { secretValue } : {};
+  const sent = send(hasProject ? "save-config" : "save-ai-config", hasProject ?
+    { config, expectedRevision: revision(), expectedSnapshotId: snapshot(state), ...secret } : { ai: config.ai, ...secret },
+    { unifiedSettings: true, fingerprint: configFingerprint(config.ai), hasSecret: Boolean(secretValue),
+      settingsEditVersion: ui.settingsEditVersion, analysisFingerprint: hasProject ? configFingerprint(config.analysis) : null,
+      analysisSettingsEditVersion: ui.analysisSettingsEditVersion });
   if (!sent) setSettingsStatus("保存请求未发送成功，输入已保留。", "error");
 }
-function saveModelOnEnter(event) {
+function saveSettingsOnEnter(event) {
   if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
       event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
-      !(event.target instanceof HTMLInputElement) || !["text", "url", "password"].includes(event.target.type) ||
-      event.target.closest("#analysis-budget-settings")) return;
+      !(event.target instanceof HTMLInputElement) || !["text", "url", "password", "number"].includes(event.target.type)) return;
   event.preventDefault();
   if (!event.repeat) saveConfig(event);
 }
-function saveAnalysisConfig() {
-  if (isBusy("save-config")) return;
-  if (!currentProject(state)) { setAnalysisSettingsStatus("请先打开需要保存分析设置的项目。", "error"); return; }
-  const config = readConfigForm(), error = validateAnalysisBudgetFields(config.analysis);
-  if (error) {
-    $("analysis-budget-settings").open = true;
-    setAnalysisSettingsStatus(error, "error");
-    const invalid = $("analysis-budget-settings").querySelector("input:invalid");
-    invalid?.focus({ preventScroll: true }); invalid?.scrollIntoView({ block: "nearest" }); return;
+function acknowledgeSettingsSave(data, entry) {
+  if (!settingsSaveConfirmed(data, entry)) {
+    setSettingsStatus("宿主尚未确认全部配置保存成功，草稿已保留。", "error");
+    renderSettingsDraft(); return;
   }
-  setAnalysisSettingsStatus("正在保存当前项目的分析设置…", "saving");
-  if (!send("save-config", { config, analysisOnly: true, expectedRevision: revision() },
-    { analysisOnly: true, fingerprint: configFingerprint(config.analysis), analysisSettingsEditVersion: ui.analysisSettingsEditVersion }))
-    setAnalysisSettingsStatus("分析设置未发送成功，草稿已保留。", "error");
+  const modelUnchanged = ui.settingsEditVersion === entry.settingsEditVersion &&
+    configFingerprint(readModelForm()) === entry.fingerprint;
+  const analysisUnchanged = ui.analysisSettingsEditVersion === entry.analysisSettingsEditVersion &&
+    configFingerprint(readConfigForm().analysis) === entry.analysisFingerprint;
+  if (modelUnchanged) { ui.settingsDirty = false; $("config-secret-value").value = ""; }
+  if (analysisUnchanged) ui.analysisSettingsDirty = false;
+  setAnalysisSettingsStatus(ui.analysisSettingsDirty ? "分析预算有未保存的修改。" : "");
+  const unchanged = !ui.settingsDirty && !ui.analysisSettingsDirty;
+  setSettingsStatus(unchanged ? "保存成功" : "提交后的新修改尚未保存。", unchanged ? "success" : "info");
+  if (unchanged) toast("保存成功");
+  renderSettingsDraft();
 }
 function syncGlobalModel(globalAction = null) {
   if (!connected) return null;
-  if (isBusy("save-ai-config")) {
-    if (globalAction) toast("模型配置正在保存，请等待确认后再试。");
+  if (settingsBusy()) {
+    if (globalAction) toast("配置正在保存，请等待确认后再试。");
     return null;
   }
   if (!globalAction && isBusy("get-ai-config")) return null;
   return send("get-ai-config", {}, { globalAction });
 }
+function applyGlobalSettingsUpdate(update) {
+  const merged = mergeGlobalSettingsUpdate(state, update);
+  if (!merged) return false;
+  ui.globalModelUpdate = structuredClone(update); state = merged;
+  return true;
+}
 function receiveGlobalSettings(message, entry) {
   if (message.requestId) finishRequest(message.requestId);
   const update = message.error?.globalAiUpdate || message.data?.globalAiUpdate;
-  const merged = mergeGlobalSettingsUpdate(state, update);
+  const merged = applyGlobalSettingsUpdate(update);
   if (merged) {
-    ui.globalModelUpdate = structuredClone(update);
-    state = merged;
     if (message.data?.capabilities?.granted) state.capabilities.granted = message.data.capabilities.granted;
-    if (!ui.settingsDirty && !isBusy("save-ai-config") && $("settings-dialog").open) fillModelFields();
+    if (!ui.settingsDirty && !settingsBusy() && $("settings-dialog").open) fillModelFields();
   }
   if (message.error || message.ok === false) {
     const explanation = (message.error?.message || "全局模型配置未读取或保存成功") + " [" + (message.error?.code || "HOST_ERROR") + "]";
@@ -3181,9 +3226,8 @@ function receiveGlobalSettings(message, entry) {
       const unchanged = ui.settingsEditVersion === entry.settingsEditVersion &&
         configFingerprint(readModelForm()) === entry.fingerprint;
       if (unchanged) { ui.settingsDirty = false; $("config-secret-value").value = ""; }
-      const message = entry.hasSecret ? "全局模型配置和 API 密钥已保存，所有项目通用。" : "全局模型配置已保存，已有 API 密钥保持不变。";
-      setSettingsStatus(message + (unchanged ? "可以关闭设置并继续使用。" : "提交后的新修改尚未保存。"), unchanged ? "success" : "info");
-      toast(message);
+      setSettingsStatus(unchanged ? "保存成功" : "提交后的新修改尚未保存。", unchanged ? "success" : "info");
+      if (unchanged) toast("保存成功");
     }
   }
   renderStatus(); renderConfigMode(); renderAnalysis(); readingGuide.render(); renderArchitectureOverview();
@@ -3425,9 +3469,8 @@ function setupEvents() {
   $("settings-form").addEventListener("change", editSettings);
   // 宿主禁止原生表单提交；点击与输入框 Enter 明确发送同一个保存请求。
   $("save-config").addEventListener("click", saveConfig);
-  $("settings-form").addEventListener("keydown", saveModelOnEnter);
+  $("settings-form").addEventListener("keydown", saveSettingsOnEnter);
   $("settings-form").addEventListener("submit", saveConfig);
-  $("save-analysis-config").addEventListener("click", saveAnalysisConfig);
   window.addEventListener("focus", () => syncGlobalModel());
   setupNodeMenu();
   setupGraphGestures();

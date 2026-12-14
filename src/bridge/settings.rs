@@ -245,6 +245,7 @@ impl AtlasBridge {
         code: &str,
         message: String,
         secret_updated: bool,
+        global_update: Option<Value>,
     ) -> BridgeError {
         let mut error = BridgeError::new(code, message);
         // 只同步公开设置和修订。保留表单中的草稿，同时让下一次重试使用新修订。
@@ -257,11 +258,66 @@ impl AtlasBridge {
             "settingsRefreshPending":session.settings_refresh_pending,
             "overview":self.overview_state(session),
             "secretUpdated":secret_updated,
+            "settingsSave":{
+                "configurationSaved":false, "analysisSaved":true,
+                "globalModelSaved":global_update.as_ref()
+                    .and_then(|update| update["configurationSaved"].as_bool()),
+                "secretUpdated":secret_updated,
+                "refreshCompleted":!session.settings_refresh_pending,
+            },
             "cancelledRequestIds":session.workspace.requests.iter()
                 .filter(|request| request.status == "cancelled")
                 .map(|request| &request.id).collect::<Vec<_>>()
         }));
+        if let Some(update) = &global_update
+            && update["configurationSaved"] == true
+        {
+            let _ = self.post(
+                None,
+                "global-ai-config",
+                self.global_ai_response(update.clone()),
+            );
+        }
+        error.global_ai_update = global_update;
         error
+    }
+
+    fn settings_global_failure(
+        &mut self,
+        session: &mut Session,
+        requested: &AiConfig,
+    ) -> BridgeError {
+        let (actual, saved, message) = match global_ai::get() {
+            Ok(Some(actual)) => {
+                let saved = same_ai(&actual, requested);
+                let message = if saved {
+                    "项目配置和全局模型参数已回读确认，但保存过程中出现异常；密钥未更改。输入已保留，可再次保存。"
+                } else {
+                    "项目分析配置已保存，但全局模型参数未按本次提交生效；当前模型使用回读确认的设置，密钥未更改。输入已保留，可再次保存。"
+                };
+                session.workspace.config.ai = actual.clone();
+                self.stop_superseded_model_requests(&actual);
+                (Some(actual), Some(saved), message)
+            }
+            Ok(None) => (
+                None,
+                Some(false),
+                "项目分析配置已保存，但全局模型参数未能保存；当前没有已保存的全局模型参数，密钥未更改。输入已保留，可再次保存。",
+            ),
+            Err(_) => (
+                None,
+                None,
+                "项目分析配置已保存，但宿主无法确认全局模型参数是否写入；密钥未更改。输入已保留，请重新读取设置或重试。",
+            ),
+        };
+        let update = self.global_ai_update(actual.as_ref(), saved, false, "unchanged");
+        self.settings_failure(
+            session,
+            "CONFIG_SAVED_GLOBAL_FAILED",
+            message.into(),
+            false,
+            Some(update),
+        )
     }
 
     pub(super) fn save_settings(
@@ -317,17 +373,12 @@ impl AtlasBridge {
         let analysis_changed = serde_json::to_value(&config.analysis).ok()
             != serde_json::to_value(&session.workspace.config.analysis).ok();
         let has_storage = self.grants.iter().any(|grant| grant == "storage");
-        if !has_storage && (backend_changed || secret.is_some()) {
+        if !has_storage && !analysis_only {
             return Err(BridgeError::new(
                 "PERMISSION_DENIED",
                 "尚未获准保存全局模型配置，请在插件权限中授权存储后重试；本次未保存任何配置或密钥",
             ));
         }
-        let previous_global = if has_storage && !analysis_only {
-            global_ai::get()?
-        } else {
-            None
-        };
         let mut next = session.workspace.clone();
         if backend_changed {
             for request in &mut next.requests {
@@ -352,25 +403,20 @@ impl AtlasBridge {
         if backend_changed {
             self.streams.cancel_project(&session.root);
         }
-        if has_storage
-            && !analysis_only
-            && let Err(error) = global_ai::set(&session.workspace.config.ai)
-        {
-            let effective = if let Some(previous) = previous_global {
-                session.workspace.config.ai = previous;
-                "实际 AI 后端保持原全局设置"
-            } else {
-                "当前项目已使用新模型设置，其它项目尚未同步"
-            };
-            return Err(self.settings_failure(session, "CONFIG_SAVED_GLOBAL_FAILED",
-                format!("项目配置已保存，但全局模型参数未保存（{}）；{effective}，密钥未更改。输入已保留，可再次保存。", error.code), false));
+        if !analysis_only {
+            let config = session.workspace.config.ai.clone();
+            if global_ai::set(&config).is_err() {
+                return Err(self.settings_global_failure(session, &config));
+            }
+            self.stop_superseded_model_requests(&config);
         }
         if let Some(value) = secret
             && let Err(error) = host::secret_set(ai::SECRET_NAME, value)
         {
             let reason = secret_failure_reason(&error);
             return Err(self.settings_failure(session, "CONFIG_SAVED_SECRET_FAILED",
-                format!("公开配置已保存，但密钥未保存：{reason}。输入已保留，再次点击保存配置即可重试；已保存密钥未被清除。"), false));
+                format!("公开配置已保存，但密钥未保存：{reason}。输入已保留，再次点击保存配置即可重试；已保存密钥未被清除。"), false,
+                Some(self.global_ai_update(Some(&session.workspace.config.ai), Some(true), false, "failed"))));
         }
         if secret.is_some() && !host::secret_is_set(ai::SECRET_NAME) {
             return Err(self.settings_failure(
@@ -378,8 +424,26 @@ impl AtlasBridge {
                 "CONFIG_SECRET_UNCONFIRMED",
                 "公开配置已保存，但宿主未确认密钥可用。输入已保留，请检查密钥服务后重试。".into(),
                 false,
+                Some(self.global_ai_update(
+                    Some(&session.workspace.config.ai),
+                    Some(true),
+                    false,
+                    "unconfirmed",
+                )),
             ));
         }
+        let global_update = (!analysis_only).then(|| {
+            self.global_ai_update(
+                Some(&session.workspace.config.ai),
+                Some(true),
+                secret.is_some(),
+                if secret.is_some() {
+                    "updated"
+                } else {
+                    "unchanged"
+                },
+            )
+        });
         if session.settings_refresh_pending
             && let Err(error) = self.refresh(session, project)
         {
@@ -396,11 +460,175 @@ impl AtlasBridge {
                     error.code
                 ),
                 secret.is_some(),
+                global_update,
             ));
         }
         session.settings_refresh_pending = false;
         let mut state = self.state(session);
-        state["settingsSave"] = json!({"configurationSaved":true,"secretUpdated":secret.is_some()});
+        state["settingsSave"] = json!({
+            "configurationSaved":true, "analysisSaved":true,
+            "globalModelSaved":!analysis_only, "secretUpdated":secret.is_some(), "refreshCompleted":true,
+        });
+        if let Some(update) = global_update {
+            let _ = self.post(
+                None,
+                "global-ai-config",
+                self.global_ai_response(update.clone()),
+            );
+            state["globalAiUpdate"] = update;
+        }
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    const KEY: &str = "code-atlas/global-model/v1";
+    const CAPS: &[&str] = &[
+        "project.read",
+        "project.write",
+        "events",
+        "storage",
+        "secrets",
+    ];
+    const NO_STORAGE: &[&str] = &["project.read", "project.write", "events", "secrets"];
+
+    fn fixture() -> (MockHost, AtlasBridge, Session, Project) {
+        let host = MockHost::install().with_capabilities(CAPS);
+        host.set_project_root(Some("/settings-receipt"));
+        host.declare_secret(ai::SECRET_NAME);
+        let mut bridge = AtlasBridge::default();
+        bridge.activate(&host.context("treedeep.atlas")).unwrap();
+        let project = host.invocation().project().unwrap();
+        let root = bridge.bind(&project).unwrap();
+        let session = bridge.sessions.remove(&root).unwrap();
+        (host, bridge, session, project)
+    }
+
+    fn model(session: &Session, name: &str) -> AiConfig {
+        let mut config = session.workspace.config.ai.clone();
+        config.mode = "compatible-api".into();
+        config.endpoint = "https://model.example/v1".into();
+        config.model = name.into();
+        config.secret_name = ai::SECRET_NAME.into();
+        config
+    }
+
+    fn committed_draft(bridge: &AtlasBridge, session: &mut Session, project: &Project) -> AiConfig {
+        let requested = model(session, "requested-model");
+        let mut next = session.workspace.clone();
+        next.config.ai = requested.clone();
+        next.config.analysis.max_files = 7;
+        let revision = session.workspace.revision;
+        bridge.commit(session, project, next, revision).unwrap();
+        session.settings_refresh_pending = true;
+        session.status = "stale".into();
+        requested
+    }
+
+    #[test]
+    fn global_write_failure_reports_the_model_actually_read_back() {
+        for written in [false, true] {
+            let (host, mut bridge, mut session, project) = fixture();
+            let requested = committed_draft(&bridge, &mut session, &project);
+            let actual = if written {
+                requested.clone()
+            } else {
+                model(&session, "previous-model")
+            };
+            global_ai::set(&actual).unwrap();
+            let error = bridge.settings_global_failure(&mut session, &requested);
+            assert_eq!(error.code, "CONFIG_SAVED_GLOBAL_FAILED");
+            let update = error.global_ai_update.unwrap();
+            assert_eq!(update["configurationSaved"], written);
+            assert_eq!(update["config"]["model"], actual.model);
+            assert_eq!(update["secretStatus"], "unchanged");
+            assert_eq!(session.workspace.config.ai.model, actual.model);
+            let project_update = error.settings_update.unwrap();
+            assert_eq!(project_update["revision"], session.workspace.revision);
+            assert_eq!(project_update["settingsSave"]["configurationSaved"], false);
+            assert_eq!(project_update["settingsSave"]["analysisSaved"], true);
+            assert_eq!(project_update["settingsSave"]["globalModelSaved"], written);
+            assert_eq!(project_update["settingsSave"]["refreshCompleted"], false);
+            assert!(!host::secret_is_set(ai::SECRET_NAME));
+            let broadcast = host.view_messages().iter().any(|(_, raw)| {
+                serde_json::from_str::<Value>(raw).unwrap()["type"] == "global-ai-config"
+            });
+            assert_eq!(broadcast, written);
+        }
+    }
+
+    #[test]
+    fn unreadable_global_write_receipts_never_invent_a_confirmed_model() {
+        for unavailable in ["missing", "corrupt", "denied"] {
+            let (host, mut bridge, mut session, project) = fixture();
+            let requested = committed_draft(&bridge, &mut session, &project);
+            if unavailable == "corrupt" {
+                host::storage::set(KEY, "{broken-public-record").unwrap();
+            }
+            let host = if unavailable == "denied" {
+                host.with_capabilities(NO_STORAGE)
+            } else {
+                host
+            };
+            let error = bridge.settings_global_failure(&mut session, &requested);
+            let global = error.global_ai_update.unwrap();
+            assert!(global["config"].is_null(), "{unavailable}");
+            assert_eq!(
+                global["configurationSaved"],
+                if unavailable == "missing" {
+                    json!(false)
+                } else {
+                    Value::Null
+                }
+            );
+            assert_eq!(global["secretUpdated"], false);
+            let project_update = error.settings_update.unwrap();
+            assert_eq!(project_update["revision"], session.workspace.revision);
+            assert_eq!(project_update["config"]["analysis"]["maxFiles"], 7);
+            assert_eq!(
+                project_update["settingsSave"]["globalModelSaved"],
+                global["configurationSaved"]
+            );
+            assert_eq!(project_update["settingsSave"]["configurationSaved"], false);
+            assert!(!host::secret_is_set(ai::SECRET_NAME));
+            assert!(host.view_messages().is_empty());
+        }
+    }
+
+    #[test]
+    fn live_storage_revocation_reports_a_partial_project_save_and_skips_the_key() {
+        let (host, mut bridge, mut session, project) = fixture();
+        let previous = model(&session, "previous-model");
+        global_ai::set(&previous).unwrap();
+        let global_before = host.storage().get(KEY).cloned().unwrap();
+        let mut config = session.workspace.config.clone();
+        config.ai = model(&session, "requested-model");
+        config.analysis.max_files = 7;
+        let revision = session.workspace.revision;
+        // Keep the invocation's grant snapshot while the mock storage service revokes access.
+        let host = host.with_capabilities(NO_STORAGE);
+        let error = bridge.save_settings(&mut session, &project,
+            &json!({"config":config,"expectedRevision":revision,"secretValue":"must-not-be-saved"}))
+            .unwrap_err();
+        assert_eq!(error.code, "CONFIG_SAVED_GLOBAL_FAILED");
+        let update = error.settings_update.unwrap();
+        assert!(update["revision"].as_u64().unwrap() > revision);
+        assert_eq!(update["config"]["analysis"]["maxFiles"], 7);
+        assert_eq!(update["settingsSave"]["configurationSaved"], false);
+        let global = error.global_ai_update.unwrap();
+        assert!(global["config"].is_null());
+        assert!(global["configurationSaved"].is_null());
+        assert_eq!(global["secretStatus"], "unchanged");
+        assert_eq!(host.storage().get(KEY), Some(&global_before));
+        assert!(!host::secret_is_set(ai::SECRET_NAME));
+        assert!(
+            host.view_messages()
+                .iter()
+                .all(|(_, raw)| !raw.contains("must-not-be-saved"))
+        );
     }
 }

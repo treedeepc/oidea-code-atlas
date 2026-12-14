@@ -6,10 +6,11 @@ export function mergeSettingsUpdate(state, update, entry) {
       update.config?.projectId !== projectId || !Number.isSafeInteger(update.revision) ||
       update.revision < Number(state.workspace.revision)) return null;
   const cancelled = new Set(Array.isArray(update.cancelledRequestIds) ? update.cancelledRequestIds : []);
+  const config = entry.unifiedSettings ? { ...update.config, ai: state.workspace.config.ai } : update.config;
   return { ...state, status: update.settingsRefreshPending ? "stale" : typeof update.status === "string" ? update.status : state.status,
     overview: update.overview || state.overview,
-    capabilities: { ...state.capabilities, backend: update.config.ai?.mode },
-    workspace: { ...state.workspace, revision: update.revision, config: update.config,
+    capabilities: { ...state.capabilities, backend: config.ai?.mode },
+    workspace: { ...state.workspace, revision: update.revision, config,
       requests: (state.workspace.requests || []).map(request =>
         cancelled.has(request.id) && ["pending", "handed-off", "streaming"].includes(request.status) ?
           { ...request, status: "cancelled", apiAuthorization: null, error: "AI 配置已更改，旧请求停止接收。" } : request) } };
@@ -34,4 +35,17 @@ export function mergeGlobalSettingsUpdate(state, update) {
     capabilities: { ...state.capabilities, backend: config.mode, apiSecretSet: update.apiSecretSet },
     overview: { ...state.overview, ...(update.overviewConfig || {}) }
   };
+}
+
+/** A combined save succeeds only after both scopes, refresh and any new secret are confirmed. */
+export function settingsSaveConfirmed(data, entry) {
+  const receipt = data?.settingsSave, update = data?.globalAiUpdate;
+  if (entry?.type !== "save-config" || entry.unifiedSettings !== true ||
+      !["configurationSaved", "analysisSaved", "globalModelSaved", "refreshCompleted"]
+        .every(key => receipt?.[key] === true) || update?.configurationSaved !== true ||
+      !mergeGlobalSettingsUpdate({}, update)) return false;
+  const submitted = entry.payload?.config?.ai;
+  if (!submitted || !["mode", "providerId", "endpoint", "model"].every(key =>
+    (update.config[key] || "") === (submitted[key] || ""))) return false;
+  return !entry.hasSecret || receipt.secretUpdated === true && update.secretUpdated === true && update.apiSecretSet === true;
 }

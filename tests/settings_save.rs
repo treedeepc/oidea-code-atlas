@@ -26,6 +26,13 @@ const NO_SECRETS: &[&str] = &[
     "events",
     "storage",
 ];
+const NO_STORAGE: &[&str] = &[
+    "project.read",
+    "project.write",
+    "editor.read",
+    "events",
+    "secrets",
+];
 
 fn reply(plugin: &mut Main, host: &MockHost, action: &str, payload: Value) -> Value {
     let id = format!("settings-save-{}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -92,6 +99,9 @@ fn one_submit_saves_public_fields_and_secret_without_disclosing_it() {
     );
     assert_eq!(saved["ok"], true);
     assert_eq!(saved["data"]["settingsSave"]["secretUpdated"], true);
+    assert_eq!(saved["data"]["settingsSave"]["globalModelSaved"], true);
+    assert_eq!(saved["data"]["globalAiUpdate"]["configurationSaved"], true);
+    assert_eq!(saved["data"]["globalAiUpdate"]["apiSecretSet"], true);
     assert_eq!(
         saved["data"]["workspace"]["config"]["ai"]["mode"],
         "compatible-api"
@@ -172,6 +182,13 @@ fn secret_failure_reports_committed_revision_and_retry_succeeds() {
         update["revision"].as_u64().unwrap() > state["workspace"]["revision"].as_u64().unwrap()
     );
     assert_eq!(update["secretUpdated"], false);
+    assert_eq!(update["settingsSave"]["analysisSaved"], true);
+    assert_eq!(update["settingsSave"]["globalModelSaved"], true);
+    assert_eq!(
+        failed["error"]["globalAiUpdate"]["configurationSaved"],
+        true
+    );
+    assert_eq!(failed["error"]["globalAiUpdate"]["secretStatus"], "failed");
     assert!(!host::secret_is_set(SECRET));
     let current = ready(&mut plugin, &host);
     assert_eq!(current["workspace"]["revision"], update["revision"]);
@@ -208,6 +225,11 @@ fn partial_save_marks_old_analysis_stale_and_retry_refreshes_committed_budget() 
     assert_eq!(update["status"], "stale");
     assert_eq!(update["settingsRefreshPending"], true);
     assert_eq!(update["config"]["analysis"]["maxFiles"], 7);
+    assert_eq!(update["settingsSave"]["refreshCompleted"], false);
+    assert_eq!(
+        failed["error"]["globalAiUpdate"]["config"]["model"],
+        "test-model"
+    );
 
     // 不调用 ready/refresh 帮忙修复状态：直接用失败回执修订重试原表单。
     let host = host.with_capabilities(CAPS);
@@ -277,4 +299,253 @@ fn disabling_and_reenabling_are_immediately_effective_and_blank_keeps_key() {
     );
     assert!(host::secret_is_set(SECRET));
     assert_eq!(host.fetches(), 0);
+}
+
+#[test]
+fn unified_save_confirms_both_scopes_and_broadcasts_saved_model() {
+    let (host, mut plugin, state) = fixture(CAPS);
+    let mut config = api_config(&state);
+    config["analysis"]["maxFiles"] = json!(7);
+    let before = host.view_messages().len();
+    let saved = reply(
+        &mut plugin,
+        &host,
+        "save-config",
+        payload(&state, config, Some("unified-fixture-key")),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["type"], "save-config");
+    assert_eq!(
+        saved["data"]["settingsSave"],
+        json!({"configurationSaved":true,"analysisSaved":true,"globalModelSaved":true,
+            "secretUpdated":true,"refreshCompleted":true})
+    );
+    let data = &saved["data"];
+    assert_eq!(data["workspace"]["config"]["analysis"]["maxFiles"], 7);
+    assert_eq!(data["graph"]["config"]["maxFiles"], 7);
+    let global = &data["globalAiUpdate"];
+    assert_eq!(global["scope"], "global");
+    assert_eq!(global["configurationSaved"], true);
+    assert_eq!(global["secretStatus"], "updated");
+    assert_eq!(global["apiSecretSet"], true);
+    assert_eq!(global["config"], data["workspace"]["config"]["ai"]);
+    let stored: Value = serde_json::from_str(host.storage().get(KEY).unwrap()).unwrap();
+    assert_eq!(stored, global["config"]);
+    assert!(host.view_messages()[before..].iter().any(|(_, raw)| {
+        let notice: Value = serde_json::from_str(raw).unwrap();
+        notice["type"] == "global-ai-config"
+            && notice["requestId"].is_null()
+            && notice["data"]["globalAiUpdate"] == *global
+    }));
+    let project = host.invocation().project().unwrap();
+    let files = HostFiles { project: &project };
+    let persisted = AtlasStore::new(&files, "/settings-save").load().unwrap();
+    assert_eq!(persisted.config.analysis.max_files, 7);
+    assert_eq!(persisted.config.ai.model, "test-model");
+    assert!(
+        !serde_json::to_string(&persisted)
+            .unwrap()
+            .contains("unified-fixture-key")
+    );
+    assert!(
+        host.view_messages()
+            .iter()
+            .all(|(_, raw)| !raw.contains("unified-fixture-key"))
+    );
+    assert!(host.requests().is_empty());
+    assert_eq!(host.fetches(), 0);
+}
+
+#[test]
+fn unified_save_without_storage_leaves_project_unchanged() {
+    let (host, mut plugin, state) = fixture(NO_STORAGE);
+    let mut config = state["workspace"]["config"].clone();
+    config["analysis"]["maxFiles"] = json!(7);
+    let failed = reply(
+        &mut plugin,
+        &host,
+        "save-config",
+        payload(&state, config.clone(), None),
+    );
+    assert_eq!(
+        failed["ok"], false,
+        "a full save must confirm the global store"
+    );
+    assert_eq!(failed["error"]["code"], "PERMISSION_DENIED");
+    assert!(failed["error"]["settingsUpdate"].is_null());
+    let current = ready(&mut plugin, &host);
+    assert_eq!(
+        current["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
+    assert_eq!(current["workspace"]["config"], state["workspace"]["config"]);
+    assert!(host.storage().is_empty());
+
+    let mut analysis_only = payload(&state, config, None);
+    analysis_only["analysisOnly"] = json!(true);
+    let saved = reply(&mut plugin, &host, "save-config", analysis_only);
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["data"]["settingsSave"]["analysisSaved"], true);
+    assert_eq!(saved["data"]["settingsSave"]["globalModelSaved"], false);
+    assert!(saved["data"]["globalAiUpdate"].is_null());
+    assert!(host.storage().is_empty());
+}
+
+#[test]
+fn unified_save_repairs_corrupt_global_records_in_existing_and_rebuilt_sessions() {
+    for rebuilt in [false, true] {
+        let (host, mut plugin, state) = fixture(CAPS);
+        let baseline = reply(
+            &mut plugin,
+            &host,
+            "save-config",
+            payload(&state, api_config(&state), None),
+        );
+        assert_eq!(baseline["ok"], true);
+        let state = baseline["data"].clone();
+        host::storage::set(KEY, "{broken-public-model").unwrap();
+        if rebuilt {
+            plugin = Main::default();
+            plugin.activate(&host.context("treedeep.atlas")).unwrap();
+        }
+        let mut draft = api_config(&state);
+        draft["ai"]["model"] = json!("repaired-model");
+        draft["analysis"]["maxFiles"] = json!(7);
+        let saved = reply(
+            &mut plugin,
+            &host,
+            "save-config",
+            payload(&state, draft, None),
+        );
+        assert_eq!(saved["ok"], true, "rebuilt={rebuilt}: {saved}");
+        assert_eq!(saved["data"]["settingsSave"]["globalModelSaved"], true);
+        assert_eq!(
+            saved["data"]["globalAiUpdate"]["config"]["model"],
+            "repaired-model"
+        );
+        assert_eq!(saved["data"]["graph"]["config"]["maxFiles"], 7);
+        assert_eq!(
+            ready(&mut plugin, &host)["workspace"]["config"]["ai"]["model"],
+            "repaired-model"
+        );
+    }
+}
+
+#[test]
+fn unified_invalid_drafts_do_not_repair_or_mutate_saved_state() {
+    let (host, mut plugin, state) = fixture(CAPS);
+    host::storage::set(KEY, "{broken-public-model").unwrap();
+    for invalid in [
+        "budget", "model", "secret", "revision", "project", "root", "schema",
+    ] {
+        let mut input = payload(&state, api_config(&state), Some("must-not-be-saved"));
+        match invalid {
+            "budget" => input["config"]["analysis"]["maxFiles"] = json!(0),
+            "model" => input["config"]["ai"]["model"] = json!(""),
+            "secret" => input["secretValue"] = json!("invalid\nsecret"),
+            "revision" => {
+                input["expectedRevision"] =
+                    json!(state["workspace"]["revision"].as_u64().unwrap() + 1)
+            }
+            "project" => input["projectId"] = json!("another-project"),
+            "root" => input["projectRoot"] = json!("/another-project"),
+            "schema" => input["config"]["schemaVersion"] = json!(999),
+            _ => unreachable!(),
+        }
+        let failed = reply(&mut plugin, &host, "save-config", input);
+        assert_eq!(failed["ok"], false, "{invalid}: {failed}");
+        assert!(failed["error"]["settingsUpdate"].is_null(), "{invalid}");
+        assert_eq!(
+            host.storage().get(KEY).map(String::as_str),
+            Some("{broken-public-model")
+        );
+        assert!(!host::secret_is_set(SECRET));
+        let project = host.invocation().project().unwrap();
+        let files = HostFiles { project: &project };
+        let persisted = AtlasStore::new(&files, "/settings-save").load().unwrap();
+        assert_eq!(
+            persisted.revision,
+            state["workspace"]["revision"].as_u64().unwrap(),
+            "{invalid}"
+        );
+    }
+    let mut analysis = payload(&state, state["workspace"]["config"].clone(), None);
+    analysis["analysisOnly"] = json!(true);
+    let failed = reply(&mut plugin, &host, "save-config", analysis);
+    assert_eq!(failed["error"]["code"], "GLOBAL_MODEL_CONFIG");
+    assert_eq!(
+        host.storage().get(KEY).map(String::as_str),
+        Some("{broken-public-model")
+    );
+}
+
+#[test]
+fn unified_save_does_not_bypass_live_storage_denial_when_repairing() {
+    let (host, mut plugin, state) = fixture(CAPS);
+    host::storage::set(KEY, "{broken-public-model").unwrap();
+    let host = host.with_capabilities(NO_STORAGE);
+    let mut draft = api_config(&state);
+    draft["analysis"]["maxFiles"] = json!(7);
+    let failed = reply(
+        &mut plugin,
+        &host,
+        "save-config",
+        payload(&state, draft, Some("must-not-be-saved")),
+    );
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["error"]["code"], "PERMISSION_DENIED");
+    assert!(failed["error"]["settingsUpdate"].is_null());
+    assert_eq!(
+        host.storage().get(KEY).map(String::as_str),
+        Some("{broken-public-model")
+    );
+    let project = host.invocation().project().unwrap();
+    let files = HostFiles { project: &project };
+    assert_eq!(
+        AtlasStore::new(&files, "/settings-save")
+            .load()
+            .unwrap()
+            .revision,
+        state["workspace"]["revision"].as_u64().unwrap()
+    );
+    assert!(!host::secret_is_set(SECRET));
+}
+
+#[test]
+fn unified_save_keeps_inactive_api_drafts_and_blank_secret() {
+    let (host, mut plugin, mut state) = fixture(CAPS);
+    host.set_secret(SECRET, "existing-fixture-key");
+    for mode in ["host-agent", "disabled"] {
+        let mut config = state["workspace"]["config"].clone();
+        config["ai"]["mode"] = json!(mode);
+        config["ai"]["endpoint"] = json!("unfinished-api-draft");
+        config["ai"]["model"] = json!("");
+        let saved = reply(
+            &mut plugin,
+            &host,
+            "save-config",
+            payload(&state, config, Some("")),
+        );
+        assert_eq!(saved["ok"], true, "{mode}: {saved}");
+        assert_eq!(saved["data"]["settingsSave"]["secretUpdated"], false);
+        assert_eq!(
+            saved["data"]["globalAiUpdate"]["config"]["endpoint"],
+            "unfinished-api-draft"
+        );
+        assert!(host::secret_is_set(SECRET));
+        state = saved["data"].clone();
+    }
+    let mut invalid_api = state["workspace"]["config"].clone();
+    invalid_api["ai"]["mode"] = json!("compatible-api");
+    let failed = reply(
+        &mut plugin,
+        &host,
+        "save-config",
+        payload(&state, invalid_api, None),
+    );
+    assert_eq!(failed["error"]["code"], "AI_CONFIG");
+    assert_eq!(
+        ready(&mut plugin, &host)["workspace"]["revision"],
+        state["workspace"]["revision"]
+    );
 }

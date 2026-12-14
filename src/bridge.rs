@@ -320,6 +320,14 @@ impl AtlasBridge {
     }
 
     fn bind(&mut self, project: &Project) -> Result<String> {
+        self.bind_with_global_repair(project, false)
+    }
+
+    fn bind_with_global_repair(
+        &mut self,
+        project: &Project,
+        allow_global_repair: bool,
+    ) -> Result<String> {
         let root = normalize_root(&project.root()?);
         if self.sessions.contains_key(&root) {
             return Ok(root);
@@ -330,12 +338,18 @@ impl AtlasBridge {
         let mut warnings = Vec::new();
         // 旧项目设置只在全局配置首次建立时迁移；已经存在的全局值始终优先。
         if self.grants.iter().any(|grant| grant == "storage") {
-            match global_ai::get()? {
-                Some(config) => workspace.config.ai = config,
-                None if global_ai::is_legacy_config(&workspace.config.ai) => {
+            match global_ai::get() {
+                Ok(Some(config)) => workspace.config.ai = config,
+                // A full save writes its validated model after the project checks.
+                Ok(None)
+                    if !allow_global_repair
+                        && global_ai::is_legacy_config(&workspace.config.ai) =>
+                {
                     global_ai::set(&workspace.config.ai)?;
                 }
-                None => {}
+                Ok(None) => {}
+                Err(error) if allow_global_repair && error.code == "GLOBAL_MODEL_CONFIG" => {}
+                Err(error) => return Err(error),
             }
         }
         // 默认按需阅读：握手不装载可能几十 MiB 的旧全图/阶段图。
@@ -675,7 +689,12 @@ impl AtlasBridge {
                 Err(error) => self.post_error(Some(&message.request_id), &message.kind, &error),
             };
         }
-        let result = self.with_session(ctx, |this, session, project| {
+        let allow_global_repair = message.kind == "save-config"
+            && matches!(
+                message.payload.get("analysisOnly"),
+                None | Some(Value::Bool(false))
+            );
+        let action = |this: &mut Self, session: &mut Session, project: &Project| {
             if let Err(error) = validate_ui_context(session, &message) {
                 if error.code == "NO_GRAPH" && session.graph.is_none() {
                     if session.progress.is_some() {
@@ -711,7 +730,8 @@ impl AtlasBridge {
                 let _ = this.post(None, "state", this.state(session));
             }
             result
-        });
+        };
+        let result = self.with_session_policy(ctx, allow_global_repair, action);
         match result {
             Ok(data) => self.post(Some(&message.request_id), &message.kind, data),
             Err(error) => self.post_error(Some(&message.request_id), &message.kind, &error),
@@ -845,16 +865,35 @@ impl AtlasBridge {
         ctx: &Invocation,
         action: impl FnOnce(&mut Self, &mut Session, &Project) -> Result<T>,
     ) -> Result<T> {
+        self.with_session_policy(ctx, false, action)
+    }
+
+    fn with_session_policy<T>(
+        &mut self,
+        ctx: &Invocation,
+        allow_global_repair: bool,
+        action: impl FnOnce(&mut Self, &mut Session, &Project) -> Result<T>,
+    ) -> Result<T> {
         // 永远从本次 invocation 取得项目；不使用“最近项目”或源码外部库目录替换成果根。
         let project = ctx
             .project()
             .ok_or_else(|| BridgeError::new("NO_PROJECT", "请先在 OpenIDEA 打开项目"))?;
-        let root = self.bind(&project)?;
+        let root = self.bind_with_global_repair(&project, allow_global_repair)?;
         let mut session = self.sessions.remove(&root).expect("bound session");
         let result = (|| {
             // 每次调用都以插件级存储为准，避免切换已打开的项目时使用旧模型。
-            if self.grants.iter().any(|grant| grant == "storage")
-                && let Some(config) = global_ai::get()?
+            let global = if self.grants.iter().any(|grant| grant == "storage") {
+                match global_ai::get() {
+                    Ok(config) => config,
+                    Err(error) if allow_global_repair && error.code == "GLOBAL_MODEL_CONFIG" => {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            if let Some(config) = global
                 && serde_json::to_value(&config).ok()
                     != serde_json::to_value(&session.workspace.config.ai).ok()
             {

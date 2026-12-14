@@ -265,7 +265,7 @@
     <form id="settings-form" novalidate>
       <div class="dialog-heading"><div><h2 id="settings-title">分析与 AI</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="关闭设置">×</button></div>
       <div id="settings-body" class="settings-body" tabindex="0" role="region" aria-label="分析与 AI 设置内容">
-        <p class="help-text">模型配置对所有项目生效；分析预算单独保存到当前项目。</p>
+        <p class="help-text">模型配置对所有项目生效；分析预算仅对当前项目生效。</p>
         <div class="settings-permissions"><span class="help-text">授权范围由 IDE 管理。</span><button class="text-button" id="plugin-permissions" type="button">插件权限</button></div>
         <label class="field"><span>模型后端</span><select id="config-mode"><option value="host-agent">IDE Agent 协作</option><option value="compatible-api">独立兼容 API</option><option value="disabled">关闭 AI</option></select></label>
         <p id="settings-draft-status" class="inline-notice" role="status" aria-live="polite">设置修改在保存后生效。</p>
@@ -292,11 +292,11 @@
             <label class="field"><span>关系数据（MiB）</span><input id="config-max-edge-mib" data-analysis-budget="maxEdgeBytes" type="number" min="0.25" max="500" step="any"><small>0.25–500 MiB</small></label>
             <label class="field"><span>关系图总量（MiB）</span><input id="config-max-graph-mib" data-analysis-budget="maxGraphBytes" type="number" min="1" max="1536" step="any"><small>1–1,536 MiB</small></label>
           </div>
-          <div class="analysis-settings-actions"><span id="analysis-settings-status" class="help-text" role="status" aria-live="polite">分析预算保存到当前项目。</span><button type="button" class="button" id="save-analysis-config">保存分析设置</button></div>
+          <p id="analysis-settings-status" class="help-text" role="status" aria-live="polite">分析预算保存到当前项目。</p>
           <p class="help-text analysis-budget-note" id="analysis-budget-help">源码和关系图按任务累计，分批保存；画布按当前阅读范围加载。实际用量与触限原因见预算详情。节点数据与关系数据的预算之和不能超过关系图总量；保存前会检查这项约束。</p>
         </details>
       </div>
-      <div class="form-actions"><span class="help-text" id="settings-status" role="status" aria-live="polite" aria-atomic="true">不会自动调用模型</span><button type="button" class="button primary" id="save-config">保存模型配置</button></div>
+      <div class="form-actions"><span class="help-text" id="settings-status" role="status" aria-live="polite" aria-atomic="true"></span><button type="button" class="button primary" id="save-config">保存配置</button></div>
     </form>
   </dialog>
 

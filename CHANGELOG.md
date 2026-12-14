@@ -1,5 +1,11 @@
 # Release Notes
 
+## 0.1.39 — One Save Action for Model and Analysis Settings
+
+- The Analysis & AI dialog now has one bottom Save configuration action. With a project open, it saves the global model configuration and the current project's analysis settings together; without a project, the same action saves the global model configuration.
+- A fully confirmed save uses the concise success message “保存成功” (Saved successfully). Validation errors, partial failures, and edits made while a save is pending keep their accurate status and retry information.
+- Removed the separate analysis-save button and copy suggesting independent saves. The explicit sandbox-compatible click handler, project/revision checks, secret retention, and unsaved-draft protection are preserved.
+
 ## 0.1.38 — Model Settings Save Actions and Archive Feedback
 
 - Fixed saves blocked by the IDE sandbox's native form restrictions for model settings, notes, reading records, and manually accepted AI results. Save buttons now invoke their existing handlers directly, preserving validation and confirmation. Enter saves single-line model fields, while multiline content keeps normal line breaks.

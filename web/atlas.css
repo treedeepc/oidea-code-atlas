@@ -864,7 +864,5 @@ dialog .field { margin: 15px 0; }
 #save-config { flex: 0 0 auto; min-width: 92px; }
 #save-config.settings-saved { background: var(--success, #23834b); border-color: var(--success, #23834b); }
 
-.analysis-settings-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 0; }
-.analysis-settings-actions .help-text { flex: 1 1 230px; margin: 0; }
 #analysis-settings-status[data-state="error"] { color: var(--danger); }
 #analysis-settings-status[data-state="success"] { color: var(--success, #23834b); }

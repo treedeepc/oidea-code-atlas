@@ -1573,7 +1573,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
     await page.locator("#config-model").fill("fixture-overview-model");
     await page.locator("#save-config").click();
     check((await page.locator("#settings-status").textContent()).includes("HTTPS") &&
-      await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => message.type === "save-ai-config")),
+      await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message => ["save-config", "save-ai-config"].includes(message.type))),
       "总览设置切到独立 API 后严格校验地址");
     await page.locator("#config-endpoint").fill("https://fixture.invalid/v1/responses");
     await page.locator("#config-mode").selectOption("host-agent");
@@ -1582,7 +1582,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await root.locator("[data-overview-configuration]").isVisible() &&
       await page.evaluate(() => window.__ATLAS_TEST__.state.workspace.config.ai.mode === "host-agent") &&
       await countRequests() === 0 && await page.evaluate(() => window.__ATLAS_TEST__.messages
-        .filter(message => message.type === "save-ai-config").at(-1).payload.ai.secretName === "atlas-model-key"),
+        .filter(message => message.type === "save-config").at(-1).payload.config.ai.secretName === "atlas-model-key"),
       "保存独立API自动使用默认密钥名，节点模式不变且保存不启动模型");
     await page.evaluate(() => {
       const memory = window.__ATLAS_TEST__;
@@ -3933,14 +3933,22 @@ try {
           }
           case "save-config":
             memory.state.workspace.config = copy(payload.config); memory.state.workspace.revision++;
+            if (payload.analysisOnly !== true) memory.globalConfig = copy(payload.config.ai);
             if (payload.secretValue) memory.secretSet = true;
             memory.state.capabilities.backend = payload.config.ai.mode;
+            memory.state.capabilities.apiSecretSet = memory.secretSet || memory.state.capabilities.apiSecretSet === true;
             if (memory.state.overview) {
               const ai = payload.config.ai;
               memory.state.overview.configReady = ai.mode !== "disabled" && Boolean(ai.endpoint && ai.model && memory.secretSet);
               memory.state.overview.configurationMessage = memory.state.overview.configReady ? "" : "请配置 Atlas 独立 API 并保存密钥。";
             }
-            respond(message, { ...memory.state, settingsSave: { configurationSaved: true, secretUpdated: Boolean(payload.secretValue) } }); break;
+            respond(message, { ...memory.state,
+              globalAiUpdate: { scope: "global", config: copy(memory.globalConfig || payload.config.ai), configurationSaved: true,
+                secretUpdated: Boolean(payload.secretValue), apiSecretSet: memory.state.capabilities.apiSecretSet,
+                overviewConfig: memory.state.overview ? { configReady: memory.state.overview.configReady,
+                  configurationMessage: memory.state.overview.configurationMessage } : {} },
+              settingsSave: { configurationSaved: true, analysisSaved: true, globalModelSaved: true,
+                secretUpdated: Boolean(payload.secretValue), refreshCompleted: true } }); break;
           case "set-secret":
             memory.secretSet = true;
             if (memory.state.overview) {

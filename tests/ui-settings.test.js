@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { RequestGate } from "../web/atlas-core.js";
-import { mergeSettingsUpdate, mergeGlobalSettingsUpdate, settingsBackendLabel } from "../web/atlas-settings.js";
+import { mergeSettingsUpdate, mergeGlobalSettingsUpdate, settingsSaveConfirmed, settingsBackendLabel } from "../web/atlas-settings.js";
 
 const state = () => ({ projectRoot: "/project", graph: null, capabilities: { backend: "compatible-api" },
   workspace: { revision: 4, config: { projectId: "p", ai: { mode: "compatible-api", model: "saved-model" } },
@@ -80,4 +80,76 @@ test("无项目也可接受全局模型状态，保留项目预算、修订和�
   expect(merged.overview.configReady).toBe(true);
   expect(mergeGlobalSettingsUpdate(current, { ...update, scope: "project" })).toBeNull();
   expect(mergeGlobalSettingsUpdate(current, { ...update, apiSecretSet: "yes" })).toBeNull();
+});
+
+test("统一保存阻止早先全局读取和在途广播回滚模型，且回执仍绑定原项目", () => {
+  const current = state(), gate = new RequestGate();
+  const read = gate.begin("get-ai-config", current);
+  const saved = gate.begin("save-config", current, { config: current.workspace.config, secretValue: "fixture-only" });
+  const response = (requestId, type) => ({ requestId, type, ok: true, data: {} });
+  expect(gate.get(saved).payload.secretValue).toBeUndefined();
+  expect(gate.accepts(response(read, "get-ai-config"), current)).toBe(false);
+  expect(gate.accepts({ type: "global-ai-config", data: { globalAiUpdate: { scope: "global" } } }, current)).toBe(false);
+  expect(gate.accepts(response(saved, "save-config"), current)).toBe(true);
+  const other = { ...current, projectRoot: "/other", workspace: { config: { projectId: "other" } } };
+  expect(gate.accepts(response(saved, "save-config"), other)).toBe(false);
+  expect(gate.accepts(response(saved, "save-config"), { projectRoot: "", workspace: { config: {} } })).toBe(false);
+  gate.finish(saved);
+  expect(gate.accepts({ type: "global-ai-config", data: { globalAiUpdate: { scope: "global" } } }, current)).toBe(true);
+});
+
+test("旧analysisOnly保存不改变全局模型读取代次", () => {
+  const current = state(), gate = new RequestGate();
+  const read = gate.begin("get-ai-config", current);
+  gate.begin("save-config", current, { config: current.workspace.config, analysisOnly: true });
+  expect(gate.accepts({ requestId: read, type: "get-ai-config", ok: true }, current)).toBe(true);
+});
+
+test("统一保存仅接受两范围、目录刷新与所填密钥都确认的完成回执", () => {
+  const ai = { mode: "compatible-api", providerId: "", endpoint: "https://fixture.invalid/v1", model: "saved" };
+  const entry = { type: "save-config", unifiedSettings: true, hasSecret: true, payload: { config: { ai } } };
+  const data = {
+    settingsSave: { configurationSaved: true, analysisSaved: true, globalModelSaved: true, secretUpdated: true, refreshCompleted: true },
+    globalAiUpdate: { scope: "global", config: ai, configurationSaved: true, secretUpdated: true, apiSecretSet: true }
+  };
+  expect(settingsSaveConfirmed(data, entry)).toBe(true);
+  for (const key of Object.keys(data.settingsSave)) {
+    expect(settingsSaveConfirmed({ ...data, settingsSave: { ...data.settingsSave, [key]: false } }, entry)).toBe(false);
+    const receipt = { ...data.settingsSave }; delete receipt[key];
+    expect(settingsSaveConfirmed({ ...data, settingsSave: receipt }, entry)).toBe(false);
+  }
+  for (const update of [null, { ...data.globalAiUpdate, configurationSaved: false },
+    { ...data.globalAiUpdate, apiSecretSet: false }, { ...data.globalAiUpdate, secretUpdated: false },
+    { ...data.globalAiUpdate, config: { ...ai, model: "different" } }]) {
+    expect(settingsSaveConfirmed({ ...data, globalAiUpdate: update }, entry)).toBe(false);
+  }
+  expect(settingsSaveConfirmed({ ...data,
+    settingsSave: { ...data.settingsSave, secretUpdated: false },
+    globalAiUpdate: { ...data.globalAiUpdate, secretUpdated: false, apiSecretSet: false }
+  }, { ...entry, hasSecret: false })).toBe(true);
+});
+
+test("统一保存的项目回读只能更新预算和修订，不能用项目AI影子值冒充全局确认", () => {
+  const current = state(), entry = { type: "save-config", unifiedSettings: true, projectId: "p", root: "/project" };
+  const update = { projectId: "p", projectRoot: "/project", revision: 5,
+    config: { projectId: "p", ai: { mode: "disabled" }, analysis: { maxFiles: 1600 } },
+    status: "stale", settingsRefreshPending: true };
+  const merged = mergeSettingsUpdate(current, update, entry);
+  expect(merged.workspace.revision).toBe(5);
+  expect(merged.workspace.config.analysis.maxFiles).toBe(1600);
+  expect(merged.workspace.config.ai).toEqual(current.workspace.config.ai);
+  expect(merged.capabilities.backend).toBe("compatible-api");
+});
+
+test("较新的全局模型保存使旧统一保存回执失效，但不阻断独立预算回执", () => {
+  const current = state(), gate = new RequestGate();
+  const response = (requestId, type) => ({ requestId, type, ok: true, data: {} });
+  const combined = gate.begin("save-config", current, { config: current.workspace.config });
+  const global = gate.begin("save-ai-config", current, { ai: current.workspace.config.ai });
+  expect(gate.accepts(response(combined, "save-config"), current)).toBe(false);
+  expect(gate.accepts(response(global, "save-ai-config"), current)).toBe(true);
+  const analysis = gate.begin("save-config", current, { config: current.workspace.config, analysisOnly: true });
+  const newerGlobal = gate.begin("save-ai-config", current, { ai: current.workspace.config.ai });
+  expect(gate.accepts(response(analysis, "save-config"), current)).toBe(true);
+  expect(gate.accepts(response(newerGlobal, "save-ai-config"), current)).toBe(true);
 });
