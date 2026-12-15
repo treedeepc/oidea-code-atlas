@@ -74,6 +74,7 @@ fn saved_scope_survives_reload_without_automatically_resuming_source_analysis() 
             "editor.read",
             "events",
             "vcs.read",
+            "storage",
         ]);
         host.add_file(
             "Cargo.toml",
