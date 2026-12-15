@@ -1,0 +1,57 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "projectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "Optional expected project ID. The host invocation selects the authorized project; atlas_status returns its ID."
+    },
+    "snapshotId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Optional expected snapshot ID. Reject stale snapshots instead of mixing paginated results."
+    },
+    "query": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Case-insensitive name or qualified-name search; an empty value selects all available nodes."
+    },
+    "kind": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "Exact symbol kind, e.g. function, method, class, struct or type."
+    },
+    "scope": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Project-relative directory boundary, e.g. src/service. Empty means the current graph. Absolute paths and traversal are rejected."
+    },
+    "language": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "description": "Canonical source language ID, e.g. rust, java, kotlin, python, typescript, csharp, cpp or objc."
+    },
+    "exact": {
+      "type": "boolean",
+      "default": false,
+      "description": "Match the entire symbol name or qualified name, case-insensitively."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "default": 40
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000,
+      "default": 0
+    }
+  }
+}

@@ -256,6 +256,7 @@ struct IncomingTransfer {
 
 #[derive(Default)]
 pub struct AtlasBridge {
+    mcp: crate::mcp::Service,
     sessions: BTreeMap<String, Session>,
     streams: ai::Streams,
     grants: Vec<String>,
@@ -300,6 +301,7 @@ impl AtlasBridge {
     }
 
     pub fn deactivate(&mut self) {
+        self.mcp.clear();
         self.streams = ai::Streams::default();
         self.incoming.clear();
         self.host_receivers.clear();
@@ -2339,6 +2341,17 @@ impl AtlasBridge {
         }
         let payload: Value =
             serde_json::from_str(arguments).map_err(|error| Error::Invalid(error.to_string()))?;
+        if crate::mcp::handles(tool) {
+            let project = ctx.project().ok_or_else(|| {
+                Error::Invalid("NO_PROJECT: Open a project in OpenIDEA first".into())
+            })?;
+            let root = normalize_root(&project.root()?);
+            let ui_graph = self
+                .sessions
+                .get(&root)
+                .and_then(|session| session.graph.as_ref());
+            return self.mcp.call(tool, &payload, &project, ui_graph);
+        }
         self.with_session(ctx, |this, session, project| {
             if required(&payload, "projectId")? != session.workspace.config.project_id {
                 return Err(BridgeError::new("PROJECT_MISMATCH", "MCP 参数与当前调用项目不一致"));
@@ -2364,21 +2377,6 @@ impl AtlasBridge {
                         }
                     }
                     Ok(context)
-                }
-                "atlas_query" => {
-                    let graph = this.current_graph(session)?;
-                    let query = text(&payload, "query").to_lowercase();
-                    if query.len() > 500 { return Err(BridgeError::new("INVALID_REQUEST", "查询文本过长")); }
-                    let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(40).clamp(1, 100) as usize;
-                    let nodes: Vec<_> = graph.nodes.iter().filter(|node|
-                        query.is_empty() || node.name.to_lowercase().contains(&query) || node.qualified_name.to_lowercase().contains(&query))
-                        .take(limit + 1).collect();
-                    Ok(json!({"projectId":graph.project.id,"snapshotId":graph.snapshot_id,"coverage":graph.coverage,
-                        "nodes":nodes.iter().take(limit).map(|node| json!({
-                            "id":node.id,"name":node.name,"kind":node.kind,"signature":node.signature,
-                            "packageId":node.package_id,"external":node.external,"source":node.source,
-                            "citation":node.source.as_ref().map(ai::anchor_key)
-                        })).collect::<Vec<_>>(),"truncated":nodes.len()>limit}))
                 }
                 "atlas_submit" => {
                     let submission: ai::Submission = decode(payload.clone())?;

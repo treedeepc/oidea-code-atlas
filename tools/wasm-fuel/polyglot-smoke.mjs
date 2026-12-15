@@ -25,9 +25,29 @@ for (let current = artifacts; ; current = path.dirname(current)) {
 fs.mkdirSync(artifacts, { recursive: true });
 const run = fs.mkdtempSync(path.join(artifacts, 'polyglot-smoke-'));
 const staged = path.join(run, 'component-check');
-for (const relative of ['plugin.toml', 'docs/plugin-overview.md', 'CHANGELOG.md',
-  'web/icon.svg', 'web/toolwindow-icon.svg', 'web/atlas.html',
-  'src/ai/query.schema.json', 'src/ai/context.schema.json', 'src/ai/submit.schema.json']) {
+// Stage every declared MCP schema so newly registered tools are exercised by
+// the same manifest check. This repository uses quoted relative file paths.
+const manifestFile = path.join(repo, 'plugin.toml');
+assert(fs.statSync(manifestFile).size <= 1024 * 1024, 'Manifest exceeds staging budget');
+const manifest = fs.readFileSync(manifestFile, 'utf8');
+const assignments = [...manifest.matchAll(/^\s*inputSchema\s*=/gm)];
+const schemas = [...manifest.matchAll(/^\s*inputSchema\s*=\s*"([^"\r\n]+)"\s*(?:#[^\r\n]*)?$/gm)].map(match => match[1]);
+assert(schemas.length === assignments.length && schemas.length <= 128, 'Unsupported MCP schema declarations');
+const canonicalRepo = fs.realpathSync(repo);
+for (const relative of schemas) {
+  assert(relative.length <= 4096 && /^[A-Za-z0-9_./-]+\.json$/.test(relative), 'Invalid schema path: ' + relative);
+  assert(!path.isAbsolute(relative) && relative.split('/').every(part => part && part !== '.' && part !== '..'),
+    'Schema must remain inside the staged project');
+  const source = path.join(repo, relative);
+  const canonicalRelative = path.relative(canonicalRepo, fs.realpathSync(source));
+  assert(canonicalRelative && !canonicalRelative.startsWith('..' + path.sep) && canonicalRelative !== '..'
+    && !path.isAbsolute(canonicalRelative), 'Schema symlink leaves the source project');
+  const stat = fs.statSync(source);
+  assert(stat.isFile() && stat.size <= 256 * 1024, 'Schema exceeds staging budget');
+  JSON.parse(fs.readFileSync(source, 'utf8'));
+}
+for (const relative of new Set(['plugin.toml', 'docs/plugin-overview.md', 'CHANGELOG.md',
+  'web/icon.svg', 'web/toolwindow-icon.svg', 'web/atlas.html', ...schemas])) {
   const target = path.join(staged, relative);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.copyFileSync(path.join(repo, relative), target);

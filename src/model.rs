@@ -147,6 +147,10 @@ pub struct GraphEdge {
 pub struct Coverage {
     pub files_discovered: usize,
     pub files_analyzed: usize,
+    /// Successfully admitted source parses, excluding non-source build inputs.
+    /// Partial extraction and unresolved relationships still use the diagnostics below.
+    #[serde(default)]
+    pub source_files_analyzed: usize,
     pub truncated: bool,
     #[serde(default)]
     pub limitations: Vec<String>,

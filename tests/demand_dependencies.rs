@@ -63,6 +63,49 @@ fn fixture() -> ProjectInput {
     ])
 }
 
+#[test]
+fn source_coverage_counts_parsed_sources_without_manifest_or_failed_file_nodes() {
+    let manifest = "[package]\nname=\"coverage\"\nversion=\"0.1.0\"\n";
+    let invalid = analyze(&input(vec![
+        file("Cargo.toml", manifest),
+        file("src/lib.rs", "pub fn broken( {"),
+    ]))
+    .unwrap();
+    assert!(invalid.nodes.iter().any(|node| node.kind == "file"));
+    assert!(
+        invalid
+            .coverage
+            .errors
+            .iter()
+            .any(|error| error.starts_with("rust-parse:"))
+    );
+    assert_eq!(
+        invalid.coverage.files_analyzed, 1,
+        "the valid manifest is analyzed"
+    );
+    assert_eq!(invalid.coverage.source_files_analyzed, 0);
+
+    let valid = analyze(&input(vec![
+        file("Cargo.toml", manifest),
+        file("src/lib.rs", "pub fn valid() {}"),
+    ]))
+    .unwrap();
+    assert_eq!(valid.coverage.files_analyzed, 2);
+    assert_eq!(valid.coverage.source_files_analyzed, 1);
+
+    let mut legacy = serde_json::to_value(&valid.coverage).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("sourceFilesAnalyzed");
+    let decoded: openidea_plugin_treedeep_atlas::model::Coverage =
+        serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        decoded.source_files_analyzed, 0,
+        "old graphs do not invent source coverage"
+    );
+}
+
 fn package_names(graph: &Graph) -> BTreeSet<&str> {
     graph
         .packages

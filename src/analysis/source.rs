@@ -256,7 +256,7 @@ pub(super) fn glob_matches(pattern: &str, value: &str) -> bool {
     )
 }
 
-pub(super) fn excluded(path: &str, configured: &[String]) -> bool {
+pub(crate) fn excluded(path: &str, configured: &[String]) -> bool {
     const ALWAYS: &[&str] = &[".atlas", ".git", "target", "node_modules"];
     if path.split('/').any(|segment| ALWAYS.contains(&segment)) {
         return true;

@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "projectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "Optional expected project ID. The host invocation selects the authorized project; atlas_status returns its ID."
+    }
+  }
+}

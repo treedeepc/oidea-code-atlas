@@ -303,8 +303,8 @@ description = "仅用于用户明确选择的 compatible-api 后端；密钥由�
 
 [[contributes.mcpTools]]
 name = "atlas_query"
-description = "Code Atlas：查询当前项目的有界源码结构图、版本和源码引用，支持 Rust、JVM、Python、Go、PHP、C#、C/C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 与前端源码；不执行代码。"
-inputSchema = "src/ai/query.schema.json"
+description = "Code Atlas：在当前项目的分析快照中按名称、类型、目录和语言查询符号，支持精确匹配、分页和快照校验。返回源码引用及覆盖范围；未分析的代码不能视为不存在。"
+inputSchema = "src/mcp/schemas/query.schema.json"
 readOnly = true
 destructive = false
 
@@ -320,4 +320,32 @@ name = "atlas_submit"
 description = "Code Atlas：将 AI 分析结果追加到当前项目 .atlas；仅接受未取消的宿主协作请求及其已知源码引用，拒绝过期或重复冲突结果。"
 inputSchema = "src/ai/submit.schema.json"
 readOnly = false
+destructive = false
+
+[[contributes.mcpTools]]
+name = "atlas_status"
+description = "Code Atlas：发现本次宿主调用授权的项目和项目 ID，读取 MCP 分析状态、快照及覆盖范围；不读取模型密钥，不更改界面或归档。"
+inputSchema = "src/mcp/schemas/status.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "atlas_analyze_file"
+description = "Code Atlas：在独立内存图中解析当前授权项目内已保存的源码文件，返回符号、直接关系、源码证据及覆盖范围；不执行项目代码，不更改画布或分析归档。"
+inputSchema = "src/mcp/schemas/analyze-file.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "atlas_get_callers"
+description = "Code Atlas：查询当前分析快照内直接调用指定符号的上游节点及调用位置。保留候选关系置信度；覆盖不完整时，空结果不能证明没有调用方。"
+inputSchema = "src/mcp/schemas/callers.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "atlas_get_callees"
+description = "Code Atlas：查询指定符号在当前分析快照中直接调用的下游目标及源码依据，支持分页和快照校验；候选关系不是已确认的运行时调用。"
+inputSchema = "src/mcp/schemas/callees.schema.json"
+readOnly = true
 destructive = false

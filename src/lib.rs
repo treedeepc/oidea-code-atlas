@@ -3,6 +3,7 @@ pub mod ai;
 pub mod analysis;
 pub mod bridge;
 pub mod language;
+mod mcp;
 pub mod model;
 pub mod notes;
 pub mod store;

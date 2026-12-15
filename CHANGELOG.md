@@ -1,5 +1,13 @@
 # Release Notes
 
+## Unreleased — MCP Phase 1
+
+- Extend the host MCP provider with project status, isolated disk-file analysis, direct callers and callees, plus filtered, exact and paginated symbol queries. Existing query fields and the legacy context/result-submission tools remain available.
+- Reuse the language engine through a private bounded memory graph. Source hashes, build inputs and analysis settings bind snapshots; stale pinned queries fail, unpinned queries can refresh, and status checks freshness without parsing.
+- Add `resetScope` to replace the private working set after a limit or missing/excluded input. Failed replacement preserves the old cache. MCP reads do not change the canvas, notes, running analysis tasks or persistent archives.
+- Keep project coverage explicitly incomplete, report inventory as a lower bound, retain candidate-call evidence, and count only successfully analyzed source files. Oversized optional lock context is reported without blocking a small source file.
+- Require the accompanying host MCP single-root isolation patch, using the existing WIT/SDK. Document actual stdio configuration, limits, pagination and the separate native / Wasm / external-HTTP verification scope in [MCP Phase 1](docs/mcp-phase1.md). This development entry does not publish or install a release.
+
 ## 0.1.39 — One Save Action for Model and Analysis Settings
 
 - The Analysis & AI dialog now has one bottom Save configuration action. With a project open, it saves the global model configuration and the current project's analysis settings together; without a project, the same action saves the global model configuration.

@@ -38,7 +38,7 @@ use crate::language::{
 };
 use crate::model::*;
 use source::{SourceFile, absolute_path, excluded, relative_path};
-pub(crate) use source::{parse_rust_file, parse_rust_item};
+pub(crate) use source::{excluded as source_excluded, parse_rust_file, parse_rust_item};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -675,6 +675,17 @@ fn analyze_inner_with_targets(
     engine.graph.coverage.files_analyzed = engine
         .analyzed
         .iter()
+        .filter(|path| {
+            engine
+                .batch_targets
+                .as_ref()
+                .is_none_or(|targets| targets.contains(path.as_str()))
+        })
+        .count();
+    engine.graph.coverage.source_files_analyzed = engine
+        .analyzed
+        .iter()
+        .filter(|path| is_source_path(path))
         .filter(|path| {
             engine
                 .batch_targets

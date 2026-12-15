@@ -178,6 +178,14 @@ HTML / CSS 支持用于源码导航的基础结构与引用。样式预处理语
 
 详细格式、容量和恢复行为见 [项目数据格式与恢复](docs/storage-format.md)。
 
+## 外部 MCP 源码分析
+
+第一阶段扩展 OpenIDEA 内置 MCP Server，提供 `atlas_status`、`atlas_analyze_file`、增强 `atlas_query`、`atlas_get_callers` 和 `atlas_get_callees`。外部客户端可以先发现项目 ID，再主动分析已保存的源码和查询直接调用证据；无需配置 Atlas 的 AI 模型。
+
+五个工具使用独立的有界内存图，保留源码版本与不完整覆盖提示，不改变画布、笔记、正在运行的分析任务或 `.atlas` 归档。超过工作集上限或旧输入失效时，可通过 `resetScope: true` 切换私有分析范围。既有 `atlas_context` / `atlas_submit` 继续服务原 IDE Agent 阅读和结果保存工作流。
+
+接入需要包含 MCP 单项目根隔离补丁的 OpenIDEA 构建，使用现有公开 SDK，无新增 WIT 接口。工具协议、宿主连接配置、预算、快照与分页语义，以及本轮验证状态见 [MCP 第一阶段使用与实现说明](docs/mcp-phase1.md)。
+
 ## AI 接入
 
 | 模式 | 配置 | 行为 |

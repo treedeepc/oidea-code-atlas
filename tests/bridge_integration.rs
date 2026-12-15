@@ -3566,7 +3566,11 @@ fn api_authorization_visible_native_action_resumes_one_once_and_is_published() {
         .iter()
         .find(|command| command["id"].as_str() == Some("authorize-api-request"))
         .unwrap();
-    assert_eq!(visible["title"].as_str(), Some("Atlas：授权并继续 AI 解读"));
+    // The manifest uses the English localization key; the Chinese label is supplied by the locale.
+    let title = "Atlas: Authorize and Continue AI Analysis";
+    assert_eq!(visible["title"].as_str(), Some(title));
+    let chinese: Value = serde_json::from_str(include_str!("../locales/zh-CN.json")).unwrap();
+    assert_eq!(chinese[title].as_str(), Some("Atlas：授权并继续 AI 解读"));
     assert_eq!(visible["hidden"].as_bool(), Some(false));
     let hidden = commands
         .iter()

@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "path"
+  ],
+  "properties": {
+    "projectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "Optional expected project ID. The host invocation selects the authorized project; atlas_status returns its ID."
+    },
+    "snapshotId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Optional expected snapshot ID. Reject stale snapshots instead of mixing paginated results."
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "Saved source file relative to the authorized project root. Absolute paths, traversal, excluded paths and symlinks are rejected."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "default": 40
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000,
+      "default": 0
+    },
+    "resetScope": {
+      "type": "boolean",
+      "default": false,
+      "description": "Replace the private MCP working set with this file, recovering from retained-source deletion/exclusion or the selected-file limit. Affects MCP memory only; never changes the UI, notes, tasks or persisted archives."
+    }
+  }
+}
