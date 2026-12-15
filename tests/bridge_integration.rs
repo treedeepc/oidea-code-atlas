@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const ROOT: &str = "/project";
 const SOURCE: &str = "pub fn greet() { helper(); }\nfn helper() {}\nfn caller() { greet(); }\n";
 const CAPS: &[&str] = &[
+    "mcp.project-root-isolation.v1",
     "project.read",
     "project.write",
     "editor.read",

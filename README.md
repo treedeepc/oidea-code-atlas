@@ -180,6 +180,8 @@ HTML / CSS 支持用于源码导航的基础结构与引用。样式预处理语
 
 ## MCP 工作区和源码分析
 
+宿主必须在启动插件时声明单项目根隔离能力 mcp.project-root-isolation.v1。缺少该能力时，atlas_status 仅报告隔离不可用，其他 MCP 调用均被拒绝。画布和菜单仍可使用。
+
 0.1.40 提供 14 个 MCP 工具。新增 7 个工具连接当前画布，支持目录与项目分析、图路径和影响查询、源码导航、笔记与阅读、项目成果迁移、分析设置及 AI 请求。完整参数、接入步骤和授权范围见 [MCP 工作区工具](docs/mcp-workspace.md)。
 
 第一阶段扩展 OpenIDEA 内置 MCP Server，提供 `atlas_status`、`atlas_analyze_file`、增强 `atlas_query`、`atlas_get_callers` 和 `atlas_get_callees`。外部客户端可以先发现项目 ID，再主动分析已保存的源码和查询直接调用证据；无需配置 Atlas 的 AI 模型。

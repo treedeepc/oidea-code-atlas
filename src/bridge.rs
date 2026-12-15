@@ -34,7 +34,6 @@ fn discovery_query_saturated(found: usize, configured_limit: usize) -> bool {
 }
 
 mod agent_results;
-mod mcp_workspace;
 mod ai_scope;
 mod analysis_notes;
 mod api_authorization;
@@ -43,6 +42,7 @@ mod batch_schedule;
 mod demand;
 mod global_ai;
 mod incremental;
+mod mcp_workspace;
 mod overview;
 mod relation_batches;
 mod runtime_view;
@@ -2337,6 +2337,23 @@ impl AtlasBridge {
         arguments: &str,
         ctx: &Invocation,
     ) -> std::result::Result<String, Error> {
+        // Even legacy context/submit paths can refresh a session from disk.
+        // Only the runtime activation context can assert this guarantee.
+        if !self
+            .grants
+            .iter()
+            .any(|grant| grant == "mcp.project-root-isolation.v1")
+        {
+            if tool == "atlas_status" {
+                return Ok(serde_json::json!({
+                    "projectRootIsolation": false,
+                    "available": false,
+                    "reason": "MCP_PROJECT_ROOT_ISOLATION_REQUIRED"
+                })
+                .to_string());
+            }
+            return Err(Error::Denied("MCP_PROJECT_ROOT_ISOLATION_REQUIRED: 当前宿主未声明 MCP 单项目根隔离，请升级 OpenIDEA".into()));
+        }
         if arguments.len() > MAX_INPUT_BYTES {
             return Err(Error::Invalid("MCP 参数超过 1 MiB".into()));
         }

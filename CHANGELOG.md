@@ -2,6 +2,7 @@
 
 ## 0.1.40 · 2026-12-15
 
+- The host must declare mcp.project-root-isolation.v1 at activation. Without it, atlas_status reports isolation unavailable and all other MCP calls are denied. The canvas and menus remain available.
 - Add seven live workspace MCP tools for paginated queries, analysis tasks, graph traversal, navigation, reading records, project data and AI requests. Keep credentials and authorization decisions in the IDE.
 
 - Extend the host MCP provider with project status, isolated disk-file analysis, direct callers and callees, plus filtered, exact and paginated symbol queries. Existing query fields and the legacy context/result-submission tools remain available.

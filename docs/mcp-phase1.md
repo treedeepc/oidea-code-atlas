@@ -2,7 +2,7 @@
 
 第一阶段复用 OpenIDEA 内置 MCP Server，通过 Atlas 的 MCP Provider 向外部客户端提供项目状态、主动文件分析、符号查询和直接调用关系。解析继续使用现有多语言分析引擎；MCP 拥有独立的有界内存工作集，不进入画布会话的刷新、笔记保存、任务取消或归档流程。
 
-本阶段使用现有公开 WIT / SDK，Atlas 的 SDK 基线保持 v0.1.60。本次实现还需要宿主的 MCP 单项目根隔离补丁，开发分支为 `feat/atlas-mcp-root-isolation-20261215`，提交为 `fd7634536`。补丁约束宿主处理 MCP 项目文件访问时的真实路径边界，不增加插件 API。仅更新 Atlas 插件不能补齐旧宿主的这项隔离保证。
+本阶段使用现有公开 WIT / SDK，Atlas 的 SDK 基线保持 v0.1.60。宿主必须在启动插件时声明单项目根隔离能力 mcp.project-root-isolation.v1。缺少该能力时，atlas_status 仅报告隔离不可用，其他 MCP 调用均被拒绝。画布和菜单仍可使用。 即使 tools/list 中存在静态声明，插件也会在访问项目之前拒绝调用。OpenIDEA 0.1.60 和仅包含 fd7634536 的构建均未声明该能力。宿主实现见 [隔离补丁及能力声明](https://github.com/treedeepc/openidea/commit/92badb3389afb28a3c680534b3de78e379b7436c)。
 
 ## 1. 工具与范围
 

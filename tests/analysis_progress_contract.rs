@@ -47,6 +47,7 @@ fn fixture(extra_files: usize) -> (MockHost, Main) {
         "project.write",
         "editor.read",
         "events",
+        "storage",
     ]);
     host.set_project_root(Some(ROOT));
     host.add_dir("src");

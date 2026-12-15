@@ -303,98 +303,98 @@ description = "仅用于用户明确选择的 compatible-api 后端；密钥由�
 
 [[contributes.mcpTools]]
 name = "atlas_query"
-description = "Code Atlas：在当前项目的分析快照中按名称、类型、目录和语言查询符号，支持精确匹配、分页和快照校验。返回源码引用及覆盖范围；未分析的代码不能视为不存在。"
+description = "Code Atlas：在当前项目的分析快照中按名称、类型、目录和语言查询符号，支持精确匹配、分页和快照校验。返回源码引用及覆盖范围；未分析的代码不能视为不存在。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/query.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_context"
-description = "Code Atlas：读取用户已发起 AI 阅读请求的选定源码上下文，校验项目、快照和请求状态。"
+description = "Code Atlas：读取用户已发起 AI 阅读请求的选定源码上下文，校验项目、快照和请求状态。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/ai/context.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_submit"
-description = "Code Atlas：将 AI 分析结果追加到当前项目 .atlas；仅接受未取消的宿主协作请求及其已知源码引用，拒绝过期或重复冲突结果。"
+description = "Code Atlas：将 AI 分析结果追加到当前项目 .atlas；仅接受未取消的宿主协作请求及其已知源码引用，拒绝过期或重复冲突结果。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/ai/submit.schema.json"
 readOnly = false
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_status"
-description = "Code Atlas：发现本次宿主调用授权的项目和项目 ID，读取 MCP 分析状态、快照及覆盖范围；不读取模型密钥，不更改界面或归档。"
+description = "Code Atlas：发现本次宿主调用授权的项目和项目 ID，读取 MCP 分析状态、快照及覆盖范围；不读取模型密钥，不更改界面或归档。缺少宿主单项目根隔离时仅报告不可用。"
 inputSchema = "src/mcp/schemas/status.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_analyze_file"
-description = "Code Atlas：在独立内存图中解析当前授权项目内已保存的源码文件，返回符号、直接关系、源码证据及覆盖范围；不执行项目代码，不更改画布或分析归档。"
+description = "Code Atlas：在独立内存图中解析当前授权项目内已保存的源码文件，返回符号、直接关系、源码证据及覆盖范围；不执行项目代码，不更改画布或分析归档。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/analyze-file.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_get_callers"
-description = "Code Atlas：查询当前分析快照内直接调用指定符号的上游节点及调用位置。保留候选关系置信度；覆盖不完整时，空结果不能证明没有调用方。"
+description = "Code Atlas：查询当前分析快照内直接调用指定符号的上游节点及调用位置。保留候选关系置信度；覆盖不完整时，空结果不能证明没有调用方。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/callers.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_get_callees"
-description = "Code Atlas：查询指定符号在当前分析快照中直接调用的下游目标及源码依据，支持分页和快照校验；候选关系不是已确认的运行时调用。"
+description = "Code Atlas：查询指定符号在当前分析快照中直接调用的下游目标及源码依据，支持分页和快照校验；候选关系不是已确认的运行时调用。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/callees.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_workspace"
-description = "Code Atlas：只读分页查看已初始化的画布快照、分析任务、符号、边、依赖包、笔记、阅读、解读、视图及配置。先用 atlas_status 获取 projectId，再用 atlas_analysis initialize 建立画布。"
+description = "Code Atlas：只读分页查看已初始化的画布快照、分析任务、符号、边、依赖包、笔记、阅读、解读、视图及配置。先用 atlas_status 获取 projectId，再用 atlas_analysis initialize 建立画布。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/workspace.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_analysis"
-description = "Code Atlas：初始化或刷新画布，分析项目、目录、文件或节点，取消或恢复任务，加载归档关系页。analyze-scope 递归目录需 directoryAnalysis=true。可能更新当前画布和本地归档。"
+description = "Code Atlas：初始化或刷新画布，分析项目、目录、文件或节点，取消或恢复任务，加载归档关系页。analyze-scope 递归目录需 directoryAnalysis=true。可能更新当前画布和本地归档。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/analysis.schema.json"
 readOnly = false
 destructive = true
 
 [[contributes.mcpTools]]
 name = "atlas_graph"
-description = "Code Atlas：当前画布的多层调用链、反向影响、最短路径、起点环路及有界源码上下文。默认沿 calls，edgeKind=* 包括全部关系。path 需 targetId。"
+description = "Code Atlas：当前画布的多层调用链、反向影响、最短路径、起点环路及有界源码上下文。默认沿 calls，edgeKind=* 包括全部关系。path 需 targetId。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/graph.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "atlas_navigation"
-description = "Code Atlas：通过画布节点请求源码定位、语言服务查询、依赖展开或切换 Atlas 窗口。语义 kind 为 definition、references 或 implementations。界面动作需要宿主窗口支持。"
+description = "Code Atlas：通过画布节点请求源码定位、语言服务查询、依赖展开或切换 Atlas 窗口。语义 kind 为 definition、references 或 implementations。界面动作需要宿主窗口支持。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/navigation.schema.json"
 readOnly = false
 destructive = true
 
 [[contributes.mcpTools]]
 name = "atlas_records"
-description = "Code Atlas：创建或更新节点笔记，迁移笔记，将 AI 解读另存为草稿，保存阅读记录或画布视图。需当前 expectedRevision。"
+description = "Code Atlas：创建或更新节点笔记，迁移笔记，将 AI 解读另存为草稿，保存阅读记录或画布视图。需当前 expectedRevision。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/records.schema.json"
 readOnly = false
 destructive = true
 
 [[contributes.mcpTools]]
 name = "atlas_project"
-description = "Code Atlas：导出项目成果到 .atlas/exports，导入 bundle 或保存分析配置。修改需 expectedRevision。配置不接受模型凭据。"
+description = "Code Atlas：导出项目成果到 .atlas/exports，导入 bundle 或保存分析配置。修改需 expectedRevision。配置不接受模型凭据。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/project.schema.json"
 readOnly = false
 destructive = true
 
 [[contributes.mcpTools]]
 name = "atlas_assistant"
-description = "Code Atlas：使用用户配置的模型发起架构总览或节点解读、检查、取消、导入结果。可能传输源码到已授权服务，仍需宿主授权。"
+description = "Code Atlas：使用用户配置的模型发起架构总览或节点解读、检查、取消、导入结果。可能传输源码到已授权服务，仍需宿主授权。需要宿主支持 MCP 单项目根隔离。"
 inputSchema = "src/mcp/schemas/assistant.schema.json"
 readOnly = false
 destructive = true

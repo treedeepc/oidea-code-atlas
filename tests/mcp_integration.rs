@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const ROOT: &str = "/atlas-mcp-fixture";
 const SOURCE: &str = "pub fn greet() { helper(); }\nfn helper() {}\nfn caller() { greet(); }\n";
 const CAPS: &[&str] = &[
+    "mcp.project-root-isolation.v1",
     "project.read",
     "project.write",
     "editor.read",
@@ -86,7 +87,11 @@ fn analyze(plugin: &mut Main, host: &MockHost) -> Value {
 
 #[test]
 fn cold_status_discovers_project_without_creating_workspace_or_ui_events() {
-    let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+    let host = MockHost::install().with_capabilities(&[
+        "project.read",
+        "events",
+        "mcp.project-root-isolation.v1",
+    ]);
     host.set_project_root(Some(ROOT));
     host.add_dir("src");
     host.add_file("src/lib.rs", SOURCE);
@@ -1049,4 +1054,28 @@ fn live_tools_bound_traversal_and_manage_directory_tasks() {
         json!({"action":"analysis-cancel","projectId":id,"taskId":task["id"]}),
     );
     assert_ne!(stopped["data"]["task"]["analysisTask"]["status"], "running");
+}
+
+#[test]
+fn legacy_host_cannot_use_project_tools_even_with_forged_arguments() {
+    let host = MockHost::install().with_capabilities(&["project.read", "project.write", "storage"]);
+    let mut plugin = activate(&host);
+    let ctx = host.invocation();
+    let status = plugin.call("atlas_status", "{}", &ctx).unwrap();
+    assert!(status.contains("MCP_PROJECT_ROOT_ISOLATION_REQUIRED"));
+    assert!(!status.contains("projectId"));
+    for tool in include_str!("../plugin.toml")
+        .split("[[contributes.mcpTools]]")
+        .skip(1)
+    {
+        let name = tool.split('"').nth(1).unwrap();
+        if name == "atlas_status" {
+            continue;
+        }
+        let result = plugin.call(name, r#"{"mcp.project-root-isolation.v1":true}"#, &ctx);
+        assert!(
+            matches!(result,Err(openidea_plugin::Error::Denied(ref msg)) if msg.contains("MCP_PROJECT_ROOT_ISOLATION_REQUIRED")),
+            "{name}"
+        );
+    }
 }
