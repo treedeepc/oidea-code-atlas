@@ -1,0 +1,75 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "projectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "atlas_status 返回的项目 ID"
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "overview-request",
+        "ai-request",
+        "ai-check-result",
+        "ai-cancel",
+        "ai-import-result",
+        "show-api-authorization-notice",
+        "open-authorization-actions"
+      ]
+    },
+    "expectedSnapshotId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "画布快照 ID，来自 atlas_workspace status。节点相关操作必填。"
+    },
+    "expectedRevision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "画布 revision，保存成果时必填"
+    },
+    "kind": {
+      "type": "string",
+      "maxLength": 4096,
+      "enum": [
+        "explain",
+        "architecture",
+        "pattern",
+        "learn",
+        "summary",
+        "flow"
+      ]
+    },
+    "nodeIds": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "string",
+        "maxLength": 2048
+      }
+    },
+    "question": {
+      "type": "string",
+      "maxLength": 8000
+    },
+    "requestId": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "resultText": {
+      "type": "string",
+      "maxLength": 1048576
+    },
+    "createdAt": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "projectId",
+    "action"
+  ]
+}

@@ -1,12 +1,14 @@
 # Release Notes
 
-## Unreleased — MCP Phase 1
+## 0.1.40 · 2026-12-15
+
+- Add seven live workspace MCP tools for paginated queries, analysis tasks, graph traversal, navigation, reading records, project data and AI requests. Keep credentials and authorization decisions in the IDE.
 
 - Extend the host MCP provider with project status, isolated disk-file analysis, direct callers and callees, plus filtered, exact and paginated symbol queries. Existing query fields and the legacy context/result-submission tools remain available.
 - Reuse the language engine through a private bounded memory graph. Source hashes, build inputs and analysis settings bind snapshots; stale pinned queries fail, unpinned queries can refresh, and status checks freshness without parsing.
 - Add `resetScope` to replace the private working set after a limit or missing/excluded input. Failed replacement preserves the old cache. MCP reads do not change the canvas, notes, running analysis tasks or persistent archives.
 - Keep project coverage explicitly incomplete, report inventory as a lower bound, retain candidate-call evidence, and count only successfully analyzed source files. Oversized optional lock context is reported without blocking a small source file.
-- Require the accompanying host MCP single-root isolation patch, using the existing WIT/SDK. Document actual stdio configuration, limits, pagination and the separate native / Wasm / external-HTTP verification scope in [MCP Phase 1](docs/mcp-phase1.md). This development entry does not publish or install a release.
+- Require the accompanying host MCP single-root isolation patch, using the existing WIT/SDK. Document actual stdio configuration, limits, pagination and the separate native / Wasm / external-HTTP verification scope in [MCP Phase 1](docs/mcp-phase1.md). See [workspace tools](docs/mcp-workspace.md) for live operations.
 
 ## 0.1.39 — One Save Action for Model and Analysis Settings
 

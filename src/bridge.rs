@@ -34,6 +34,7 @@ fn discovery_query_saturated(found: usize, configured_limit: usize) -> bool {
 }
 
 mod agent_results;
+mod mcp_workspace;
 mod ai_scope;
 mod analysis_notes;
 mod api_authorization;
@@ -2341,6 +2342,11 @@ impl AtlasBridge {
         }
         let payload: Value =
             serde_json::from_str(arguments).map_err(|error| Error::Invalid(error.to_string()))?;
+        if let Some(schema) = mcp_workspace::schema(tool) {
+            return self
+                .workspace_tool(tool, schema, payload, ctx)
+                .map_err(Error::from);
+        }
         if crate::mcp::handles(tool) {
             let project = ctx.project().ok_or_else(|| {
                 Error::Invalid("NO_PROJECT: Open a project in OpenIDEA first".into())

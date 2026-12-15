@@ -891,3 +891,162 @@ fn oversized_optional_lock_is_reported_without_blocking_small_source_analysis() 
     );
     assert_eq!(result["coverage"]["complete"], false);
 }
+
+#[test]
+fn workspace_tools_read_analyze_trace_and_commit_with_guards() {
+    let (host, mut plugin) = setup();
+    let id = call(&mut plugin, &host, "atlas_status", json!({}))["projectId"].clone();
+    assert!(id.is_string());
+    let req = |action: &str| json!({"action":action,"projectId":id});
+    assert!(error(&mut plugin, &host, "atlas_workspace", req("notes")).contains("NO_WORKSPACE"));
+    assert!(
+        error(
+            &mut plugin,
+            &host,
+            "atlas_analysis",
+            json!({"action":"initialize","projectId":"wrong"})
+        )
+        .contains("PROJECT_MISMATCH")
+    );
+    let init = call(&mut plugin, &host, "atlas_analysis", req("initialize"));
+    let catalog = call(&mut plugin, &host, "atlas_workspace", req("nodes"));
+    let file = catalog["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["pendingSource"]["path"] == "src/lib.rs")
+        .unwrap();
+    let mut analyze = req("analyze-scope");
+    analyze["nodeId"] = file["id"].clone();
+    analyze["expectedSnapshotId"] = init["snapshotId"].clone();
+    let done = call(&mut plugin, &host, "atlas_analysis", analyze);
+    let mut node_query = req("nodes");
+    node_query["limit"] = json!(100);
+    let nodes = call(&mut plugin, &host, "atlas_workspace", node_query);
+    let node = |name: &str| {
+        nodes["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == name)
+            .unwrap()["id"]
+            .clone()
+    };
+    let mut pinned = req("path");
+    pinned["expectedSnapshotId"] = done["snapshotId"].clone();
+    pinned["nodeId"] = node("caller");
+    pinned["targetId"] = node("helper");
+    let traced = call(&mut plugin, &host, "atlas_graph", pinned.clone());
+    assert_eq!(traced["data"]["path"].as_array().unwrap().len(), 2);
+    pinned["expectedSnapshotId"] = json!("stale");
+    assert!(error(&mut plugin, &host, "atlas_graph", pinned).contains("STALE_SOURCE"));
+    let mut note = json!({"projectId":id,"expectedSnapshotId":done["snapshotId"],"expectedRevision":done["revision"],"action":"save-note","nodeId":node("greet"),"title":"MCP note","body":"Review","author":"reader"});
+    assert!(error(&mut plugin, &host, "atlas_workspace", note.clone()).contains("INVALID_REQUEST"));
+    let written = call(&mut plugin, &host, "atlas_records", note.clone());
+    assert!(error(&mut plugin, &host, "atlas_records", note.clone()).contains("STALE_REVISION"));
+    assert_eq!(
+        call(&mut plugin, &host, "atlas_workspace", req("notes"))["data"]["items"][0]["title"],
+        "MCP note"
+    );
+    note["expectedRevision"] = written["revision"].clone();
+    note["action"] = json!("set-secret");
+    assert!(error(&mut plugin, &host, "atlas_records", note).contains("INVALID_REQUEST"));
+    let cfg = call(&mut plugin, &host, "atlas_workspace", req("config"));
+    assert!(cfg["data"].get("ai").is_none());
+    let export = call(&mut plugin, &host, "atlas_project", req("export"));
+    assert!(
+        export["data"]["projectPath"]
+            .as_str()
+            .unwrap()
+            .starts_with(".atlas/exports/")
+    );
+    assert!(error(&mut plugin,&host,"atlas_project",json!({"action":"save-config","config":{"ai":{}},"expectedRevision":written["revision"],"projectId":id})).contains("INVALID_REQUEST"));
+}
+
+#[test]
+fn live_tools_bound_traversal_and_manage_directory_tasks() {
+    let (host, mut plugin) = setup();
+    host.add_file(
+        "src/lib.rs",
+        "pub fn greet(){helper();}\nfn helper(){greet();}\n",
+    );
+    let id = call(&mut plugin, &host, "atlas_status", json!({}))["projectId"].clone();
+    let init = call(
+        &mut plugin,
+        &host,
+        "atlas_analysis",
+        json!({"action":"initialize","projectId":id}),
+    );
+    let mut nodes = call(
+        &mut plugin,
+        &host,
+        "atlas_workspace",
+        json!({"action":"nodes","projectId":id,"limit":1}),
+    );
+    assert_eq!(nodes["data"]["nextOffset"], 1);
+    nodes = call(
+        &mut plugin,
+        &host,
+        "atlas_workspace",
+        json!({"action":"nodes","projectId":id}),
+    );
+    let file = nodes["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["pendingSource"]["path"] == "src/lib.rs")
+        .unwrap();
+    let done = call(
+        &mut plugin,
+        &host,
+        "atlas_analysis",
+        json!({"projectId":id,"action":"analyze-current","nodeId":file["id"],"expectedSnapshotId":init["snapshotId"]}),
+    );
+    let set = call(
+        &mut plugin,
+        &host,
+        "atlas_workspace",
+        json!({"action":"nodes","projectId":id}),
+    );
+    let items = set["data"]["items"].as_array().unwrap();
+    let greet = items.iter().find(|n| n["name"] == "greet").unwrap();
+    for action in ["cycle", "impact", "context", "callers", "callees"] {
+        let result = call(
+            &mut plugin,
+            &host,
+            "atlas_graph",
+            json!({"action":action,"projectId":id,"expectedSnapshotId":done["snapshotId"],"nodeId":greet["id"]}),
+        );
+        if action == "cycle" {
+            assert_eq!(result["data"]["path"].as_array().unwrap().len(), 2)
+        } else {
+            assert!(!result["data"]["items"].as_array().unwrap().is_empty())
+        }
+    }
+    let focus = call(
+        &mut plugin,
+        &host,
+        "atlas_navigation",
+        json!({"action":"focus-node","projectId":id,"expectedSnapshotId":done["snapshotId"],"nodeId":greet["id"]}),
+    );
+    assert_eq!(focus["data"]["selectedNodeId"], greet["id"]);
+    let dir = items
+        .iter()
+        .find(|n| n["pendingSource"]["path"] == "src")
+        .unwrap();
+    let started = call(
+        &mut plugin,
+        &host,
+        "atlas_analysis",
+        json!({"action":"analyze-scope","projectId":id,"nodeId":dir["id"],"expectedSnapshotId":done["snapshotId"],"directoryAnalysis":true}),
+    );
+    let task = &started["data"]["task"]["analysisTask"];
+    assert_eq!(task["status"], "running");
+    let stopped = call(
+        &mut plugin,
+        &host,
+        "atlas_analysis",
+        json!({"action":"analysis-cancel","projectId":id,"taskId":task["id"]}),
+    );
+    assert_ne!(stopped["data"]["task"]["analysisTask"]["status"], "running");
+}

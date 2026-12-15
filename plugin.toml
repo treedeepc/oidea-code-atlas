@@ -1,7 +1,7 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.39"
+version = "0.1.40"
 description = "A source-reading workspace for Rust, JVM, Python, Go, PHP, C#, C/C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, Zig, and frontend projects, with code maps, reading guides, notes, and AI assistance."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
@@ -349,3 +349,52 @@ description = "Code Atlas：查询指定符号在当前分析快照中直接调�
 inputSchema = "src/mcp/schemas/callees.schema.json"
 readOnly = true
 destructive = false
+
+[[contributes.mcpTools]]
+name = "atlas_workspace"
+description = "Code Atlas：只读分页查看已初始化的画布快照、分析任务、符号、边、依赖包、笔记、阅读、解读、视图及配置。先用 atlas_status 获取 projectId，再用 atlas_analysis initialize 建立画布。"
+inputSchema = "src/mcp/schemas/workspace.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "atlas_analysis"
+description = "Code Atlas：初始化或刷新画布，分析项目、目录、文件或节点，取消或恢复任务，加载归档关系页。analyze-scope 递归目录需 directoryAnalysis=true。可能更新当前画布和本地归档。"
+inputSchema = "src/mcp/schemas/analysis.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "atlas_graph"
+description = "Code Atlas：当前画布的多层调用链、反向影响、最短路径、起点环路及有界源码上下文。默认沿 calls，edgeKind=* 包括全部关系。path 需 targetId。"
+inputSchema = "src/mcp/schemas/graph.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "atlas_navigation"
+description = "Code Atlas：通过画布节点请求源码定位、语言服务查询、依赖展开或切换 Atlas 窗口。语义 kind 为 definition、references 或 implementations。界面动作需要宿主窗口支持。"
+inputSchema = "src/mcp/schemas/navigation.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "atlas_records"
+description = "Code Atlas：创建或更新节点笔记，迁移笔记，将 AI 解读另存为草稿，保存阅读记录或画布视图。需当前 expectedRevision。"
+inputSchema = "src/mcp/schemas/records.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "atlas_project"
+description = "Code Atlas：导出项目成果到 .atlas/exports，导入 bundle 或保存分析配置。修改需 expectedRevision。配置不接受模型凭据。"
+inputSchema = "src/mcp/schemas/project.schema.json"
+readOnly = false
+destructive = true
+
+[[contributes.mcpTools]]
+name = "atlas_assistant"
+description = "Code Atlas：使用用户配置的模型发起架构总览或节点解读、检查、取消、导入结果。可能传输源码到已授权服务，仍需宿主授权。"
+inputSchema = "src/mcp/schemas/assistant.schema.json"
+readOnly = false
+destructive = true

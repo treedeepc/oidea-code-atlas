@@ -1,0 +1,94 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "projectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "atlas_status 返回的项目 ID"
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "save-note",
+        "migrate-note",
+        "save-analysis-note",
+        "save-reading",
+        "save-view"
+      ]
+    },
+    "expectedSnapshotId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "画布快照 ID，来自 atlas_workspace status。节点相关操作必填。"
+    },
+    "expectedRevision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "画布 revision，保存成果时必填"
+    },
+    "nodeId": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "noteId": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "title": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "body": {
+      "type": "string",
+      "maxLength": 1048576
+    },
+    "status": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "string",
+        "maxLength": 2048
+      }
+    },
+    "scope": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "author": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "createdAt": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "analysisId": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "sourceIndex": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000000
+    },
+    "record": {
+      "type": "object",
+      "description": "使用 atlas_workspace 返回的对应对象结构"
+    },
+    "view": {
+      "type": "object",
+      "description": "使用 atlas_workspace 返回的对应对象结构"
+    }
+  },
+  "required": [
+    "projectId",
+    "action"
+  ]
+}

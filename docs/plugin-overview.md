@@ -89,3 +89,7 @@ Author: TreeDeep
 Email: shushen@treedeep.cn
 
 Website: [treedeep.cn](https://treedeep.cn)
+
+## Connect through MCP
+
+Use the OpenIDEA MCP server to analyze saved files independently or work with the live canvas. Analyze directories, trace calls and impact, navigate source, save notes, export records, and request AI explanations. Obtain the project ID with atlas_status, then initialize the workspace with atlas_analysis. Confirm workspace changes and model requests in the IDE.

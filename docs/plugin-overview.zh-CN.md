@@ -89,3 +89,7 @@ AI 分析会附带来源与范围，设计判断仍需结合源码复核。
 邮箱：shushen@treedeep.cn
 
 官网：[treedeep.cn](https://treedeep.cn)
+
+## 从 MCP 连接工作区
+
+通过 OpenIDEA 的 MCP 服务器，外部客户端可以单独分析已保存的文件，也可以连接当前画布，按目录分析、追踪调用链和影响范围、定位源码、整理笔记、导出成果并发起 AI 解读。先用 atlas_status 取得项目 ID，再用 atlas_analysis 初始化工作区。更改工作区或请求模型服务时，需在 IDE 中确认。

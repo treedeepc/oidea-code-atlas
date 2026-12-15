@@ -178,7 +178,9 @@ HTML / CSS 支持用于源码导航的基础结构与引用。样式预处理语
 
 详细格式、容量和恢复行为见 [项目数据格式与恢复](docs/storage-format.md)。
 
-## 外部 MCP 源码分析
+## MCP 工作区和源码分析
+
+0.1.40 提供 14 个 MCP 工具。新增 7 个工具连接当前画布，支持目录与项目分析、图路径和影响查询、源码导航、笔记与阅读、项目成果迁移、分析设置及 AI 请求。完整参数、接入步骤和授权范围见 [MCP 工作区工具](docs/mcp-workspace.md)。
 
 第一阶段扩展 OpenIDEA 内置 MCP Server，提供 `atlas_status`、`atlas_analyze_file`、增强 `atlas_query`、`atlas_get_callers` 和 `atlas_get_callees`。外部客户端可以先发现项目 ID，再主动分析已保存的源码和查询直接调用证据；无需配置 Atlas 的 AI 模型。
 
@@ -257,7 +259,7 @@ bun tools/build-web.mjs
 bun tools/build-web.mjs --check
 openidea-plugin build .
 openidea-plugin check .
-openidea-plugin pack . --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.39.oiplugin
+openidea-plugin pack . --key "$OPENIDEA_PUBLISHER_KEY" --publisher treedeep --out dist/treedeep.atlas-0.1.40.oiplugin
 ~~~
 
 本地链接交付前端修改时，需同步递增 plugin.toml、Cargo.toml 及 Cargo.lock 中 Atlas 自身的版本，再构建和打包。OpenIDEA 0.1.59 使用插件版本生成链接页面及相对资源的地址；同版本重编译 Wasm 会保留已打开的旧页面，资源还可能命中长期缓存。版本更新让宿主切换到新的页面地址，使网页与后端协议一起更新。
