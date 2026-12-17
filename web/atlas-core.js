@@ -93,7 +93,8 @@ export const NODE_POSITION_LIMIT = 10000000;
 export const MAX_NODE_POSITIONS = 20000;
 export const PANEL_WIDTH_LIMITS = {
   navigation: { min: 220, max: 440, default: 260 },
-  inspector: { min: 300, max: 720, default: 380 }
+  // 存储边界与 Rust 一致，实际拖动上限由工作区剩余宽度决定。
+  inspector: { min: 300, max: 16384, default: 380 }
 };
 export function sanitizePanelWidths(value) {
   return Object.fromEntries(Object.entries(PANEL_WIDTH_LIMITS).map(([name, limit]) => {

@@ -803,8 +803,8 @@ describe("清晰导航与可恢复的面板宽度", () => {
     expect(sanitizePanelWidths({ navigation: 9999, inspector: -1 })).toEqual({ navigation: 440, inspector: 300 });
     expect(sanitizePanelWidths({ navigation: NaN, inspector: "500" })).toEqual({ navigation: 260, inspector: 380 });
     expect(sanitizePanelWidths({ navigation: Infinity, inspector: 520 })).toEqual({ navigation: 260, inspector: 520 });
-    const saved = viewForSave({ panelWidths: { navigation: 410, inspector: 640 } }, "map");
-    expect(restoreView(saved, null).panelWidths).toEqual({ navigation: 410, inspector: 640 });
+    const saved = viewForSave({ panelWidths: { navigation: 410, inspector: 1680 } }, "map");
+    expect(restoreView(saved, null).panelWidths).toEqual({ navigation: 410, inspector: 1680 });
     expect(restoreView(saved, makeFixture().graph).panelWidths).toEqual(saved.panelWidths);
   });
   test("响应式收敛保留地图空间但不改用户偏好，扩宽后恢复原宽度", () => {

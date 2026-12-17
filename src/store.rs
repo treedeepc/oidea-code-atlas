@@ -831,7 +831,9 @@ fn validate_workspace(data: &WorkspaceData) -> Result<(), String> {
         || !(NAVIGATION_MIN_WIDTH..=NAVIGATION_MAX_WIDTH).contains(&panels.navigation)
         || !(INSPECTOR_MIN_WIDTH..=INSPECTOR_MAX_WIDTH).contains(&panels.inspector)
     {
-        return Err("侧栏宽度无效：导航需为 220–440，详情需为 300–720 像素".into());
+        return Err(format!(
+            "侧栏宽度无效：导航需为 {NAVIGATION_MIN_WIDTH}–{NAVIGATION_MAX_WIDTH}，详情需为 {INSPECTOR_MIN_WIDTH}–{INSPECTOR_MAX_WIDTH} 像素"
+        ));
     }
     // 总量也有界，避免大量合法小记录组合后耗尽 WASM 内存或消息体。
     json(data)?;

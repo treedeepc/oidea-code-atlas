@@ -253,7 +253,10 @@
           <div class="panel-splitter" id="inspector-splitter" role="separator" aria-label="调整阅读面板宽度" aria-orientation="vertical" tabindex="0" title="拖动调整阅读面板宽度；双击恢复默认"></div>
           <span id="inspector-home" hidden aria-hidden="true"></span>
           <aside class="inspector" id="inspector" aria-label="节点阅读面板">
-            <div class="inspector-header"><div><span id="inspector-kind" class="eyebrow">源码阅读</span><h2 id="inspector-title">选一个节点，开始阅读。</h2></div><button id="inspector-pin" class="icon-button" title="固定阅读面板" aria-label="固定阅读面板" aria-pressed="false"></button></div>
+            <div class="inspector-header"><div><span id="inspector-kind" class="eyebrow">源码阅读</span><h2 id="inspector-title">选一个节点，开始阅读。</h2></div>
+              <button id="maximize-inspector" type="button" class="icon-button" title="最大化阅读栏" aria-label="最大化阅读栏" aria-pressed="false"></button>
+              <button id="inspector-pin" class="icon-button" title="固定阅读面板" aria-label="固定阅读面板" aria-pressed="false"></button>
+            </div>
             <div id="inspector-location" class="inspector-location" hidden></div>
             <div id="source-anchor-summary" class="source-anchor-summary" hidden></div>
             <details id="source-anchor-details" class="source-anchor-details" hidden>
@@ -281,7 +284,14 @@
                   <div id="note-state" class="inline-notice">选择具有源码锚点的节点后记录笔记。</div>
                   <details id="note-analysis-context" class="note-analysis-context" hidden></details>
                   <label class="field"><span>标题</span><input id="note-title" maxlength="240" placeholder="这段源码值得记住什么？"></label>
-                  <label class="field"><span>内容<span class="field-hint">纯文本 / Markdown 原文</span></span><textarea id="note-body" rows="9" placeholder="写下理解、疑问和对应证据…"></textarea></label>
+                  <div class="field">
+                    <span><label for="note-body">内容</label><span role="group" aria-label="笔记显示方式">
+                      <button type="button" class="text-button" id="note-edit" aria-pressed="true" aria-controls="note-body">编辑</button>
+                      <button type="button" class="text-button" id="note-preview" aria-pressed="false" aria-controls="note-preview-body" title="预览当前 Markdown 内容">预览</button>
+                    </span></span>
+                    <textarea id="note-body" rows="9" placeholder="写下理解、疑问和对应证据…"></textarea>
+                    <div id="note-preview-body" role="region" aria-label="笔记预览" tabindex="0" hidden></div>
+                  </div>
                   <div class="two-fields"><label class="field"><span>范围</span><select id="note-scope"><option value="library-source">源码理解</option><option value="project-usage">项目用法</option></select></label><label class="field"><span>状态</span><select id="note-status"><option value="draft">草稿</option><option value="verified">已验证</option><option value="question">待确认</option></select></label></div>
                   <label class="field"><span>标签<span class="field-hint">逗号分隔</span></span><input id="note-tags" placeholder="错误处理, 架构"></label>
                   <label class="field"><span>署名<span class="field-hint">可选</span></span><input id="note-author" maxlength="120" placeholder="作者"></label>

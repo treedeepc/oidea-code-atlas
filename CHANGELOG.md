@@ -1,5 +1,11 @@
 # Release Notes
 
+## 0.1.46 · 2026-12-17
+
+- Preview Markdown notes before saving. Expand the reading pane across the workspace or drag it past the former 720 px limit.
+- Show the latest AI request by default and group older unfinished tasks. Use the IDE status bar to continue requests waiting for network access.
+- Keep the project analysis menu visible while analysis runs. The tool window is now titled Code Atlas.
+
 ## 0.1.45 · 2026-12-17
 
 - Keep the graph in place when opening or closing the reading panel.

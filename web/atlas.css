@@ -554,6 +554,10 @@ kbd { font: 10px var(--mono); color: var(--muted); border: 1px solid var(--borde
 .related-note strong { display: block; font-size: 11px; }
 .related-note span { display: block; font-size: 11px; color: var(--muted); margin-top: 3px; }
 .note-form .field { margin: 10px 0; }
+#note-preview-body {
+  min-height: 12em; max-height: max(16em, 55vh); overflow: auto; padding: 10px;
+  border: 1px solid var(--border); border-radius: 4px; background: var(--bg);
+}
 .two-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
 .two-fields .field { margin: 4px 0 8px; }
 .form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); flex-wrap: wrap; }
@@ -753,6 +757,12 @@ dialog .field { margin: 15px 0; }
   .map-workspace.inspector-hidden .graph-viewport { height: auto; min-height: 180px; flex: 1; }
 }
 /* 这里只最大化 Atlas 内画布，不请求或伪装系统全屏；入口和退出一直在地图工具条。 */
+.app-shell.inspector-maximized > :is(.app-header, .navigation-row, .statusbar),
+.inspector-maximized :is(.map-commandbar, .map-subbar, .node-sidebar, .panel-splitter, .graph-column) { display: none !important; }
+.inspector-maximized .map-workspace { display: flex; flex-direction: row; min-height: 0; overflow: hidden; }
+.inspector-maximized .map-workspace .inspector { flex: 1; min-height: 0; border: 0; overflow: hidden; }
+.inspector-maximized .inspector-content { overflow: auto; }
+.inspector-maximized .inspector-header { padding-right: max(10px, var(--openidea-corner-inset-width, 0px)); }
 .app-shell.canvas-maximized > .app-header,
 .app-shell.canvas-maximized > .navigation-row,
 .app-shell.canvas-maximized > .statusbar,
@@ -789,6 +799,10 @@ dialog .field { margin: 15px 0; }
 #settings-form > .form-actions { flex: 0 0 auto; margin: 0; padding: 12px var(--settings-gutter) 18px; }
 .settings-permissions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
 .request-status.permission-required { color: var(--warning); }
+.request-card.awaiting-authorization { border-color: var(--warning); }
+.request-card .authorization-step { display: block; margin-top: 8px; color: var(--warning); }
+.older-ai-tasks summary { cursor: pointer; color: var(--muted); }
+.older-ai-tasks .request-card { margin-top: 8px; }
 
 .analysis-actions { display: flex; justify-content: flex-start; margin-top: 8px; }
 .note-analysis-context { margin-top: 8px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }

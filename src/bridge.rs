@@ -40,7 +40,6 @@ mod api_authorization;
 mod archive;
 mod batch_schedule;
 mod demand;
-mod search;
 mod global_ai;
 mod incremental;
 mod mcp_workspace;
@@ -48,6 +47,7 @@ mod overview;
 mod relation_batches;
 mod runtime_view;
 mod scope;
+mod search;
 mod settings;
 mod small_record;
 
@@ -958,6 +958,15 @@ impl AtlasBridge {
         }
         // 先写不可变记录，再由存储层更新 manifest；失败不把内存状态冒充为已保存。
         AtlasStore::new(&HostFiles { project }, &session.root).save_current(&mut next, revision)?;
+        if session
+            .workspace
+            .requests
+            .iter()
+            .any(|r| r.api_authorization.is_some())
+            || next.requests.iter().any(|r| r.api_authorization.is_some())
+        {
+            Self::sync_api_status(&next);
+        }
         session.workspace = next;
         Ok(())
     }
@@ -1204,6 +1213,7 @@ impl AtlasBridge {
                 if kind == "ready" {
                     session.runtime_view.activate(payload)?;
                 }
+                Self::sync_api_status(&session.workspace);
                 let mut state = self.state(session);
                 if kind == "ready" {
                     // Only a new document needs the transient handoff. Progress,

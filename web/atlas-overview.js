@@ -289,7 +289,7 @@ export function renderProjectOverview(container, options = {}) {
     const received = streamed.length;
     task.append(element("strong", "", permission ? "等待网络授权" : "正在流式生成项目架构"),
       element("p", "architecture-muted", permission ?
-        "请求尚未发送。请在 IDE 通知中选择“授权并继续”。" :
+        "请求尚未发送。点击 IDE 底部状态栏的“Atlas：授权并继续”，确认模型域名权限。" :
         received ? "已流式接收 " + received.toLocaleString("zh-CN") + " 个字符。实时输出仅供预览，完成校验后再生成架构图。" :
           "已请求模型流式输出，正在等待首段内容；已有架构图仍可查看。"));
     if (!permission) {

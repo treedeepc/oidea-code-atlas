@@ -1220,6 +1220,8 @@ async function verifyAgentResultFlow(page) {
   await page.locator("#ai-send").click();
   const second = await page.evaluate(() => structuredClone(window.__ATLAS_TEST__.state.workspace.requests.at(-1)));
   const card = id => page.locator('.request-card[data-request-id="' + id + '"]');
+  check(await card(first.id).isHidden() && await card(second.id).isVisible(), "只展示最新请求，较早的待接收任务默认折叠");
+  await page.locator("#ai-request-list details summary").click();
   check(first.id !== second.id && (await card(first.id).textContent()).includes(first.question) &&
     (await card(second.id).textContent()).includes(second.id.slice(-10)) &&
     (await card(second.id).textContent()).includes("尚未收到结果"),
@@ -1283,8 +1285,7 @@ async function verifyAgentResultFlow(page) {
     "接收原JSON并经完整state确认落盘，绑定原任务且原始HTML不执行");
   await page.locator("#refresh").click();
   await includes(page, "analysis-list", "旧Agent结果已接收");
-  check((await card(first.id).textContent()).includes("已回写") &&
-    await card(first.id).getByRole("button", { name: "接收结果", exact: true }).count() === 0,
+  check(await card(first.id).count() === 0 && await card(second.id).isVisible(),
     "已保存结果可经状态刷新恢复，完成任务不再提供重复接收入口");
   await page.evaluate(() => { window.__ATLAS_TEST__.nextResultCheck = "pending"; });
   await card(second.id).getByRole("button", { name: "检查结果", exact: true }).click();
@@ -1296,7 +1297,8 @@ async function verifyAgentResultFlow(page) {
   }, second.id);
   await card(second.id).getByRole("button", { name: "检查结果", exact: true }).click();
   await includes(page, "analysis-list", "从项目结果文件接收");
-  check((await card(second.id).textContent()).includes("已回写") &&
+  check(await page.locator("#ai-request-list .request-card").count() === 1 &&
+    (await card(second.id).textContent()).includes("已回写") &&
     await page.evaluate(id => window.__ATLAS_TEST__.messages.some(item => item.type === "ai-check-result" &&
       item.payload.requestId === id && !Object.hasOwn(item.payload, "expectedSnapshotId")), second.id),
     "检查结果使用正式项目绑定命令，成功state更新任务和解读列表");
@@ -2392,7 +2394,8 @@ async function verifyStreamingPreview(page) {
     (await card("stream-large").locator(".analysis-markdown").textContent()).length < 524288,
     "流缓冲保留前512Ki字符，长正文截断不丢JSON头或展示原始协议");
   await page.evaluate(() => window.__ATLAS_TEST__.applyTheme({ dark: true, vars: {} }));
-  await card("stream-failed").scrollIntoViewIfNeeded();
+  check(await card("stream-failed").count() === 0, "新请求替代已结束的旧请求卡片");
+  await card("stream-large").scrollIntoViewIfNeeded();
   await page.screenshot({ path: screenshots + "/stream-incomplete-dark.png", fullPage: true });
   await page.evaluate(() => {
     const memory = window.__ATLAS_TEST__;
@@ -2421,6 +2424,7 @@ async function verifyApiPermissions(page) {
   await page.locator('[data-inspector="analysis"]').click();
   const restored = page.locator('.request-card[data-request-id="fixture-restored-permission"]');
   check((await restored.textContent()).includes("等待网络授权") && (await restored.textContent()).includes("尚未发送到模型") &&
+    (await restored.textContent()).includes("api.deepseek.com") &&
     !(await restored.textContent()).includes("fixture-permission-fingerprint") &&
     await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(message =>
       ["ai-request", "open-plugin-permissions", "show-api-authorization-notice", "open-authorization-actions", "open-notification-center", "continue-api-request", "authorize-api-request"].includes(message.type))),
@@ -2442,8 +2446,8 @@ async function verifyApiPermissions(page) {
   check((await restored.locator(".authorization-help").textContent()).includes("Atlas：授权并继续 AI 解读"),
     "等待卡始终提供 IDE 动作搜索命令名，不依赖原生通知是否可见");
   check((await restored.getByRole("button").allTextContents()).join(",") === "通知中心,重新发送通知,插件权限,取消请求" &&
-    (await restored.textContent()).includes("Atlas 授权通知中点击“授权并继续”"),
-    "授权卡片以通知中心为主入口，四按钮顺序明确且不跳空的动作搜索");
+    (await restored.textContent()).includes("IDE 底部状态栏的“Atlas：授权并继续”"),
+    "授权卡片明确指向 IDE 状态栏，保留通知与插件权限入口");
   await restored.getByRole("button", { name: "通知中心", exact: true }).click();
   await includes(page, "toast-region", "已请求切换 IDE 通知中心");
   check(await page.evaluate(() => window.__ATLAS_TEST__.notificationCenterRequests === 1 &&
@@ -2566,6 +2570,42 @@ async function verifyCanvasPanel(page) {
   await page.locator('[data-inspector="notes"]').click();
   await page.locator("#related-notes .related-note").filter({ hasText: "A 的已有笔记" }).click();
   await page.locator("#note-title").fill("面板开合测试草稿");
+  const markdown = "## 草稿预览\n\n**未保存** 的 `run_loop`\n\n- 证据\n\n<img src=x onerror=alert(1)>";
+  const noteBody = page.locator("#note-body"), preview = page.locator("#note-preview-body");
+  await noteBody.fill(markdown);
+  await noteBody.evaluate(el => el.setSelectionRange(3, 7));
+  const beforePreview = await page.evaluate(() => window.__ATLAS_TEST__.messages.length);
+  await page.locator("#note-preview").click();
+  check(await noteBody.isHidden() && await preview.isVisible() &&
+    await preview.locator("h2").textContent() === "草稿预览" &&
+    await preview.locator("strong").textContent() === "未保存" &&
+    await preview.locator("code").textContent() === "run_loop" &&
+    await preview.locator("li").count() === 1 && await preview.locator("img").count() === 0,
+    "预览未保存的笔记标题、强调、代码和列表，不执行原始 HTML");
+  const initialSize = page.viewportSize();
+  await page.setViewportSize({ width: 2280, height: 1050 }); await settle();
+  const divider = page.locator("#inspector-splitter");
+  const start = await divider.boundingBox();
+  await page.mouse.move(start.x + 3, start.y + 45);
+  await page.mouse.down(); await page.mouse.move(600, start.y + 45, { steps: 5 }); await page.mouse.up();
+  await settle();
+  const wide = await page.locator("#inspector").boundingBox();
+  check(wide.width > 1600 && (await page.locator("#graph-viewport").boundingBox()).width >= 319,
+    "宽屏阅读栏可拖到窗口左侧约四分之一处，保留关系图空间");
+  const maximizeReading = page.locator("#maximize-inspector");
+  await maximizeReading.click(); await settle();
+  check((await page.locator("#inspector").boundingBox()).width > 2250 && await preview.isVisible() &&
+    await divider.isHidden() && await page.locator("#graph-viewport").isHidden(), "最大化阅读栏保留草稿预览并占满工作区");
+  await page.keyboard.press("Escape"); await settle();
+  check(Math.abs((await page.locator("#inspector").boundingBox()).width - wide.width) < 1 && await preview.isVisible(),
+    "Esc 还原阅读栏宽度和预览状态");
+  await divider.dblclick();
+  await page.setViewportSize(initialSize); await settle();
+  await page.locator("#note-edit").click();
+  check(await noteBody.inputValue() === markdown && await preview.isHidden() &&
+    await noteBody.evaluate(el => el.selectionStart === 3 && el.selectionEnd === 7) &&
+    await page.evaluate(start => !window.__ATLAS_TEST__.messages.slice(start).some(m => m.type === "save-note"), beforePreview),
+    "返回编辑保留笔记原文和选区，预览不会保存修订");
   await page.locator("#note-body").fill("最大化、固定、空白关闭不能丢失这段未保存正文。");
   const savedNotes = await page.evaluate(() => JSON.stringify(window.__ATLAS_TEST__.state.workspace.notes));
   await page.locator("#inspector-splitter").focus(); await page.keyboard.press("ArrowLeft"); await settle();
@@ -4429,7 +4469,8 @@ try {
   await page.locator("#navigation-splitter").focus(); await page.keyboard.press("Home");
   await page.locator("#inspector-splitter").focus(); await page.keyboard.press("End");
   check(Number(await page.locator("#navigation-splitter").getAttribute("aria-valuenow")) === 220 &&
-    Number(await page.locator("#inspector-splitter").getAttribute("aria-valuenow")) <= 720,
+    await page.locator("#inspector-splitter").getAttribute("aria-valuenow") ===
+      await page.locator("#inspector-splitter").getAttribute("aria-valuemax"),
     "键盘Home/End调整宽度且不突破约定上下限");
   await page.locator("#restore-view").click();
   check(Number(await page.locator("#navigation-splitter").getAttribute("aria-valuenow")) === preferredWidths.navigation &&

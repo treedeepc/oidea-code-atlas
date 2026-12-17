@@ -9,6 +9,28 @@ const MAX_PICK_REQUESTS: usize = 5000;
 const PERMISSIONS_COMMAND: &str = "open-plugin-permissions";
 
 impl AtlasBridge {
+    pub(super) fn sync_api_status(workspace: &WorkspaceData) {
+        const ID: &str = "atlas-network-authorization";
+        // Only a native click may resume a request. The command rechecks project,
+        // source and configuration and asks the user to choose if several are pending.
+        if workspace
+            .requests
+            .iter()
+            .any(|r| r.status == "pending" && r.api_authorization.is_some())
+        {
+            let _ = host::set_window_status_item(
+                ID,
+                &openidea_plugin::StatusItem {
+                    text: "Atlas：授权并继续".into(),
+                    tooltip: Some("AI 解读尚未发送。点击后由 IDE 确认模型域名的网络权限。".into()),
+                    command: Some(AUTHORIZE_COMMAND.into()),
+                },
+            );
+        } else {
+            let _ = host::remove_window_status_item(ID);
+        }
+    }
+
     /// 原生通知仅携带请求 ID；动作搜索入口不接受参数，在本项目内选择待授权请求。
     pub fn command_with_argument(
         &mut self,
@@ -60,7 +82,7 @@ impl AtlasBridge {
         });
         match result {
             Ok(Some(value)) => Ok(Some(if value["delivery"] == "permission-required" {
-                "本次解读仍在等待网络授权。请在 Atlas 的“插件权限”中检查 net:ask，再到 IDE 通知中心点击 Atlas 通知的“授权并继续”。".into()
+                "本次解读仍在等待网络授权。请在 Atlas 的“插件权限”中检查 net:ask，再点击 IDE 底部状态栏的“Atlas：授权并继续”。".into()
             } else {
                 "AI 解读已开始。".into()
             })),

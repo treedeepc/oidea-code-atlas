@@ -3181,6 +3181,11 @@ fn api_authorization_denial_stays_pending_then_cancel_blocks_late_actions() {
     assert_eq!(cancelled["request"]["status"], "cancelled");
     assert!(cancelled["request"].get("apiAuthorization").is_none());
     assert!(
+        !host
+            .status_items()
+            .contains_key("atlas-network-authorization")
+    );
+    assert!(
         cancelled["request"]["error"]
             .as_str()
             .unwrap()
@@ -3580,6 +3585,12 @@ fn api_authorization_visible_native_action_resumes_one_once_and_is_published() {
     assert_eq!(hidden["hidden"].as_bool(), Some(true));
 
     let (host, mut plugin, _, request) = api_pending_fixture();
+    assert_eq!(
+        host.status_items()["atlas-network-authorization"]
+            .command
+            .as_deref(),
+        Some("authorize-api-request")
+    );
     assert!(
         plugin
             .run_command(
@@ -3595,6 +3606,11 @@ fn api_authorization_visible_native_action_resumes_one_once_and_is_published() {
         .run_command("authorize-api-request", &host.invocation(), None)
         .unwrap();
     assert_eq!(host.requests().len(), 1);
+    assert!(
+        !host
+            .status_items()
+            .contains_key("atlas-network-authorization")
+    );
     let state = success(&mut plugin, &host, "ready", json!({}));
     assert_eq!(
         request_from_state(&state, &request["id"])["status"],

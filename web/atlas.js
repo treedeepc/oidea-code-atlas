@@ -44,7 +44,7 @@ const ui = {
   viewDirty: false, settingsDirty: false, settingsEditVersion: 0, settingsFeedback: null, analysisSettingsDirty: false, analysisSettingsEditVersion: 0, globalModelUpdate: null, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
   bannerNotice: null, dismissedBanners: new Set(), bannerRequests: new Map(),
   sourceNavigationRequest: null, sourceNavigationRetry: null,
-  graphSelection: new Set(), suppressGraphMenuUntil: 0, hideExternalEdges: false
+  graphSelection: new Set(), suppressGraphMenuUntil: 0, hideExternalEdges: false, inspectorMaximized: false
 };
 const sourceComments = installSourceCommentTooltip({
   container: $("graph-nodes"), tooltip: $("source-comment-tooltip"), readNode: id => graphIndex.nodes.get(id),
@@ -871,14 +871,14 @@ async function receive(raw) {
       if (data.analysis) mergeAnalysis(data.analysis);
       if (data.overview) state.overview = data.overview;
       toast(data.delivery === "permission-required" ?
-        "等待网络授权。请在通知中心找到 Atlas 通知并点击“授权并继续”。" : "项目架构图生成请求已提交。");
+        "等待网络授权。请点击 IDE 底部状态栏的“Atlas：授权并继续”。" : "项目架构图生成请求已提交。");
       break;
     case "ai-request":
       ui.aiFeedback = null;
       if (entry?.payload.question) ui.submittedQuestion = entry.payload.question;
       if (data.request) mergeRequest(data.request);
       if (data.analysis) mergeAnalysis(data.analysis);
-      toast(data.delivery === "permission-required" ? "等待网络授权，尚未发送模型请求。请打开通知中心，在 Atlas 通知中点击“授权并继续”。" :
+      toast(data.delivery === "permission-required" ? "等待网络授权，尚未发送模型请求。请点击 IDE 底部状态栏的“Atlas：授权并继续”。" :
         data.delivery === "host-prefill" ? "已将代码和问题带入 IDE Agent，请在 IDE 中确认后发送。分析结果回写后会显示在 Atlas。" :
           "AI 请求已提交，结果会绑定本次源码快照。");
       renderAnalysis();
@@ -1047,6 +1047,7 @@ function acceptState(data, entry) {
     ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "overview";
     readFiltersFromView();
     ui.inspectorOpen = ui.inspectorPinned || Boolean(view.selectedNode); ui.canvasMaximized = false;
+    ui.inspectorMaximized = false;
     ui.detail = null; ui.focusHistory = []; ui.fileFocusCommands.clear(); ui.activeNoteId = null;
     ui.reading = null; ui.viewDirty = transient?.viewDirty ?? false; ui.sourceError = "";
     if (transient?.ui) {
@@ -1288,6 +1289,14 @@ function updateMapChrome() {
   const maximized = ui.canvasMaximized && ui.tab === "map";
   document.querySelector(".app-shell").classList.toggle("canvas-maximized", maximized);
   const inspectorVisible = !maximized && (ui.inspectorPinned || ui.inspectorOpen);
+  if (!inspectorVisible || ui.tab !== "map") ui.inspectorMaximized = false;
+  document.querySelector(".app-shell").classList.toggle("inspector-maximized", ui.inspectorMaximized);
+  const expand = $("maximize-inspector");
+  expand.hidden = maximized;
+  expand.title = ui.inspectorMaximized ? "还原阅读栏 · Esc" : "最大化阅读栏";
+  expand.setAttribute("aria-label", expand.title);
+  expand.setAttribute("aria-pressed", String(ui.inspectorMaximized));
+  expand.replaceChildren(icon(ui.inspectorMaximized ? "minimize" : "maximize"));
   document.querySelector(".map-workspace").classList.toggle("inspector-hidden", !inspectorVisible);
   const popupVisible = maximized && ui.nodeDetailOpen && $("node-detail-dialog").open;
   $("inspector").hidden = !inspectorVisible && !popupVisible;
@@ -1358,6 +1367,15 @@ function closeNodeDetailDialog(restoreFocus = false) {
     sourceComments.focusWithoutPreview(edgeHit || ui.graphNodes.get(view.selectedNode) || $("graph-viewport"));
   }
 }
+function setInspectorMaximized(maximized) {
+  if (ui.inspectorMaximized === maximized) return;
+  sourceComments.hide();
+  ui.cancelGraphDrag?.(); ui.cancelPanelResize?.();
+  ui.inspectorMaximized = maximized;
+  updateMapChrome();
+  applyPanelWidths();
+  $("maximize-inspector").focus({ preventScroll: true });
+}
 function setCanvasMaximized(maximized) {
   if (ui.canvasMaximized === maximized) return;
   sourceComments.hide();
@@ -1426,8 +1444,7 @@ function renderStatus() {
   $("refresh").querySelector("span").textContent = isBusy("refresh") ? "更新中…" : "更新目录";
   $("empty-analyze").disabled = !connected || busy;
   $("analyze-project").disabled = !connected || !currentProject(state) || busy;
-  $("analyze-project").hidden = state.analysisTask?.status === "running";
-  if ($("analyze-project").disabled || $("analyze-project").hidden) closeProjectAnalysisMenu();
+  if ($("analyze-project").disabled) closeProjectAnalysisMenu();
   $("analysis-resume").disabled = !connected || busy || !canResumeFullScan();
   $("analysis-resume-hint").textContent = canResumeFullScan() ?
     `从 ${state.analysisResume.completed} / ${state.analysisResume.total} 个文件继续` : "没有可继续的断点";
@@ -2745,6 +2762,28 @@ function readNoteForm() {
   $("note-dirty").classList.add("dirty");
   renderStatus();
 }
+let notePreview = null;
+function setNotePreview(show) {
+  const body = $("note-body"), preview = $("note-preview-body");
+  const key = draftKey();
+  show = show && !body.disabled;
+  $("note-edit").disabled = $("note-preview").disabled = body.disabled;
+  $("note-edit").setAttribute("aria-pressed", String(!show));
+  $("note-preview").setAttribute("aria-pressed", String(show));
+  if (show && (notePreview?.key !== key || notePreview.text !== body.value)) {
+    notePreview = { key, text: body.value, scroll: body.scrollTop };
+    preview.replaceChildren(body.value.trim() ? renderMarkdownPreview(body.value,
+      { openLink: url => send("open-external-link", { url }) }) : element("p", "help-text", "还没有可预览的内容。"));
+    preview.scrollTop = 0;
+  }
+  body.hidden = show;
+  preview.hidden = !show;
+  if (!show && notePreview) {
+    if (notePreview.key === key) body.scrollTop = notePreview.scroll;
+    notePreview = null;
+    preview.replaceChildren();
+  }
+}
 function renderNotes() {
   const node = selectedNode();
   const related = state.workspace.notes.filter(note => relatedNote(note, node));
@@ -2761,6 +2800,7 @@ function renderNotes() {
   $("new-note").disabled = !node?.source;
   $("note-title").value = draft?.title || "";
   $("note-body").value = draft?.body || "";
+  setNotePreview(notePreview?.key === draftKey());
   $("note-scope").value = draft?.scope || "library-source";
   const fromAnalysis = Boolean(draft?.analysisOrigin && !draft.noteId);
   $("note-scope").disabled = !draft || Boolean(draft.noteId) || fromAnalysis;
@@ -3069,8 +3109,13 @@ function renderAnalysis() {
     config.mode === "disabled" ? "AI 已关闭（所有项目通用）。" : "将所选代码和问题带入新任务，请在 IDE 中确认后发送。" + (config.providerId ? " 当前 Agent：" + config.providerId : " 请先在设置中选择 Agent。");
   renderAiFeedback();
   const ownRequests = state.workspace.requests.filter(request => request.projectId === currentProject(state) && request.kind !== "project-architecture");
-  const requests = (node ? recordsForAiNode(ownRequests, node) : ownRequests).slice().reverse().slice(0, 8);
-  $("ai-request-list").replaceChildren(...requests.map(request => {
+  const history = node ? recordsForAiNode(ownRequests, node) : ownRequests;
+  const list = $("ai-request-list");
+  const older = element("details", "older-ai-tasks");
+  older.dataset.scope = JSON.stringify([currentProject(state), node?.id]);
+  older.open = list.querySelector("details[open]")?.dataset.scope === older.dataset.scope;
+  const pending = history.slice(0, -1).filter(request => ACTIVE_REQUESTS.has(request.status)).reverse();
+  const cards = [...history.slice(-1), ...pending].map(request => {
     const item = element("section", "request-card"), header = element("div", "request-card-header");
     const needsAuthorization = awaitingApiAuthorization(request);
     item.dataset.requestId = request.id;
@@ -3095,13 +3140,17 @@ function renderAnalysis() {
       else if (request.hostAgent?.mcpAvailable === false) item.append(element("p", "", "此任务通过当前项目的结果文件回传，也可手动接收 JSON。"));
     }
     if (needsAuthorization) {
-      item.append(element("p", "", "尚未发送到模型。打开通知中心，在 Atlas 授权通知中点击“授权并继续”。未找到通知时，可重新发送通知。"));
-      // 原生通知入口是主流程；手动动作搜索只作为通知不可用时的备用指引。
-      const alternative = element("p", "authorization-help", "备用：在 IDE 动作搜索运行 ");
+      item.classList.add("awaiting-authorization");
+      let domain = "模型服务";
+      try { domain = new URL(config.endpoint).hostname || domain; } catch { /* 旧配置可能没有有效地址。 */ }
+      header.after(element("strong", "authorization-step", "点击 IDE 底部状态栏的“Atlas：授权并继续”"),
+        element("p", "", "尚未发送到模型。请在 IDE 中确认对 " + domain + " 的访问权限，无需重新提交解读。"),
+        element("p", "", "如果没有弹出授权提示，请在“插件权限”中检查按域名询问网络访问（net:ask）。"));
+      const alternative = element("p", "authorization-help", "未看到状态栏入口？可在 IDE 动作搜索运行 ");
       alternative.append(element("strong", "", "Atlas：授权并继续 AI 解读"), document.createTextNode("。"));
       item.append(alternative);
     }
-    if (request.error) item.append(element("p", "", request.error));
+    if (request.error && !needsAuthorization) item.append(element("p", "", request.error));
     const stream = ui.requestStreams.get(request.id);
     const partial = parseStreamingAnalysis(stream);
     const incomplete = ["cancelled", "failed"].includes(request.status);
@@ -3132,7 +3181,11 @@ function renderAnalysis() {
       () => send("ai-cancel", { requestId: request.id }, { awaitingApiAuthorization: needsAuthorization })));
     if (actions.childElementCount) item.append(actions);
     return item;
-  }));
+  });
+  if (pending.length) {
+    older.append(element("summary", "", "其他未完成请求（" + pending.length + "）"), ...cards.slice(1));
+  }
+  list.replaceChildren(...cards.slice(0, 1), ...(pending.length ? [older] : []));
   const analyses = recordsForAiNode(state.workspace.analyses.filter(analysis => analysis.kind !== "project-architecture"), node).slice().reverse();
   $("analysis-count").textContent = analyses.length;
   $("analysis-list").replaceChildren(...analyses.slice(0, 25).map(analysis => {
@@ -3659,6 +3712,7 @@ function setupEvents() {
   $("reset-map").addEventListener("click", resetMap);
   $("format-map").addEventListener("click", formatMap);
   $("maximize-map").addEventListener("click", () => setCanvasMaximized(!ui.canvasMaximized));
+  $("maximize-inspector").addEventListener("click", () => setInspectorMaximized(!ui.inspectorMaximized));
   $("inspector-pin").addEventListener("click", () => {
     ui.inspectorPinned = !ui.inspectorPinned;
     // 取消固定不立即关掉正在阅读的内容，等下一次真正的空白点击。
@@ -3693,6 +3747,11 @@ function setupEvents() {
   });
   $("ai-send").addEventListener("click", () => requestAi());
   $("new-note").addEventListener("click", () => chooseNote(null));
+  $("note-preview").addEventListener("click", () => setNotePreview(true));
+  $("note-edit").addEventListener("click", () => {
+    setNotePreview(false);
+    $("note-body").focus({ preventScroll: true });
+  });
   $("note-form").addEventListener("input", readNoteForm);
   $("note-form").addEventListener("change", readNoteForm);
   $("save-note").addEventListener("click", saveNote);
@@ -3716,12 +3775,15 @@ function setupEvents() {
   setupPanelResizing();
   $("clear-edge-selection").addEventListener("click", () => selectEdge(null));
   document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && ui.inspectorMaximized && !event.defaultPrevented && !document.querySelector("dialog[open]")) {
+      event.preventDefault(); setInspectorMaximized(false); return;
+    }
     if (event.key === "Escape" && ui.canvasMaximized && !event.defaultPrevented && !document.querySelector("dialog[open]")) {
       event.preventDefault(); setCanvasMaximized(false); return;
     }
     const editing = event.target.matches("input,textarea,select,[contenteditable]");
     if (event.key === "/" && !editing && !document.querySelector("dialog[open]")) {
-      event.preventDefault(); setCanvasMaximized(false); setTab("map"); $("node-search").focus();
+      event.preventDefault(); setInspectorMaximized(false); setCanvasMaximized(false); setTab("map"); $("node-search").focus();
     }
     const dialogs = $$("dialog[open]");
     const detailOnly = dialogs.length === 1 && dialogs[0] === $("node-detail-dialog");

@@ -178,7 +178,7 @@ fn transport_error(error: Error, origin: &str) -> Error {
     match error {
         Error::Denied(capability) if capability == format!("net:{origin}") => {
             Error::Failed(format!(
-                "AI_NETWORK_PERMISSION: 尚未允许 Atlas 连接 {origin}。请在插件权限中检查按域名询问网络访问（net:ask），再到 IDE 通知中心的 Atlas 通知中点击“授权并继续”。"
+                "AI_NETWORK_PERMISSION: 尚未允许 Atlas 连接 {origin}。请点击 IDE 底部状态栏的“Atlas：授权并继续”。若没有弹出提示，请检查插件权限中的按域名询问网络访问（net:ask）。"
             ))
         }
         other => other,

@@ -156,6 +156,9 @@ export async function verifyAnalysisLifecycle(page, check) {
     memory.analysisEmit(memory.analysisData(memory.taskARequest, "task-a", "running", 32));
   });
   await page.clock.fastForward(46000);
+  check(await page.locator("#analyze-project").isVisible() && await page.locator("#analyze-project").isDisabled() &&
+    await page.locator("#analyze-project svg").isVisible() && await page.locator("#analysis-project-menu").isHidden(),
+    "分析中保留分析全项目按钮和箭头，禁用操作并关闭菜单");
   check(await page.locator("#refresh").isDisabled() && await page.locator("#analysis-cancel").isVisible() &&
     await page.locator("#analysis-status-dot").isHidden() &&
     await page.locator("#analysis-cancel").getAttribute("aria-label") === "停止当前分析" &&

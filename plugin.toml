@@ -1,7 +1,7 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.45"
+version = "0.1.46"
 description = "A source-reading workspace for Rust, JVM, Python, Go, PHP, C#, C/C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, Zig, and frontend projects, with code maps, reading guides, notes, and AI assistance."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
@@ -289,7 +289,7 @@ category = "Atlas"
 
 [[contributes.views]]
 id = "atlas"
-title = "Atlas"
+title = "Code Atlas"
 # 工具窗口与 IDE 其它工具栏使用一致的中性色，随主题继承颜色。
 icon = "web/toolwindow-icon.svg"
 location = "right"

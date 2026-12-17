@@ -15,7 +15,7 @@ pub const MAX_NODE_COORDINATE: f64 = 10_000_000.0;
 pub const NAVIGATION_MIN_WIDTH: f64 = 220.0;
 pub const NAVIGATION_MAX_WIDTH: f64 = 440.0;
 pub const INSPECTOR_MIN_WIDTH: f64 = 300.0;
-pub const INSPECTOR_MAX_WIDTH: f64 = 720.0;
+pub const INSPECTOR_MAX_WIDTH: f64 = 16384.0;
 
 pub fn stable_id(prefix: &str, value: &str) -> String {
     format!("{prefix}-{:x}", Sha256::digest(value.as_bytes()))
