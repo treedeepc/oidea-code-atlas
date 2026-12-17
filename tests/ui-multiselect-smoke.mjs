@@ -41,6 +41,21 @@ export async function verifyMultiSelect(page, check, screenshots) {
   const controlClick = async (id, modifier = "Control") => box(id).click({ modifiers: [modifier] });
   await box("multi-a").waitFor();
   const readsBefore = await page.evaluate(() => window.__ATLAS_TEST__.messages.length);
+  const children = page.locator("#node-context-children");
+  await controlClick("multi-b");
+  await box("root").click({ button: "right" });
+  await children.click();
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b", "multi-c"]),
+    "右键选中直接子节点，保留已选子节点，不加入父节点或孙节点");
+  await box("multi-a").click({ button: "right" });
+  await children.click();
+  check((await chosen()).length === 4 && await node("multi-child").getAttribute("aria-pressed") === "true",
+    "继续选择另一层子节点，保留原有多选");
+  await box("multi-child").click({ button: "right" });
+  await page.waitForTimeout(360); // 等待上次菜单操作的双击穿透保护结束。
+  check(await children.isDisabled(), "叶节点禁用选中子节点");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
   await controlClick("multi-a"); await controlClick("multi-b");
   check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b"]) &&
     await node("multi-a").getAttribute("aria-pressed") === "true" &&

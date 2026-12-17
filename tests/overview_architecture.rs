@@ -142,7 +142,9 @@ fn mock_result(host: &MockHost, change: impl Fn(&mut Value) + 'static) {
         }));
         let request_body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(request_body["stream"], true, "架构图必须主动请求流式响应");
+        assert!(request_body["messages"][0]["content"].as_str().unwrap().contains("architecture"));
         let context = request_context(request.body.as_deref().unwrap());
+        assert_eq!(context["sources"][0]["citation"], "S1");
         assert_eq!(context["kind"], "project-architecture");
         let sources: Vec<_> = context["sources"]
             .as_array()
@@ -1053,4 +1055,95 @@ fn overview_invalid_architecture_cannot_replace_the_previous_cache() {
         assert_eq!(cache(&state), &saved, "{case}");
         assert_eq!(state["workspace"]["analyses"].as_array().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn overview_layout_order_is_optional_and_unknown_aliases_cannot_replace_cache() {
+    let (host, mut plugin, _) = completed_overview();
+    for (order, first) in [
+        (json!(["foundation", "entry"]), "foundation"),
+        (json!(["bogus", "bogus"]), "entry"),
+    ] {
+        mock_result(&host, move |result| {
+            result["architecture"]["readingOrder"] = order.clone();
+        });
+        let pending = start(&mut plugin, &host);
+        let state = finish(&mut plugin, &host, &pending["request"]["id"]);
+        assert_eq!(
+            request(&state, &pending["request"]["id"])["status"],
+            "completed"
+        );
+        let overview = &cache(&state)["overview"];
+        assert_eq!(overview["diagram"]["modules"][0]["id"], first);
+        assert!(
+            overview["diagram"]["modules"][0]["sourceIds"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("source-")
+        );
+    }
+    mock_result(&host, |result| {
+        result["architecture"]["modules"][0]["sourceIds"] = json!(["S99"]);
+    });
+    let pending = start(&mut plugin, &host);
+    let state = finish(&mut plugin, &host, &pending["request"]["id"]);
+    assert_eq!(
+        request(&state, &pending["request"]["id"])["status"],
+        "failed"
+    );
+    assert_eq!(
+        cache(&state)["overview"]["diagram"]["modules"][0]["id"],
+        "entry"
+    );
+}
+
+#[test]
+fn overview_after_native_directory_analysis_samples_outside_the_priority_scope() {
+    let (host, mut plugin, initial) = setup();
+    host.add_dir("src/orders");
+    host.add_file("src/orders/mod.rs", "pub fn submit() {}\n");
+    add_mock_secret(&host);
+    mock_success(&host);
+    configure(&mut plugin, &host, &initial, "host-agent");
+    host.select_paths(&["/overview-project/src/orders"]);
+    plugin
+        .run_command("analyze-current", &host.invocation(), None)
+        .unwrap();
+    let running = success(&mut plugin, &host, "ready", json!({}));
+    let timer = openidea_plugin_treedeep_atlas::model::stable_id(
+        "atlas-batch",
+        running["analysisTask"]["id"].as_str().unwrap(),
+    );
+    let busy = send(&mut plugin, &host, "overview-request", json!({}));
+    assert_eq!(busy["error"]["code"], "ANALYSIS_BUSY");
+    assert!(host.requests().is_empty());
+    plugin.handle_events(&[host.fire_timer(&timer).unwrap()], &host.invocation());
+    let scoped = success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(scoped["analysisTask"]["status"], "completed");
+    assert_eq!(scoped["analysisMode"], "scope");
+    let paths = scoped["graph"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["kind"] == "file")
+        .filter_map(|node| node["source"]["path"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["src/orders/mod.rs"]);
+    let started = start(&mut plugin, &host);
+    let anchors = started["request"]["anchors"].as_array().unwrap();
+    assert!(anchors.iter().any(|a| a["path"] == "src/lib.rs"));
+    assert!(anchors.iter().any(|a| a["path"] == "src/orders/mod.rs"));
+    assert!(started["request"]["overviewBinding"]["coverage"]["priorityScope"].is_null());
+    let state = finish(&mut plugin, &host, &started["request"]["id"]);
+    assert_eq!(
+        request(&state, &started["request"]["id"])["status"],
+        "completed"
+    );
+    assert_eq!(state["analysisTask"]["id"], scoped["analysisTask"]["id"]);
+    assert_eq!(state["workspace"]["view"], scoped["workspace"]["view"]);
+    assert_eq!(
+        state["graph"]["snapshotId"],
+        cache(&state)["overview"]["graphSnapshotId"]
+    );
+    assert_eq!(host.requests().len(), 1);
 }

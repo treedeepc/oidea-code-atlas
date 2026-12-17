@@ -1,6 +1,6 @@
 [package]
 name = "openidea-plugin-treedeep-atlas"
-version = "0.1.40"
+version = "0.1.44"
 edition = "2024"
 publish = false
 
@@ -15,6 +15,7 @@ openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.60"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+regex = "1"
 syn = { version = "2", features = ["full", "visit", "extra-traits"] }
 quote = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }

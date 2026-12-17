@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { makeSearchFixture, verifySearch } from "./ui-search-smoke.mjs";
 import { makeFixture } from "./ui-fixture.js";
 import { makeAnalysisBudgetFixture, verifyAnalysisBudgets } from "./ui-budget-smoke.mjs";
 import { makeReadingGuideFixture, verifyReadingGuide } from "./ui-reading-guide-smoke.mjs";
@@ -25,7 +26,7 @@ import { makeAiScopeFixture, verifyAiScope } from "./ui-ai-scope-smoke.mjs";
 const { chromium } = await import(process.env.ATLAS_PLAYWRIGHT_MODULE || "playwright");
 const root = process.env.ATLAS_UI_ASSET_ROOT ? process.env.ATLAS_UI_ASSET_ROOT.replace(/\/?$/, "/") :
   fileURLToPath(new URL("../web/", import.meta.url));
-const allowed = new Set(["index.html", "atlas.html", "atlas.js", "atlas-core.js", "atlas-languages.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-reading.js", "atlas-reading-guide.js", "atlas-reading.css", "atlas-budgets.js", "atlas-analysis-state.js", "atlas-archive-pages.js", "atlas-runtime-view.js", "atlas-settings.js", "atlas-ai-scope.js", "atlas-budgets.css", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
+const allowed = new Set(["index.html", "atlas.html", "atlas.js", "atlas-core.js", "atlas-languages.js", "atlas-transport.js", "atlas-markdown.js", "atlas-overview.js", "atlas-comments.js", "atlas-explore.js", "atlas-tools.js", "atlas-search.js", "atlas-search-ui.js", "atlas-trace.js", "atlas-tour.js", "atlas-reading.js", "atlas-reading-guide.js", "atlas-reading.css", "atlas-budgets.js", "atlas-analysis-state.js", "atlas-archive-pages.js", "atlas-runtime-view.js", "atlas-settings.js", "atlas-ai-scope.js", "atlas-budgets.css", "atlas-overview.css", "vendor/marked.esm.js", "atlas.css", "icon.svg"]);
 const server = createServer(async (request, response) => {
   const name = new URL(request.url, "http://127.0.0.1").pathname.slice(1) || process.env.ATLAS_UI_ENTRY || "index.html";
   if (!allowed.has(name)) { response.writeHead(404); response.end("Not found"); return; }
@@ -39,7 +40,7 @@ const server = createServer(async (request, response) => {
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const origin = "http://127.0.0.1:" + server.address().port + "/";
-const browser = await chromium.launch({ headless: true, ...(process.env.ATLAS_BROWSER_EXECUTABLE ?
+const browser = await chromium.launch({ headless: true, ...(process.env.ATLAS_UI_ONLY === "search" ? {ignoreDefaultArgs:["--hide-scrollbars"]} : {}), ...(process.env.ATLAS_BROWSER_EXECUTABLE ?
   { executablePath: process.env.ATLAS_BROWSER_EXECUTABLE } : {}) });
 const errors = [], screenshots = process.env.ATLAS_UI_SCREENSHOTS || "/tmp/atlas-ui-qa";
 await mkdir(screenshots, { recursive: true });
@@ -125,8 +126,8 @@ async function verifyNavigationIcons(page) {
     return { hiddenScrollbar: style.scrollbarWidth === "none", scrollable: ["auto", "scroll"].includes(style.overflowY),
       webkitHidden: getComputedStyle(node, "::-webkit-scrollbar").display === "none" };
   });
-  check(scrollState.hiddenScrollbar && scrollState.scrollable && scrollState.webkitHidden,
-    "源码导航隐藏滚动条，但仍保持滚轮与触控板滚动能力");
+  check(!scrollState.hiddenScrollbar && scrollState.scrollable && !scrollState.webkitHidden,
+    "源码导航显示滚动条，并保持滚轮与触控板滚动能力");
   for (const [id, kind] of [["lib", "target"], ["nav-source-file", "file"], ["index", "module"], ["build", "function"]]) {
     const row = page.locator('.node-item[data-node-id="' + id + '"]');
     await row.waitFor();
@@ -1722,6 +1723,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       await root.locator("[data-overview-cache]").getAttribute("data-overview-cache") === cachedId,
       "取消刷新保留已存架构图，不自动创建下一任务");
   } else {
+    check((await page.locator("#tour-architecture").textContent()).includes("收集参数并发起索引构建"), "项目导读复用当前快照的架构职责");
     check(await root.locator("[data-architecture-module]").count() === 3 &&
       await countRequests() === 0 && await action("generate").textContent() === "刷新架构图" &&
       await action("configure").count() === 0 && await action("configure-empty").count() === 0,
@@ -1781,7 +1783,8 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
     memory.state.analysisMode = "on-demand"; memory.state.status = "catalog";
     memory.state.graph.snapshotId = "directory-only-unverified"; memory.pushState();
   });
-  check((await root.locator("[data-overview-stale]").textContent()).includes("当前仅载入目录，尚未核对源码") &&
+  check(await page.locator("#tour-architecture").isHidden() &&
+    (await root.locator("[data-overview-stale]").textContent()).includes("当前仅载入目录，尚未核对源码") &&
     await action("source").isDisabled() &&
     (await action("source").getAttribute("title")).includes("尚未加载匹配的源码版本") &&
     await countRequests() === catalogRequestCount,
@@ -1820,6 +1823,7 @@ async function verifyProjectOverview(page, cachedOnly = false, configOnly = fals
       const memory = window.__ATLAS_TEST__;
       memory.state.workspace.config.ai.mode = "disabled"; memory.state.overview.configReady = false;
       memory.state.overview.configurationMessage = "本项目 AI 已关闭，请明确启用后生成。"; memory.pushState();
+      window.dispatchEvent(new Event("focus")); // 与宿主一致，重新读取全局模型状态。
     });
     await action("configure").click();
     check(await page.locator("#config-mode").inputValue() === "disabled" &&
@@ -2018,6 +2022,7 @@ function makeOverviewFixture(withCache = false) {
   if (withCache) {
     fixture.workspace.config.ai.endpoint = "https://fixture.invalid/v1/responses";
     fixture.workspace.config.ai.model = "fixture-overview-model";
+    fixture.capabilities.apiSecretSet = true;
     fixture.overview.configReady = true;
     fixture.overview.configurationMessage = "";
     const sources = ["build", "write", "model"].map(id => fixture.graph.nodes.find(node => node.id === id));
@@ -3851,7 +3856,7 @@ try {
           }
           return;
         }
-        const sourceBound = new Set(["select-node", "open-source", "semantic", "expand-dependency", "save-note", "migrate-note", "save-reading", "save-view", "ai-request", "overview-request"]);
+        const sourceBound = new Set(["select-node", "search-source", "open-source", "semantic", "expand-dependency", "save-note", "migrate-note", "save-reading", "save-view", "ai-request", "overview-request"]);
         if (!["ready", "get-ai-config", "save-ai-config"].includes(message.type) && payload.projectId !== memory.state.workspace.config.projectId ||
           sourceBound.has(message.type) && payload.expectedSnapshotId !== memory.state.graph.snapshotId) {
           queueMicrotask(() => emit({ requestId: message.requestId, type: message.type, ok: false,
@@ -3880,11 +3885,17 @@ try {
           case "refresh":
             if (memory.state.status === "stale") memory.state.status = "partial";
             stateResponse(message); break;
+          case "search-source":
+            respond(message,{ read:payload.ids.length, skipped:0, hits:payload.ids.includes("file1") ?
+              [{id:"file1",line:87,snippet:"fn only_deep() {}"}] : [] });
+            break;
           case "select-node": {
             const node = memory.state.graph.nodes.find(n => n.id === payload.nodeId);
             const data = { node, source: { text: node?.source?.excerpt || "", path: node?.source?.path || "",
               range: node?.source?.range, available: Boolean(node?.source), historical: false },
               notes: memory.state.workspace.notes, analyses: memory.state.workspace.analyses };
+            if (node?.id === "file1" && node.source?.path === "backend/src/modules/agent/application/access.rs")
+              data.source.text = "\n".repeat(86)+"fn only_deep() {}";
             if (memory.stalePreviewNext) {
               memory.stalePreviewNext = false; memory.state.status = "stale"; memory.pushState();
               data.source.available = false; data.source.historical = true;
@@ -4057,9 +4068,10 @@ try {
     process.env.ATLAS_UI_ONLY === "ai-scope" ? makeAiScopeFixture() :
     process.env.ATLAS_UI_ONLY === "demand-catalog" ? makeDemandCatalogFixture() :
     ["analysis-lifecycle", "no-graph-recovery", "directory-task", "banner-notices", "archive-status"].includes(process.env.ATLAS_UI_ONLY) ? makeAnalysisLifecycleFixture() :
+    process.env.ATLAS_UI_ONLY === "search" ? makeSearchFixture() :
     process.env.ATLAS_UI_ONLY === "analysis-budgets" ? makeAnalysisBudgetFixture() :
-    process.env.ATLAS_UI_ONLY === "reading-guide" ? makeReadingGuideFixture() :
-    process.env.ATLAS_UI_ONLY === "source-comments" ? makeSourceCommentsFixture() :
+    ["reading-guide", "project-tour", "explore", "reading-history"].includes(process.env.ATLAS_UI_ONLY) ? makeReadingGuideFixture() :
+    ["source-comments","label-fit"].includes(process.env.ATLAS_UI_ONLY) ? makeSourceCommentsFixture() :
     process.env.ATLAS_UI_ONLY === "nav-icons" ? makeNavigationIconsFixture() :
     ["node-context", "canvas-detail"].includes(process.env.ATLAS_UI_ONLY) ? makeNodeContextFixture() :
     process.env.ATLAS_UI_ONLY === "api-permissions" ? makeApiPermissionFixture() :
@@ -4105,6 +4117,38 @@ try {
     await verifyGraphLegendOverlay(page);
   } else if (process.env.ATLAS_UI_ONLY === "canvas-detail") {
     await verifyCanvasNodeDetail(page);
+  } else if (process.env.ATLAS_UI_ONLY === "label-fit") {
+    page.setDefaultTimeout(4500);
+    const card = page.locator('.graph-node[data-node-id="alpha-auth"]');
+    const comment = card.locator(".node-comment");
+    const fits = () => card.evaluate(group => {
+      const line = group.querySelector(".node-comment"), box = group.querySelector(".node-box");
+      return line.textContent.endsWith("…") && line.getComputedTextLength() > 0 &&
+        line.getComputedTextLength() <= box.width.baseVal.value - 28 &&
+        group.getAttribute("aria-label").includes("支持明确的错误恢复和审计");
+    });
+    check(await fits(),"初次显示时长注释省略，完整内容可读取");
+    await page.selectOption("#search-layout","tree");
+    await page.locator("#directory-map").waitFor();
+    await page.selectOption("#search-layout","graph");
+    await comment.waitFor();
+    check(await fits(),"目录聚合切回关系图，无需点击就按卡片宽度省略注释");
+    const before = await comment.textContent();
+    await card.screenshot({path:screenshots+"/atlas-label-before-click.png"});
+    await card.locator(".node-box").click();
+    check(await comment.textContent()===before,"点击节点前后省略一致");
+    await page.selectOption("#explore-mode","impact");
+    await page.locator("#explore-close").click();
+    check(await fits(),"关闭阅读工具后首次绘制无需点击");
+    await page.evaluate(()=>{ document.querySelector(".map-workspace").style.display="none"; });
+    await page.selectOption("#node-density","compact");
+    await page.selectOption("#node-density","original");
+    await page.evaluate(()=>{ document.querySelector(".map-workspace").style.display=""; });
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    check(await fits(),"工作区由隐藏转为可见后重新测量");
+    await page.evaluate(()=>window.__ATLAS_TEST__.applyTheme({dark:true,vars:{"--openidea-font-ui":"monospace"}}));
+    check(await fits(),"宿主切换字体后省略宽度仍然正确");
+    await card.screenshot({path:screenshots+"/atlas-label-fit.png"});
   } else if (process.env.ATLAS_UI_ONLY === "source-comments") {
     await verifySourceComments(page);
   } else if (process.env.ATLAS_UI_ONLY === "module-expansion") {
@@ -4125,6 +4169,159 @@ try {
     await verifyAnalysisLifecycle(page, check);
   } else if (process.env.ATLAS_UI_ONLY === "analysis-budgets") {
     await verifyAnalysisBudgets(page, { check, includes, screenshots });
+  } else if (process.env.ATLAS_UI_ONLY === "search") {
+    await verifySearch(page,check,screenshots);
+  } else if (process.env.ATLAS_UI_ONLY === "reading-history") {
+    page.setDefaultTimeout(4500);
+    const id = key => page.locator("#" + key), tab = key => page.locator('[data-tab="' + key + '"]');
+    const entry = page.locator('.graph-node[data-node-id="guide-entry"]');
+    const title = () => id("inspector-title").textContent();
+    const contextHandled = locator => locator.evaluate(el =>
+      !el.dispatchEvent(new MouseEvent("contextmenu", { bubbles:true, cancelable:true, button:2, clientX:80, clientY:70 })));
+    const initial = await page.evaluate(() => [location.href,history.length]);
+    check(await contextHandled(tab("map")) && await id("reading-prev").isDisabled() &&
+      await id("reading-next").isDisabled(), "标签栏右键拦截 WebView 菜单，没有阅读历史时禁用返回与前进");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Alt+ArrowLeft");
+    check(await id("reading-menu").isHidden() && await id("map-panel").isVisible(), "历史起点后退保留当前画面");
+    await entry.dispatchEvent("click", { detail:0 });
+    check(await title() === "handle_order", "点击节点新增阅读历史");
+    await tab("map").click({button:"right"});
+    await id("reading-prev").click();
+    check(await title() === "create_order" && await id("reading-menu").isHidden(), "右键返回显示上一个节点的源码");
+    await page.keyboard.press("Alt+ArrowRight");
+    check(await title() === "handle_order", "Alt+右键前进到下一节点");
+    await tab("records").click();
+    await tab("overview").click();
+    await page.keyboard.press("Alt+ArrowLeft");
+    check(await id("records-panel").isVisible(), "跨页签返回阅读记录");
+    const sideClick = button => page.evaluate(button => ["mousedown","mouseup","auxclick"].every(type =>
+      !document.body.dispatchEvent(new MouseEvent(type, { button, bubbles:true, cancelable:true }))), button);
+    check(await sideClick(3) && await id("map-panel").isVisible() && await title() === "handle_order",
+      "鼠标后退侧键只执行一次并保留源码节点");
+    check(await sideClick(4) && await id("records-panel").isVisible(), "鼠标前进侧键恢复页签");
+    await tab("map").click();
+    check(await id("history-next").isDisabled(), "新阅读分支清除前进历史");
+    check(await contextHandled(entry) && await id("node-context-menu").isVisible() && await id("reading-menu").isHidden(),
+      "节点保留专用右键菜单");
+    await page.keyboard.press("Escape");
+    check(!await contextHandled(id("node-search")), "输入框保留原生编辑菜单");
+    const after = await page.evaluate(() => [location.href,history.length]);
+    check(initial.join() === after.join(), "阅读历史不会导航 WebView 或增加浏览器历史");
+    for (const width of [1360, 840, 480]) {
+      await page.setViewportSize({width,height:900});
+      await id("explore-mode").selectOption("batch");
+      const fits = await page.evaluate(() => {
+        const canvas = document.createElement("canvas").getContext("2d");
+        return [...document.querySelectorAll(".map-subbar-actions select,#reset-map,#focus-back")].every(el => {
+          const box = el.getBoundingClientRect(), style = getComputedStyle(el);
+          if (box.left < 0 || box.right > innerWidth || !box.width) return false;
+          if (el.tagName !== "SELECT") return true;
+          canvas.font = style.font;
+          const available = el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+          return parseFloat(style.paddingRight) >= 30 &&
+            [...el.options].every(option => canvas.measureText(option.text).width <= available + 1);
+        });
+      });
+      check(fits, width + "px 宽度下所有下拉选项与箭头互不遮挡，返回与重置视角可见");
+      await id("explore-mode").selectOption("trace");
+      await page.locator(".map-subbar").screenshot({path:screenshots+"/reading-toolbar-"+width+".png"});
+    }
+  } else if (process.env.ATLAS_UI_ONLY === "explore") {
+    page.setDefaultTimeout(4500);
+    const id = key => page.locator("#" + key), mode = name => id("explore-mode").selectOption(name);
+    const graphNode = name => page.locator('.graph-node[data-node-id="guide-' + name + '"]');
+    const board = id("explore-board");
+    await page.evaluate(() => {
+      const m = window.__ATLAS_TEST__;
+      m.state.workspace.config.ai.mode = "host-agent"; m.state.workspace.config.ai.providerId = "mock";
+      m.state.graph.nodes.find(n=>n.id==="guide-service").source.excerpt = "fn create_order(input: Order) { let data = input; save(data); }";
+      m.pushState(); window.dispatchEvent(new Event("focus"));
+    });
+    await mode("focus");
+    check(await page.locator(".graph-node.reading-dim").count() > 0, "专注阅读淡化无关节点");
+    await id("focus-hide").check();
+    check(await page.locator(".graph-node").count() === 4, "专注模式仅保留一层静态关系");
+    await mode("impact");
+    check((await board.textContent()).includes("handle_order"), "修改影响定位调用者");
+    await board.locator('[data-explore-node="guide-entry"]').click();
+    await id("history-prev").click();
+    check(await id("inspector-title").textContent() === "create_order", "历史后退恢复源码");
+    await id("history-next").click();
+    check(await id("inspector-title").textContent() === "handle_order", "历史前进恢复源码");
+    await mode("flow"); await board.locator("button").first().click();
+    check(await board.locator(".flow-main").count() === 4 && await board.locator(".flow-branches").count() > 0,
+      "独立流程画布展示主干与真实旁支");
+    await board.locator('[data-explore-node="guide-service"]').click();
+    await board.locator(".flow-branches summary").first().click();
+    await page.screenshot({path:screenshots+"/reading-flow.png"});
+    await mode("trace"); await id("trace-field").fill("input"); await id("trace-field").press("Enter");
+    check((await board.textContent()).includes("input → data"), "追踪局部赋值");
+    await mode("ask"); await id("project-question").fill("订单保存在哪里"); await id("project-question").press("Enter");
+    check((await board.textContent()).includes("repository.rs"), "中文业务问题找到匹配源码");
+    await id("explore-close").click();
+    await id("node-density").selectOption("auto"); await id("zoom-fit").click();
+    await board.waitFor({state:"visible"});
+    check((await board.textContent()).includes("语义缩放"), "缩小后按层次聚合");
+    await id("node-density").selectOption("original");
+    await graphNode("entry").dispatchEvent("click",{ctrlKey:true,detail:0});
+    await mode("groups"); await id("group-name").fill("订单业务"); await id("group-add").click();
+    await id("group-list").getByText("折叠").click();
+    check(await page.locator(".folded-member").count() === 1, "彩色分组折叠");
+    await id("save-view").click();
+    check(await page.evaluate(()=>window.__ATLAS_TEST__.state.workspace.view.filters.some(s=>s.startsWith("atlas-groups-v1:"))), "分组写入项目视图");
+    await id("group-list").getByText("解散").click();
+    await id("restore-view").click(); await mode("groups");
+    check(await page.locator(".folded-member").count() === 1, "恢复视图还原分组和折叠状态");
+    await id("group-list").getByText("展开").click(); await id("group-list").getByText(/订单业务/).click();
+    await mode("batch");
+    check((await id("batch-count").textContent()).includes("2 个"), "整组选择进入批量解读");
+    await id("batch-submit").click();
+    await page.waitForFunction(()=>window.__ATLAS_TEST__.state.workspace.requests.some(r=>r.question.startsWith("[Atlas 节点职责")));
+    await page.evaluate(()=>{
+      const m=window.__ATLAS_TEST__, r=m.state.workspace.requests.at(-1);
+      r.status="completed"; r.resultId="batch-demo";
+      m.state.workspace.analyses.push({id:r.resultId,requestId:r.id,kind:r.kind,title:"订单流程",graphSnapshotId:r.graphSnapshotId,
+        status:"saved",anchors:r.anchors,markdown:"@1 提交订单\n@2 接收请求\n@atlas flow 2,1",createdAt:r.createdAt});
+      m.pushState();
+    });
+    await page.waitForFunction(()=>document.getElementById("batch-count").textContent.includes("已缓存 2"));
+    check(await id("batch-submit").isDisabled() && await page.locator(".ai-flow .explore-card").count() === 2,
+      "解读缓存命中且模型指定的阅读卡片可见");
+    await page.locator(".ai-flow").scrollIntoViewIfNeeded();
+    await page.screenshot({path:screenshots+"/reading-ai.png"});
+  } else if (process.env.ATLAS_UI_ONLY === "project-tour") {
+    await page.locator('[data-tab="overview"]').click();
+    const entry = page.locator('#tour-starts [data-node-id="guide-entry"]');
+    check(await entry.isVisible() && await page.locator("#tour-modules button").count() > 0, "导读提供真实模块和源码入口");
+    check((await page.locator("#tour-intro").textContent()).includes("订单"), "导读给出标注推测的项目主题");
+    await page.locator('[data-overview-action="local"]').click();
+    check((await page.locator(".architecture-local").textContent()).includes("repository.rs"), "无模型时可按源码证据查看本地跨文件依赖");
+    await page.screenshot({ path: screenshots + "/project-tour.png" });
+    const initialViewport = page.viewportSize();
+    await page.setViewportSize({ width: 480, height: 780 });
+    check(await page.locator(".project-tour").evaluate(node => node.scrollWidth <= node.clientWidth + 1),
+      "窄窗口导读自动换列");
+    await page.setViewportSize(initialViewport);
+    await entry.click();
+    const route = page.locator("#business-routes button").first();
+    check((await route.textContent()).includes("sqlx"), "订单入口的主分支追踪到外部调用");
+    await route.click();
+    check(await page.locator("#reading-path .path-step").count() === 4, "入口、服务、存储和外部调用按实际边串联");
+    await page.locator("#flow-next").click();
+    check((await page.locator("#guide-step-role").textContent()).includes("create_order") &&
+      (await page.locator("#guide-step-evidence").textContent()).includes("repository::save"), "逐步阅读展示签名和相邻证据");
+    check(await page.locator("#node-density").inputValue() === "semantic" &&
+      parseInt(await page.locator("#zoom-label").textContent(), 10) >= 85, "业务分支使用可读缩放并显示职责");
+    await page.screenshot({ path: screenshots + "/business-route.png" });
+    const service = page.locator('.graph-node[data-node-id="guide-service"]');
+    for (const mode of ["semantic", "detail", "compact", "original"]) {
+      await page.locator("#node-density").selectOption(mode);
+      check(await service.locator(".node-role").count() === Number(["semantic", "detail"].includes(mode)) &&
+        await service.getAttribute("aria-pressed") === "true", "切换节点信息保留选区 · " + mode);
+      if (mode === "detail") check((await service.locator("title").textContent()).includes("pub fn create_order"), "详细模式显示完整函数签名");
+    }
+    check(await page.evaluate(() => !window.__ATLAS_TEST__.messages.some(m => ["ai-request", "overview-request", "analyze-project"].includes(m.type))), "导读与流程不隐式请求模型或全项目分析");
   } else if (process.env.ATLAS_UI_ONLY === "reading-guide") {
     await verifyReadingGuide(page, check);
   } else if (process.env.ATLAS_UI_ONLY === "markdown") {

@@ -2,6 +2,7 @@
  * 项目架构总览：只读取后端已验证的数据，用 DOM/SVG 自绘，模型不能提供可执行标记。
  * 页面负责发送消息、配置与版本核验；本模块不访问网络、编辑器或项目文件。
  */
+import { architectureAdvice } from "./atlas-explore.js";
 import { renderMarkdownPreview } from "./atlas-markdown.js";
 import { routeGraphEdge } from "./atlas-core.js";
 
@@ -239,6 +240,8 @@ export function renderProjectOverview(container, options = {}) {
   const permission = request?.status === "pending" && Boolean(request.apiAuthorization);
   const staleReasons = list(meta.staleReasons);
   const sourceStale = staleReasons.includes("source") || Boolean(cache && cache.graphSnapshotId !== state.graph?.snapshotId);
+  options.onTourModules?.(usable && !sourceStale && !staleReasons.length && record.status === "saved"
+    ? cache.diagram.modules : []);
   const configured = meta.configReady === true;
   const busy = Boolean(options.busy || pending);
   let local = memory.get(container);
@@ -328,6 +331,7 @@ export function renderProjectOverview(container, options = {}) {
         history.dataset.overviewFailureHistorical = "";
         copy.append(element("br"), history);
       }
+      if (failed) copy.append(element("br"), element("span", "architecture-muted", architectureAdvice(text(request.error))));
       message.append(copy);
       const dismiss = action("dismiss-failure", "×", () => {
         local.dismissedFailures.add(failureKey);
@@ -353,8 +357,20 @@ export function renderProjectOverview(container, options = {}) {
     empty.dataset.overviewEmpty = "";
     empty.append(element("h3", "", cache ? "架构缓存无法显示" : "从项目结构开始理解代码"),
       element("p", "", cache ? "已保留原记录，请刷新架构图重新生成可验证的结构。" :
-        "Agent 将按职责组织模块，说明主要依赖，并为每个结论附上源码依据。"));
+        "Atlas 模型将按职责组织模块，说明主要依赖，并为每个结论附上源码依据。"));
     if (!configured) empty.append(action("configure-empty", "配置模型", options.onConfigure, !options.connected));
+    if (options.onLocalDiagram) {
+      const localView = element("section", "architecture-local");
+      localView.hidden = true;
+      const toggle = action("local", "查看本地依赖", () => {
+        localView.hidden = !localView.hidden;
+        toggle.textContent = localView.hidden ? "查看本地依赖" : "收起本地依赖";
+        toggle.setAttribute("aria-expanded", String(!localView.hidden));
+        if (!localView.hidden) options.onLocalDiagram(localView);
+      });
+      toggle.setAttribute("aria-expanded","false");
+      empty.append(toggle,localView);
+    }
     container.append(empty);
     restoreFocus();
     return;

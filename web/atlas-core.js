@@ -351,7 +351,7 @@ export function currentProject(state) {
 }
 export function snapshot(state) { return text(state?.graph?.snapshotId); }
 export const SOURCE_BOUND_REQUESTS = new Set([
-  "select-node", "open-source", "semantic", "expand-dependency", "save-note",
+  "select-node", "search-source", "open-source", "semantic", "expand-dependency", "save-note",
   "migrate-note", "save-reading", "save-view", "ai-request", "overview-request", "analyze-scope", "analyze-current", "archive-file-page"
 ]);
 export const GLOBAL_SETTINGS_REQUESTS = new Set(["get-ai-config", "save-ai-config"]);
@@ -795,7 +795,7 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   };
   for (const id of scopeIds) {
     const node = index.nodes.get(id);
-    if (node && matchesQuery(node, query) && kindMatches(node, kind)) {
+    if (node && (options.search ? options.search.match(node) : matchesQuery(node, query)) && kindMatches(node, kind)) {
       matched.add(id);
       if (query || kind !== "all") for (const parent of localLineage(id)) context.add(parent);
     }
@@ -803,19 +803,22 @@ function visibleFileRelations(graph, view, options, index, centerId) {
   const keptContext = new Set();
   for (const id of [...pinned, ...path]) if (scopeIds.has(id))
     for (const parent of localLineage(id)) keptContext.add(parent);
-  const nodes = [...index.nodes.values()].filter(node => {
+  let nodes = [...index.nodes.values()].filter(node => {
     if (!scopeIds.has(node.id) || blocked(node.id)) return false;
     // 旧视图的路径和固定项只能在本次关联范围内生效，不能重新拉入无关文件。
     const forced = node.id === centerId || pinned.has(node.id) || path.has(node.id) || keptContext.has(node.id);
     if (!forced && (query || kind !== "all") && !matched.has(node.id) && !context.has(node.id)) return false;
-    if (!forced && !query && kind === "all" && localLineage(node.id).some(parent => !expanded.has(parent))) return false;
+    if (!options.unfold && !forced && !query && kind === "all" && localLineage(node.id).some(parent => !expanded.has(parent))) return false;
     return true;
   });
+  if (options.search) nodes = options.search.refine(nodes, graph, index, options,
+    id => scopeIds.has(id) && !blocked(id));
   const endpoints = new Set(relationEdges.flatMap(edge => [edge.from, edge.to]));
   const priority = node => node.id === centerId ? 0 : node.id === view.selectedNode ? 1 :
     path.has(node.id) ? 2 : pinned.has(node.id) ? 3 :
       (boundaryRoots.has(node.id) || centerScopeIds.has(node.id) && node.kind === "file") ? 4 : endpoints.has(node.id) ? 5 : 6;
-  const displayed = hierarchySlice(nodes, index, priority, options.limit || GRAPH_LIMIT);
+  const displayed = options.search ? options.search.slice(nodes, view.selectedNode, options.limit || GRAPH_LIMIT) :
+    hierarchySlice(nodes, index, priority, options.limit || GRAPH_LIMIT);
   const structure = array(graph?.edges).filter(edge => edge.kind === "contains" &&
     scopeIds.has(edge.from) && scopeIds.has(edge.to) && accepts(edge));
   const edges = visibleEdges(graph, displayed, view, options, index,
@@ -896,19 +899,19 @@ export function visibleGraph(graph, view, options = {}) {
     for (const parent of focused && boundary >= 0 ? lineage.slice(0, boundary + 1) : lineage) keptContext.add(parent);
   }
   for (const node of index.nodes.values()) {
-    if (matchesQuery(node, query) && kindMatches(node, kind)) {
+    if ((options.search ? options.search.match(node) : matchesQuery(node, query)) && kindMatches(node, kind)) {
       matched.add(node.id);
       if (query || kind !== "all") for (const id of ancestors(node.id, index)) searchContext.add(id);
     }
   }
-  const nodes = [];
+  let nodes = [];
   for (const node of index.nodes.values()) {
     const lineage = ancestors(node.id, index);
     if (hidden.has(node.id) || lineage.some(id => hidden.has(id))) continue;
     const forced = pinned.has(node.id) || path.has(node.id) || keptContext.has(node.id);
     if (!forced && scope && !scope.has(node.id)) continue;
     if (!forced && (query || kind !== "all") && !matched.has(node.id) && !searchContext.has(node.id)) continue;
-    if (!forced && !query && kind === "all") {
+    if (!options.unfold && !forced && !query && kind === "all") {
       // 按祖先逐层折叠；聚焦节点可独立显示，不受聚焦范围外的折叠状态阻断。
       const boundary = lineage.indexOf(focused);
       const localLineage = focused ? (boundary >= 0 ? lineage.slice(0, boundary + 1) :
@@ -917,9 +920,12 @@ export function visibleGraph(graph, view, options = {}) {
     }
     nodes.push(node);
   }
+  if (options.search) nodes = options.search.refine(nodes, graph, index, options,
+    id => (!scope || scope.has(id)) && !hidden.has(id) && !ancestors(id,index).some(parent=>hidden.has(parent)));
   // 达到画布预算时优先保留当前选择、阅读路径和固定节点，避免关键证据突然消失。
   const priority = n => (n.id === focused ? 0 : n.id === view.selectedNode ? 1 : path.has(n.id) ? 2 : pinned.has(n.id) ? 3 : 4);
-  const displayed = hierarchySlice(nodes, index, priority, options.limit || GRAPH_LIMIT);
+  const displayed = options.search ? options.search.slice(nodes, view.selectedNode, options.limit || GRAPH_LIMIT) :
+    hierarchySlice(nodes, index, priority, options.limit || GRAPH_LIMIT);
   const edges = visibleEdges(graph, displayed, view, options, index, { projectRelations: true });
   const expandableChildren = new Map([...index.children].map(([id, children]) => [id, children.filter(child =>
     (!scope || scope.has(child)) && !hidden.has(child) && !ancestors(child, index).some(parent => hidden.has(parent)))]));
@@ -1034,20 +1040,20 @@ export function sourceCommentPreview(node) {
   return { text: content, summary };
 }
 function nodeCardHeight(node) { return (node.kind === "file" ? 84 : 66) + (sourceCommentPreview(node).summary ? 18 : 0); }
-function placeNodeRows(list, columns, startX, top, positions, width, stepX) {
+function placeNodeRows(list, columns, startX, top, positions, width, stepX, heightFor = nodeCardHeight) {
   let y = top;
   for (let offset = 0; offset < list.length; offset += columns) {
     const row = list.slice(offset, offset + columns);
     row.forEach((node, column) => positions.set(node.id, {
-      x: startX + column * stepX, y, width, height: nodeCardHeight(node)
+      x: startX + column * stepX, y, width, height: heightFor(node)
     }));
     // 文件目录和源码注释按需增加行；同行取最高卡片，后续节点与连线使用真实高度。
-    y += Math.max(...row.map(nodeCardHeight)) + 36;
+    y += Math.max(...row.map(heightFor)) + 36;
   }
   return y;
 }
 export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
-  if (options.fileScope) return layoutFileRelations(nodes, graph, nodePositions, options.fileScope);
+  if (options.fileScope) return layoutFileRelations(nodes, graph, nodePositions, options.fileScope, options.heightFor);
   const index = indexGraph(graph, { semantic: options.hierarchy === "semantic" }), positions = new Map(), groups = [];
   const width = 220, stepX = 252;
   const sorted = list => list.slice().sort((a, b) =>
@@ -1084,7 +1090,7 @@ export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
     for (const layer of layers) {
       const count = Math.min(maxColumns, layer.length);
       const startX = (canvasWidth - (count * stepX - (stepX - width))) / 2;
-      y = placeNodeRows(layer, count, startX, y, positions, width, stepX) + 22;
+      y = placeNodeRows(layer, count, startX, y, positions, width, stepX, options.heightFor) + 22;
     }
     return y - 22;
   };
@@ -1104,7 +1110,7 @@ export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
     if (collapsed.length) {
       const count = columnsFor(collapsed.length);
       const startX = (canvasWidth - (count * stepX - (stepX - width))) / 2;
-      cursorY = placeNodeRows(collapsed, count, startX, cursorY, positions, width, stepX);
+      cursorY = placeNodeRows(collapsed, count, startX, cursorY, positions, width, stepX, options.heightFor);
     }
     cursorY += 14;
     groups.push({ kind: "external", label: "外部依赖 · " + packages.length + " 个包 · 按需展开",
@@ -1115,7 +1121,7 @@ export function layoutGraph(nodes, graph, nodePositions = {}, options = {}) {
 }
 
 /** 文件阅读按关系方向排布；分区只是阅读辅助，图中仍使用原始节点和边。 */
-function layoutFileRelations(nodes, graph, nodePositions, scope) {
+function layoutFileRelations(nodes, graph, nodePositions, scope, heightFor) {
   const index = indexGraph(graph, { semantic: scope.hierarchy === "semantic" }), positions = new Map(), groups = [];
   const width = 220, stepX = 252;
   const visible = new Map(nodes.map(node => [node.id, node]));
@@ -1137,7 +1143,7 @@ function layoutFileRelations(nodes, graph, nodePositions, scope) {
   const place = (list, top) => {
     const count = Math.min(columns, columnsFor(list.length));
     const startX = (canvasWidth - (Math.min(count, list.length) * stepX - (stepX - width))) / 2;
-    return placeNodeRows(list, count, startX, top, positions, width, stepX);
+    return placeNodeRows(list, count, startX, top, positions, width, stepX, heightFor);
   };
   for (const part of partitions) {
     if (!part.nodes.length) continue;

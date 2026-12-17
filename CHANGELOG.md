@@ -1,5 +1,27 @@
 # Release Notes
 
+## 0.1.44 · 2026-12-17
+
+- Fit long labels and source comments before showing the graph after directory or reading views. Recheck widths when the graph becomes visible or fonts finish loading.
+
+## 0.1.43 · 2026-12-17
+
+- Browse matching directories, files and symbols by physical path. Inspect cross-directory links and open a graph scoped to the current branch.
+- Filter by field, matching mode and context. See ranked matches, highlighted evidence and loaded coverage. Search verified project files in batches and jump to the first matching line.
+- Restore a draggable navigation scrollbar, progressive loading and scroll position during preview.
+
+## 0.1.42 · 2026-12-17
+
+- Keep Back and Forward inside Atlas across tabs and nodes. Use the context menu, Alt plus an arrow key, or mouse side buttons.
+- Reserve space for both dropdown arrows and keep the map controls accessible when the toolbar wraps.
+- Fix OVERVIEW_SOURCE_COVERAGE after directory analysis. Sample project entry points before generating the diagram and retain the saved view, task history and previous architecture cache.
+
+## 0.1.41 · 2026-12-17
+
+- Explore project entry points, node responsibilities and business flows with source references.
+- Add focus filters, semantic zoom, reading history, colored groups, impact analysis, project questions and static data-flow hints.
+- Support batch explanations and model-guided layouts. Align architecture prompts and verify short citation IDs against the original request before updating cached diagrams.
+
 ## 0.1.40 · 2026-12-15
 
 - The host must declare mcp.project-root-isolation.v1 at activation. Without it, atlas_status reports isolation unavailable and all other MCP calls are denied. The canvas and menus remain available.

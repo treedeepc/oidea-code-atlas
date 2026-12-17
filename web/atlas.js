@@ -2,11 +2,12 @@ import {
   NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, fullAnalysisCompletion, snapshot,
   normalizeWorkspace, normalizeGraph, applyGraphDelta, indexGraph, initialExpanded, ancestors, boundPayload, recordsForSource, analysisIsCurrent, analysisFamily, describeGraphRelation, analysisScopeRoot,
-  visibleGraph, layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
+  layoutGraph, graphNodeContext, sourceCommentPreview, routeGraphEdge, nodeInAnalysisScope, anchorKey, sameAnchor, sameNoteSource, sameSourceFamily, wheelIntent,
   positionLayout, graphPoint, translatedNodePositions, nodesInSelectionRect, canOpenSource, edgeVisibleByDefault, navigationSections, sanitizePanelWidths, fittedPanelWidths, PANEL_WIDTH_LIMITS,
   relatedNote, matchingBinding, latestRevision, noteBody, anchorSummary, anchorDetails, sourceLines, relationLegendType,
   viewForSave, restoreView, collectAnchors, validateBundle, validateAiResultText, RequestGate
 } from "./atlas-core.js";
+import { projectTour, responsibility } from "./atlas-tour.js";
 import { projectLanguages } from "./atlas-languages.js";
 import { createRuntimeView, matchingRuntimeView } from "./atlas-runtime-view.js";
 import { canExplainNode, scopeMatchesNode, recordsForAiNode, aiRecordIsCurrent, scopeCoverageText } from "./atlas-ai-scope.js";
@@ -17,6 +18,9 @@ import { ChunkAssembler, encodeTransport } from "./atlas-transport.js";
 import { renderMarkdownPreview, parseStreamingAnalysis } from "./atlas-markdown.js";
 import { renderProjectOverview } from "./atlas-overview.js";
 import { installSourceCommentTooltip } from "./atlas-comments.js";
+import { fileDependencies, readingLayout, summaryQuestion } from "./atlas-explore.js";
+import { createSearchUI } from "./atlas-search-ui.js";
+import { createExplorer } from "./atlas-tools.js";
 import { createReadingGuide } from "./atlas-reading-guide.js";
 import { fillAnalysisBudgetFields, readAnalysisBudgetFields, validateAnalysisBudgetFields,
   installAnalysisBudgetUI, analysisBudgetNotice, analysisArchiveBudget } from "./atlas-budgets.js";
@@ -154,6 +158,19 @@ function samePreviewSource(before, after) {
     before.unsaved === after.unsaved && Boolean(before.package?.id) && before.package.id === after.package?.id &&
     JSON.stringify(before.range) === JSON.stringify(after.range);
 }
+const searchUI = createSearchUI({
+  context: () => ({state,view,ui,index:graphIndex}),
+  refresh: () => { markViewDirty(); renderMap(); fitGraph(); },
+  preview: id => { ui.inspector="source"; selectNode(id); if (ui.canvasMaximized) openNodeDetailDialog(); }, send, icon
+});
+const explorer = createExplorer({
+  setTab,
+  context: () => ({ state, ui, view, index:graphIndex }),
+  select: id => { ui.inspector = "source"; selectNode(id,true); },
+  redraw: renderMap, change: markViewDirty, choose: updateGraphSelection, center: centerNode,
+  explain: requestAi, notify: message => toast(message,"warning"),
+  openGuide: route => readingGuide.applyRoute(route)
+});
 const readingGuide = createReadingGuide({
   getContext: () => ({ graph: state.graph, projectId: currentProject(state), snapshotId: snapshot(state),
     selectedNodeId: view.selectedNode, path: view.path, candidates: ui.candidates, connected, aiBusy: isBusy("ai-request"),
@@ -161,7 +178,12 @@ const readingGuide = createReadingGuide({
     question: $("ai-question").value }),
   onApplyRoute: route => {
     view.path = [...route.nodeIds]; ui.flowIndex = 0; ui.inspector = "source";
-    selectNode(route.nodeIds[0], true); fitGraph();
+    if (route.kind === "business") {
+      if ($("node-density").value === "original") $("node-density").value = "semantic";
+      view.zoom = Math.max(view.zoom, .85);
+    }
+    selectNode(route.nodeIds[0], true);
+    if (route.kind !== "business") fitGraph();
   },
   onSelectStep: id => { ui.inspector = "source"; selectNode(id, true); },
   onClearRoute: () => { view.path = []; ui.flowIndex = -1; markViewDirty(); renderMap(); },
@@ -225,6 +247,8 @@ const ICON_PATHS = {
   fit: ["M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6"],
   maximize: ["M3 3h18v18H3zM8 8h8v8H8z"],
   minimize: ["M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5", "M9 5v4H5M15 5v4h4M19 15h-4v4M9 19v-4H5"],
+  folder: ["M3 5h7l2 3h9v12H3zM3 10h18"],
+  children: ["M9 3h6v5H9zM12 8v4M5 16v-4h14v4M2 16h6v5H2zM16 16h6v5h-6z"],
   back: ["m10 5-7 7 7 7M3 12h18"]
 };
 function icon(name, className = "") {
@@ -493,6 +517,9 @@ function send(type, payload = {}, meta = {}) {
         finishRequest(requestId); return;
       }
       ui.pending.delete(requestId); ui.timers.delete(requestId);
+      if (type === "search-source") {
+        gate.finish(requestId); searchUI.receive(requestId,null,"查询超时，请重试"); return;
+      }
       if (type === "runtime-view-checkpoint") {
         runtimeView.settle(entry?.payload, { message: "宿主未确认临时视图，未切换窗口。" });
         gate.finish(requestId); return;
@@ -710,6 +737,11 @@ async function receive(raw) {
       acknowledged ? null : { message: "宿主未确认临时视图。" });
     return;
   }
+  if (entry?.type === "search-source") {
+    finishRequest(message.requestId);
+    searchUI.receive(message.requestId,message.data,message.error?.message);
+    return;
+  }
   if (message.type === "global-ai-config" || ["get-ai-config", "save-ai-config"].includes(entry?.type)) {
     receiveGlobalSettings(message, entry);
     return;
@@ -914,6 +946,7 @@ function mergeAnalysis(analysis) {
   const list = state.workspace.analyses;
   const index = list.findIndex(item => item.id === analysis.id);
   if (index >= 0) list[index] = analysis; else list.push(analysis);
+  if (analysis.kind === "summary") explorer.refresh();
 }
 function receiveProgress(data) {
   if (data.saved === false) {
@@ -995,7 +1028,7 @@ function acceptState(data, entry) {
   const transient = firstRuntimeReady && (projectChanged || ui.initialProject === null || !ui.viewDirty) ?
     matchingRuntimeView(state) : null;
   if (projectChanged || ui.initialProject === null || transient) {
-    readingGuide.reset();
+    readingGuide.reset(); explorer.reset();
     transport.clear();
     analysisBudgets.reset();
     ui.initialProject = nextProject;
@@ -1217,8 +1250,9 @@ function normalizeAnalysisScope(scope) {
   if (path.includes("\\") || path.split("/").some(part => part === ".." || part === ".")) return null;
   return { kind: scope.kind, path, label: text(scope.label) || path.split("/").at(-1) || "项目" };
 }
-function readFiltersFromView() {
+function readFiltersFromView(restoreGroups = true) {
   const filters = array(view.filters);
+  if (restoreGroups) { explorer.restore(filters); searchUI.restore(filters); }
   ui.kind = filters.find(f => f.startsWith("kind:"))?.slice(5) || "all";
   ui.edgeKind = filters.find(f => f.startsWith("edge:"))?.slice(5) || "all";
   ui.candidates = !filters.includes("confirmed-only");
@@ -1244,7 +1278,7 @@ function updateFilters() {
     ...(ui.scopeMode === "file-relations" ? ["scope:file-relations"] : []),
     ...(ui.scopeMode === "path-relations" && ui.analysisScope ? ["scope:path-relations",
       "scope-kind:" + ui.analysisScope.kind, "scope-path:" + encodeURIComponent(ui.analysisScope.path)] : []),
-    ...(ui.inspectorPinned ? ["inspector:pinned"] : []), "layout:compact-v2"];
+    ...(ui.inspectorPinned ? ["inspector:pinned"] : []), "layout:compact-v2", ...searchUI.save(), ...explorer.save()];
 }
 // 固定是可保存的偏好；临时展开和最大化只属于当前页面，不写入项目视图。
 function updateMapChrome() {
@@ -1330,6 +1364,7 @@ function setCanvasMaximized(maximized) {
 function markViewDirty() { ui.viewDirty = true; updateFilters(); renderStatus(); runtimeView.schedule(); }
 function renderAll() { renderStatus(); renderTabs(); renderOverview(); renderMap(); renderInspector(); renderJournal(); }
 function renderTabs() {
+  explorer.recordTab();
   for (const tab of ["overview", "map", "records"]) $(tab + "-panel").hidden = ui.tab !== tab;
   for (const button of $$("[data-tab]")) {
     const active = button.dataset.tab === ui.tab;
@@ -1457,9 +1492,43 @@ function renderStatus() {
       "此任务的结果已保存，弹窗中的未提交文本仍保留供核对。" : "此任务已停止接收，弹窗中的输入仍保留。";
   }
 }
+let tourIndex, cachedTour;
+function renderTour(graph) {
+  if (tourIndex !== graphIndex) {
+    cachedTour = projectTour(graph, graphIndex);
+    tourIndex = graphIndex;
+  }
+  const tour = cachedTour;
+  $("tour-language").textContent = projectLanguages(graph).caption;
+  const modules = tour.modules.map(item => item.node.name).slice(0, 3);
+  $("tour-intro").textContent = (tour.intro || (tour.topics.length ? "从名称推测，项目涉及" + tour.topics.join("、") + "。" : "")) +
+    (modules.length ? "从 " + modules.join("、") +
+    " 了解 " + graph.project.name + " 的结构。" : "从项目文件了解 " + graph.project.name + "。") +
+    (catalogPending() ? " 当前只有目录，选择文件后按需解析。" : " 选择阅读起点，沿已解析的调用或渲染关系追踪业务流程。");
+  for (const [id, items] of [["tour-modules", tour.modules], ["tour-starts", tour.entries]]) {
+    const starts = id === "tour-starts";
+    const rows = items.map(({ node, reason }) => {
+      const location = node.source?.path || node.pendingSource?.path || node.qualifiedName || node.name;
+      const row = button("", "tour-item", () => {
+        setTab("map");
+        selectNode(node.id, true);
+        if (starts) readingGuide.openBusiness();
+        else if (!starts && nodeExpansion(node).expandable && !view.expanded.includes(node.id)) toggleExpansion(node.id);
+      }, location);
+      row.dataset.nodeId = node.id;
+      row.append(element("strong", "", node.name), element("span", "subtle", reason),
+        element("span", "tour-description", responsibility(node) + " · " + location));
+      return row;
+    });
+    if (!rows.length) rows.push(element("p", "subtle", starts ?
+      "尚无阅读起点，请在地图中选择文件。" : "当前范围尚未发现目录或模块。"));
+    $(id).replaceChildren(...rows);
+  }
+}
 function renderOverview() {
   const graph = state.graph;
   const hasGraph = Boolean(graph?.nodes.length);
+  if (!hasGraph) { tourIndex = null; cachedTour = null; }
   $("empty-overview").hidden = hasGraph;
   $("overview-content").hidden = !hasGraph;
   $("empty-message").textContent = !connected ?
@@ -1476,6 +1545,7 @@ function renderOverview() {
     node.append(element("div", "metric-value", value), element("div", "metric-label", name));
     return node;
   }));
+  renderTour(graph);
   renderArchitectureOverview();
   const entries = graph.nodes.filter(n => n.entryPoint).slice(0, 8);
   $("entry-list").replaceChildren(...entries.map(node => {
@@ -1513,6 +1583,27 @@ function renderArchitectureOverview() {
   renderProjectOverview(container, {
     state, connected, busy: analysisBusy() || isBusy("overview-request") || Boolean(request && aiTaskBusy(request.id)),
     progress: ui.requestStreams,
+    onLocalDiagram: panel => {
+      const pairs = fileDependencies(state.graph, graphIndex);
+      panel.replaceChildren(element("p","help-text",pairs.length ?
+        "本地静态关系 · 按文件合并，展示最多 12 组。选择文件查看一处关联源码。" :
+        "尚无跨文件关系。请先在地图中解析相关文件。"));
+      const endpoint = n => button(n.source.path, "text-button", () => {
+        setTab("map"); explorer.setMode("map"); setInspector("source"); selectNode(n.id,true);
+      },n.qualifiedName);
+      for (const pair of pairs) {
+        const row = element("div","local-dependency");
+        row.append(endpoint(pair.from),element("span","subtle", (pair.candidate ? "候选 " : "") + pair.count + " →"),endpoint(pair.to));
+        row.title = pair.evidence || "";
+        panel.append(row);
+      }
+    },
+    onTourModules: modules => {
+      const line = $("tour-architecture");
+      line.hidden = !modules.length;
+      line.textContent = modules.length ? "AI 架构概括 · 待核对  " + modules.slice(0, 3)
+        .map(module => module.name + "（" + module.responsibility.slice(0, 90) + "）").join("、") : "";
+    },
     onGenerate: () => {
       // 总览只用 Atlas API；必须由明确点击触发，复用后端真实项目/快照/权限校验。
       syncGlobalModel({ kind: "overview", projectId: currentProject(state), root: state.projectRoot, snapshot: snapshot(state) });
@@ -1541,6 +1632,15 @@ function renderArchitectureOverview() {
 }
 function graphOptions() {
   return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction, scopeMode: ui.scopeMode, analysisScope: ui.analysisScope, showExternalUsers: ui.showExternalUsers };
+}
+function nodeCardLines(node, density) {
+  if (density === "compact") return [];
+  const role = explorer.role(node);
+  if (density === "semantic") return [role];
+  const children = graphIndex.children.get(node.id)?.length || 0;
+  const detail = node.signature && !role.includes(node.signature) ? node.signature :
+    children ? children + " 个直接子节点" : node.source ? anchorSummary(node.source) : node.pendingSource?.path;
+  return [role, detail].filter(Boolean);
 }
 function renderMap() {
   closeNodeMenu();
@@ -1575,14 +1675,17 @@ function renderMap() {
     $("breadcrumbs").append(document.createTextNode(" / "), scope);
   }
   const previouslySelectedEdge = ui.selectedEdgeId;
-  ui.visible = visibleGraph(state.graph, view, graphOptions());
-  const visibleIds = new Set(ui.visible.nodes.map(node => node.id));
+  ui.visible = explorer.prepare(searchUI.prepare(state.graph, view, graphOptions()));
+  const visibleIds = new Set((searchUI.grouped() ? ui.visible.allNodes : ui.visible.nodes).map(node => node.id));
   ui.graphSelection = new Set([...ui.graphSelection].filter(id => visibleIds.has(id)));
   $("external-user-count").hidden = !ui.visible.fileScope;
   $("external-user-count").textContent = ui.visible.fileScope?.externalUserCount ?? 0;
   if (!ui.visible.edges.some(edge => edge.id === ui.selectedEdgeId)) ui.selectedEdgeId = null;
+  const density = explorer.density();
+  const heightFor = density === "original" ? undefined : node => density === "compact" ? 46 :
+    (node.kind === "file" ? 84 : 66) + 18 * nodeCardLines(node, density).length;
   ui.layout = layoutGraph(ui.visible.nodes, state.graph, view.nodePositions,
-    { fileScope: ui.visible.fileScope, hierarchy: ui.visible.hierarchy });
+    { fileScope: ui.visible.fileScope, hierarchy: ui.visible.hierarchy, heightFor });
   $("node-count").textContent = ui.visible.total;
   $("format-map").disabled = !state.graph;
   renderNodeList();
@@ -1626,6 +1729,9 @@ function renderMap() {
   $("pin-node").textContent = view.pinned.includes(view.selectedNode) ? "取消保留" : "保留节点";
   $("pin-node").setAttribute("aria-pressed", String(view.pinned.includes(view.selectedNode)));
   renderPath();
+  explorer.finish();
+  searchUI.finish(ui.visible);
+  fitGraphLabels();
   applyTransform();
   if (ui.tab === "map" && ui.fitPending) requestAnimationFrame(fitGraph);
 }
@@ -1637,6 +1743,7 @@ function nodeExpansion(node) {
   return { children, loadable, semanticEntry, expandable: children.length > 0 || loadable || node.pendingSource?.kind === "file" };
 }
 function renderNodeList() {
+  if (searchUI.sidebar(ui.visible)) return;
   const list = $("node-list"), visible = ui.visible, fragment = document.createDocumentFragment();
   const searching = Boolean(view.query.trim() || ui.kind !== "all");
   let remaining = 1000;
@@ -1762,7 +1869,7 @@ function renderSvgGeometry() {
     const route = routeGraphEdge(edge, positions);
     if (!route) continue;
     ui.drawnEdges++;
-    const classes = ["graph-edge", "edge-" + relationStyle, edge.projected ? "projected" : "",
+    const classes = ["graph-edge", explorer.dimEdge(edge) ? "reading-dim" : "", "edge-" + relationStyle, edge.projected ? "projected" : "",
       edge.confidence === "candidate" ? "candidate" : "", edge.id === ui.selectedEdgeId ? "edge-focused" : "",
       ui.highlightEdgeKind ? (ui.highlightEdgeKind === relationStyle ? "legend-matched" : "legend-dimmed") : "",
       inPath ? "in-path" : edge.from === view.selectedNode || edge.to === view.selectedNode ? "selected-edge" : ""].join(" ");
@@ -1811,6 +1918,23 @@ function fitNodeLabel(node, value, available, tail = false) {
   }
   node.textContent = shortened(low);
 }
+// Hidden SVG text measures as zero. Keep the current render's full labels until
+// the directory view, reading board, or host has made the graph measurable.
+let graphLabels = [], labelsPending = false;
+function fitGraphLabels(force = false) {
+  if (force) labelsPending = graphLabels.length > 0;
+  if (!labelsPending) return;
+  const bounds = $("graph").getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  labelsPending = false;
+  for (const item of graphLabels) {
+    if (item.node.isConnected) fitNodeLabel(item.node, item.value, item.width(), item.tail);
+  }
+  if (view.query.trim()) for (const node of ui.visible.nodes) {
+    const group = ui.graphNodes.get(node.id);
+    if (group) searchUI.decorate(group,node);
+  }
+}
 function renderSvg() {
   sourceComments.hide();
   renderSvgGeometry();
@@ -1818,6 +1942,7 @@ function renderSvg() {
   const covered = archivedDirectory(state.analysisTask, analysisArchiveBudget(state));
   const nodes = document.createDocumentFragment(), positions = ui.layout.positions, labelsToFit = [];
   ui.graphNodes.clear();
+  const density = explorer.density();
   for (const node of ui.visible.nodes) {
     const p = positions.get(node.id), context = graphNodeContext(node, state.graph), comment = sourceCommentPreview(node);
     const expansion = nodeExpansion(node), isFile = node.kind === "file", children = expansion.children.length;
@@ -1857,7 +1982,10 @@ function renderSvg() {
       { class: "node-marker node-child-count", x: p.width - 14, y: isFile ? 66 : 47, "text-anchor": "end" }, "+" + children) : null;
     if (count) group.append(count);
     const countSpace = () => count ? count.getComputedTextLength() + 8 : 0;
-    labelsToFit.push({ node: name, value: node.name,
+    const badge = explorer.badge(node.id);
+    const displayName = badge?.folded ? "▸ " + badge.name + " (" + badge.ids.length + ")" : node.name;
+    explorer.decorate(group, node.id);
+    labelsToFit.push({ node: name, value: displayName,
       width: () => (pin ? pin.getBBox().x - 8 : expandable ? p.width - 40 : p.width - 14) - 14 },
       { node: packageText, value: metadata, width: () => p.width - 28 - type.getComputedTextLength() - (isFile ? 0 : countSpace()) });
     if (isFile) {
@@ -1866,7 +1994,19 @@ function renderSvg() {
       group.append(directory);
       labelsToFit.push({ node: directory, value: directoryLabel, width: () => p.width - 28 - countSpace(), tail: true });
     }
-    if (comment.summary) {
+    if (density === "compact") {
+      meta.remove(); count?.remove(); group.querySelector(".node-directory")?.remove();
+    } else if (density !== "original") {
+      const lines = nodeCardLines(node, density);
+      group.querySelector("title").textContent += "\n" + lines.join("\n");
+      group.setAttribute("aria-label", group.getAttribute("aria-label") + "；" + lines.join("；"));
+      lines.forEach((value, i) => {
+        const line = svgElement("text", { class: i ? "node-directory" : "node-role",
+          x: 14, y: (isFile ? 84 : 66) + i * 18 }, value);
+        group.append(line);
+        labelsToFit.push({ node: line, value, width: () => p.width - 28 });
+      });
+    } else if (comment.summary) {
       const summary = svgElement("text", { class: "node-comment", x: 14, y: isFile ? 84 : 66 }, "源码注释 · " + comment.summary);
       group.append(summary);
       labelsToFit.push({ node: summary, value: "源码注释 · " + comment.summary, width: () => p.width - 28 });
@@ -1904,13 +2044,14 @@ function renderSvg() {
     nodes.append(group);
   }
   $("graph-nodes").replaceChildren(nodes);
-  // SVG 挂入页面后按真实字体宽度省略；目录保留末段，完整来源保留在 title 与 aria-label。
-  for (const item of labelsToFit) fitNodeLabel(item.node, item.value, item.width(), item.tail);
+  graphLabels = labelsToFit;
+  fitGraphLabels(true);
 }
 function applyTransform() {
   sourceComments.hide();
   closeNodeMenu();
   $("graph-transform").setAttribute("transform", "translate(" + view.panX + " " + view.panY + ") scale(" + view.zoom + ")");
+  explorer.zoomChanged();
   $("zoom-label").textContent = view.zoom < .01 ? "<1%" : Math.round(view.zoom * 100) + "%";
 }
 function fitGraph() {
@@ -2027,7 +2168,7 @@ function focusBack() {
   const previous = ui.focusHistory.pop();
   if (previous) {
     const inspectorPinned = ui.inspectorPinned;
-    Object.assign(view, previous); readFiltersFromView(); ui.inspectorPinned = inspectorPinned;
+    Object.assign(view, previous); readFiltersFromView(false); ui.inspectorPinned = inspectorPinned;
   }
   else {
     if (isRelationScope()) { view.nodePositions = {}; view.expanded = initialExpanded(state.graph); }
@@ -2042,6 +2183,7 @@ function focusBack() {
   if (graphIndex.nodes.has(view.selectedNode)) loadSelection();
 }
 function resetMap() {
+  searchUI.restore([]);
   ui.graphSelection = new Set(view.selectedNode ? [view.selectedNode] : []);
   if (isRelationScope()) view.nodePositions = {};
   view.focusedNode = null; view.query = ""; view.hidden = []; view.expanded = initialExpanded(state.graph);
@@ -2086,6 +2228,9 @@ function openNodeMenu(event, nodeElement, surface, keyboard = false) {
   const right = Math.min(window.innerWidth, frame.right) - 6, bottom = Math.min(window.innerHeight, frame.bottom) - 6;
   ui.nodeMenu = { nodeId: node.id, surface, projectId: currentProject(state), snapshotId: snapshot(state) };
   action.disabled = !connected || !canOpenSource(node);
+  const children = $("node-context-children");
+  children.disabled = !nodeExpansion(node).children.some(id => ui.graphNodes.has(id));
+  children.title = children.disabled ? "画布上没有可见的直接子节点" : "将画布上可见的直接子节点加入当前选区";
   action.title = action.disabled ? node.external ? "外部源码仅支持 Atlas 内预览" : "此节点没有可定位的源码" : "在编辑器中定位 " + node.name;
   $("node-context-pin").querySelector("span").textContent = view.pinned.includes(node.id) ? "取消保留" : "保留节点";
   for (const item of menu.querySelectorAll("[data-node-action]")) {
@@ -2112,9 +2257,10 @@ function setupNodeMenu() {
   action.prepend(icon("window"));
   const analyze = $("node-context-analyze");
   analyze.prepend(icon("code"));
-  for (const item of menu.querySelectorAll("[data-node-action]")) {
+  const children = $("node-context-children");
+  for (const item of menu.querySelectorAll("[data-node-action], #node-context-children, #node-context-impact, #node-context-trace")) {
     const controlId = item.dataset.nodeAction;
-    item.prepend(icon(({ "focus-node": "target", upstream: "back", downstream: "chevron",
+    item.prepend(icon(item.id === "node-context-impact" ? "target" : item.id === "node-context-trace" ? "list" : item === children ? "children" : ({ "focus-node": "target", upstream: "back", downstream: "chevron",
       "pin-node": "pin", "hide-node": "minimize", "add-path": "journal" })[controlId]));
     item.addEventListener("click", () => {
       const target = ui.nodeMenu;
@@ -2124,6 +2270,16 @@ function setupNodeMenu() {
       if (target.projectId !== currentProject(state) || target.snapshotId !== snapshot(state) ||
           !graphIndex.nodes.has(target.nodeId)) {
         toast("项目地图已更新，请在新节点上重新选择操作。", "warning"); return;
+      }
+      if (item === children) {
+        const ids = nodeExpansion(graphIndex.nodes.get(target.nodeId)).children;
+        updateGraphSelection([...ui.graphSelection, ...ids]);
+        return;
+      }
+      if (!controlId) {
+        selectNode(target.nodeId,true);
+        explorer.setMode(item.id === "node-context-impact" ? "impact" : "trace",target.nodeId);
+        return;
       }
       // 只有执行节点动作才改变阅读选择；复用工具条的权限、方向与开合逻辑。
       selectNode(target.nodeId);
@@ -2154,13 +2310,15 @@ function setupNodeMenu() {
     }
     if (connected && canOpenSource(graphIndex.nodes.get(target.nodeId))) send("open-source", { nodeId: target.nodeId });
   });
-  for (const [id, surface, selector] of [["graph-viewport", "graph", ".graph-node"], ["node-list", "navigation", ".node-item"]]) {
+  for (const [id, surface, selector] of [["graph-viewport", "graph", ".graph-node"], ["node-list", "navigation", ".node-item"], ["directory-map", "navigation", ".node-item"]]) {
     const container = $(id);
     container.addEventListener("contextmenu", event => {
-      if (surface === "graph" && event.ctrlKey && performance.now() < ui.suppressGraphMenuUntil) {
+      const node = event.target.closest(selector);
+      // macOS 可在主键按下后先派发原生 Ctrl+单击菜单，此时由 openNodeMenu 取消待定点击。
+      const primaryMenu = node && event.button === 0 && !container.classList.contains("dragging");
+      if (surface === "graph" && event.ctrlKey && !primaryMenu && performance.now() < ui.suppressGraphMenuUntil) {
         event.preventDefault(); event.stopPropagation(); return;
       }
-      const node = event.target.closest(selector);
       if (node && container.contains(node)) openNodeMenu(event, node, surface);
     });
     container.addEventListener("keydown", event => {
@@ -2218,6 +2376,7 @@ function updateGraphSelection(ids = ui.graphSelection) {
     group.classList.toggle("multi-selected", selected && ui.graphSelection.size > 1);
     group.setAttribute("aria-pressed", String(selected));
   }
+  explorer.selectionChanged();
   const count = $("graph-selection-count");
   if (count) {
     count.hidden = ui.graphSelection.size < 2;
@@ -2233,6 +2392,8 @@ function toggleGraphSelection(id) {
 function selectNode(id, reveal = false) {
   const node = graphIndex.nodes.get(id);
   if (!node) return;
+  explorer.reveal(id);
+  explorer.record(id);
   ui.graphSelection = new Set([id]);
   const navigationRetry = sourceNavigationNeedsRead(node) ? ui.sourceNavigationRetry : null;
   ui.selectionVersion++;
@@ -2461,17 +2622,27 @@ function renderSource() {
     analyze.id = "source-analyze"; analyze.disabled = !connected || analysisBusy() && !canReplaceDirectoryTask(node);
     $("source-notice").append(document.createTextNode(" "), analyze);
   }
-  const snippet = sourceLines(source, node.source);
+  const lineNumber = source?.available && searchUI.lineFor(node.id);
+  const hitRange = lineNumber ? {start:{line:lineNumber-1},end:{line:lineNumber-1}} : null;
+  const snippet = sourceLines(hitRange ? {...source,range:hitRange} : source, node.source);
   const fragment = document.createDocumentFragment();
+  let targetLine;
   for (const row of snippet.rows) {
     const line = element("div", "code-line" + (row.active ? " active" : ""));
-    line.append(element("span", "line-number", row.number), element("code", "", row.text || " "));
+    if (row.number === lineNumber) targetLine = line;
+    const code = element("code", "", row.text || " ");
+    if (row.text) searchUI.markSource(code,row.text);
+    line.append(element("span", "line-number", row.number),code);
     fragment.append(line);
   }
   // 所有行共用最长行的宽度，横滚时短行与空行的选中背景也能覆盖整个内容区域。
   const lines = element("div", "source-lines"); lines.append(fragment);
   $("source-code").replaceChildren(lines);
   $("source-code").hidden = !node.source && !source?.text;
+  if (targetLine) {
+    const panel = $("source-code");
+    panel.scrollTop += targetLine.getBoundingClientRect().top - panel.getBoundingClientRect().top - panel.clientHeight / 3;
+  }
   if (snippet.clipped) $("source-code").append(element("p", "list-empty", "预览已限制为节点附近最多 600 行。可在宿主打开工作区源码查看更多。"));
   $("source-conditions").replaceChildren(...array(node.conditions).map(condition => element("span", "tag", condition)));
   const evidence = array(state.graph?.edges).filter(e => e.from === node.id || e.to === node.id);
@@ -2880,7 +3051,8 @@ function renderAnalysis() {
     const metadata = element("p", "request-meta", prettyTime(request.createdAt) + " · 任务 " + text(request.id).slice(-10));
     metadata.title = request.id; item.append(metadata);
     if (request.scopeBinding) item.append(element("p", "help-text", scopeCoverageText(request)));
-    if (request.question) item.append(element("p", "request-question", request.question));
+    if (request.question) item.append(element("p", "request-question", request.question === summaryQuestion ?
+      "逐项解读 " + request.anchors.length + " 个节点的职责与协作关系" : request.question));
     if (node && !aiRecordIsCurrent(request, node, snapshot(state), Boolean(ui.detail?.source?.historical), state.graph?.nodes)) {
       item.append(element("p", "", "历史来源请求 · snapshot " + shortHash(request.graphSnapshotId)));
     }
@@ -2942,8 +3114,38 @@ function renderAnalysis() {
     meta.append(element("span", "badge", "AI 解读 · 待核对"),
       element("span", "", current ? "当前快照" : "历史快照 " + shortHash(analysis.graphSnapshotId)),
       element("span", "", prettyTime(analysis.createdAt)));
-    item.append(meta, element("h3", "", analysis.title || AI_LABELS[analysis.kind] || "源码解读"),
-      renderMarkdownPreview(analysis.markdown, { openLink: url => send("open-external-link", { url }) }));
+    const request = state.workspace.requests.find(r => r.id === analysis.requestId);
+    const layout = readingLayout(analysis, request);
+    const summaries = new Map();
+    if (request?.question === summaryQuestion) {
+      for (const line of layout.markdown.split("\n")) {
+        const row = line.match(/^@(\d+)\s+(.+)$/);
+        const source = row && request.anchors[Number(row[1])-1];
+        if (source) summaries.set(anchorKey(source),row[2]);
+      }
+    }
+    item.append(meta, element("h3", "", analysis.title || AI_LABELS[analysis.kind] || "源码解读"));
+    if (layout.anchors.length > 1) {
+      const visual = element("div", "ai-source-layout ai-" + layout.style);
+      visual.setAttribute("aria-label", "解读引用 · " + layout.style);
+      item.append(element("p","help-text",layout.style === "flow" ? "AI 建议阅读顺序 · 请核对实际调用关系" :
+        layout.style === "compare" ? "源码对照" : "相关源码"),visual);
+      layout.anchors.forEach((anchor,i) => {
+        const tile = button("", "explore-card", () => {
+          const match = state.graph.nodes.find(n => sameAnchor(n.source,anchor));
+          if (match) { setInspector("source"); selectNode(match.id,true); }
+          else toast("当前图缺少该版本的来源。","warning");
+        },anchorSummary(anchor));
+        tile.disabled = !current;
+        tile.append(element("strong","", (i+1) + " · " + (anchor.symbol || anchor.kind)),
+          element("small","",anchor.path + " · L" + ((anchor.range?.start?.line || 0)+1)));
+        if (summaries.has(anchorKey(anchor))) tile.append(element("span","",summaries.get(anchorKey(anchor))));
+        visual.append(tile);
+      });
+    }
+    const narrative = summaries.size && layout.anchors.length > 1 ?
+      layout.markdown.split("\n").filter(line => !/^@\d+\s+/.test(line)).join("\n").trim() : layout.markdown;
+    if (narrative) item.append(renderMarkdownPreview(narrative, { openLink: url => send("open-external-link", { url }) }));
     if (analysis.scopeBinding) item.append(element("p", "help-text", scopeCoverageText(analysis)));
     const citations = element("div", "analysis-anchors");
     for (const anchor of array(analysis.anchors)) citations.append(button(anchor.symbol + " · #" + shortHash(anchor.contentHash),
@@ -2959,7 +3161,6 @@ function renderAnalysis() {
       });
     }
     const addNote = button("添加到笔记", "text-button", () => addAnalysisNote(analysis.id, scopeSource?.value ? Number(scopeSource.value) : null));
-    const request = state.workspace.requests.find(request => request.id === analysis.requestId);
     const updateAddNote = () => { addNote.disabled = (scopeSource ? scopeSource.value === "" : analysisNoteSourceIndex(analysis, node) < 0) || Boolean(request && request.status !== "completed"); };
     updateAddNote();
     scopeSource?.addEventListener("change", updateAddNote);
@@ -3104,7 +3305,8 @@ function openSettings(options = {}) {
   }
   renderConfigMode();
   setSettingsStatus(settingsBusy() ? "正在保存配置，请等待宿主确认。" :
-    ui.settingsDirty || ui.analysisSettingsDirty ? "设置有未保存的修改。" : "", settingsBusy() ? "saving" : "info");
+    ui.settingsDirty || ui.analysisSettingsDirty ? "设置有未保存的修改。" :
+    options?.forOverview && $("config-mode").value === "disabled" ? "AI 已关闭。生成架构图需明确启用模型并保存设置，项目导读和业务流程仍可使用。" : "", settingsBusy() ? "saving" : "info");
   setAnalysisSettingsStatus(ui.analysisSettingsDirty ? "当前项目的分析设置有未保存修改。" :
     currentProject(state) ? "分析预算保存到当前项目。" : "打开项目后可修改该项目的分析设置。");
   if (!$("settings-dialog").open) $("settings-dialog").showModal();
@@ -3293,6 +3495,7 @@ function restoreSavedView() {
   ui.selectionVersion++;
   ui.cancelGraphDrag?.();
   closeNodeDetailDialog();
+  explorer.reset();
   view = restoreView(state.workspace.view, state.graph);
   readFiltersFromView();
   if (ui.inspectorPinned || view.selectedNode) ui.inspectorOpen = true;
@@ -3306,6 +3509,8 @@ function restoreSavedView() {
   toast("已恢复保存的视图；未保存的笔记与阅读草稿仍保留。");
 }
 function setupEvents() {
+  searchUI.install();
+  explorer.install();
   const checkpoint = () => { runtimeView.flush().catch(() => {}); };
   window.addEventListener("blur", checkpoint);
   window.addEventListener("pagehide", checkpoint);
@@ -3404,6 +3609,10 @@ function setupEvents() {
     });
   }
   renderLegendSelection();
+  $("node-density").addEventListener("change", () => {
+    renderMap();
+    if (ui.layout?.positions.has(view.selectedNode)) centerNode(view.selectedNode);
+  });
   $("show-all-edges").addEventListener("change", () => { ui.allEdges = $("show-all-edges").checked; markViewDirty(); renderMap(); });
   $("show-external-users").addEventListener("change", () => {
     ui.showExternalUsers = $("show-external-users").checked;
@@ -3503,12 +3712,16 @@ function setupEvents() {
     event.preventDefault();
     buttons[clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, buttons.length - 1)]?.focus();
   });
+  document.fonts?.addEventListener("loadingdone", () => fitGraphLabels(true));
   window.addEventListener("beforeunload", event => {
     const dirty = [...ui.noteDrafts.values()].some(d => d.dirty) || [...ui.readingDrafts.values()].some(d => d.dirty) || ui.reading?.dirty;
     if (dirty) { event.preventDefault(); event.returnValue = ""; }
   });
   if (typeof ResizeObserver === "function") {
-    new ResizeObserver(() => { if (ui.fitPending && ui.tab === "map") fitGraph(); }).observe($("graph-viewport"));
+    new ResizeObserver(() => {
+      fitGraphLabels();
+      if (ui.fitPending && ui.tab === "map") fitGraph();
+    }).observe($("graph-viewport"));
   }
 }
 function applyPanelWidths() {
@@ -3799,9 +4012,14 @@ function setupGraphGestures() {
 function applyTheme(theme) {
   if (!theme) return;
   document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
+  const style = document.documentElement.style;
+  let fontChanged = false;
   for (const [key, value] of Object.entries(theme.vars || {})) {
-    if (key.startsWith("--openidea-")) document.documentElement.style.setProperty(key, text(value));
+    if (!key.startsWith("--openidea-")) continue;
+    if (["--openidea-font-ui","--openidea-font-mono"].includes(key) && style.getPropertyValue(key) !== text(value)) fontChanged = true;
+    style.setProperty(key, text(value));
   }
+  if (fontChanged) fitGraphLabels(true);
 }
 
 installActionIcons();

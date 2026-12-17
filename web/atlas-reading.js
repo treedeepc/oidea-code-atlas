@@ -3,6 +3,8 @@
  * contains 仅用于找到文件/模块里的候选符号，不能作为调用路径的一步。
  * 推荐用于组织源码阅读，不代表真实运行轨迹、分支顺序或完整业务流程。
  */
+import { roleHint } from "./atlas-tour.js";
+
 const list = value => Array.isArray(value) ? value : [];
 const text = value => typeof value === "string" ? value : "";
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -243,8 +245,8 @@ function recommendationsFrom(index, graph, seedId, scopeId, options) {
 }
 
 /** 文件/模块只用来选择真实函数或组件种子；路线仅由 calls / renders 边连接。 */
-export function recommendReadingRoutes(graph, startId, options = {}) {
-  const index = useIndex(graph, options), start = index.nodes.get(startId);
+function readingSeeds(index, startId) {
+  const start = index.nodes.get(startId);
   if (!start) return [];
   let seeds;
   if (readable(index, start)) seeds = [startId];
@@ -258,6 +260,52 @@ export function recommendReadingRoutes(graph, startId, options = {}) {
       nodeOrder(a, b));
     seeds = candidates.slice(0, 3).map(node => node.id);
   }
+  return seeds;
+}
+
+// 优先展示有业务线索的分支，保留每一条实际边，避免拼接并列调用。
+export function businessRoutes(graph, startId, options = {}) {
+  const index = useIndex(graph, options), choices = [], ranked = [];
+  const maxDepth = limitNumber(options.maxDepth, 15, 0, 15);
+  for (const seed of readingSeeds(index, startId)) {
+    const up = walk(index, seed, "upstream", { ...options, maxDepth });
+    const entry = up.queue.find(id => index.nodes.get(id).entryPoint && !index.nodes.get(id).external);
+    const prefix = walkedPath(up, entry || seed);
+    const down = walk(index, seed, "downstream", { ...options, maxDepth: maxDepth + 1 - prefix.nodeIds.length });
+    for (const id of down.queue) {
+      const node = index.nodes.get(id), hint = roleHint(node);
+      const leaf = !index.forward.has(id);
+      if (id === seed && (prefix.nodeIds.length < 2 || down.queue.length > 1)) continue;
+      if (!leaf && !node.external && !hint) continue;
+      const weight = hint?.[2] === 0 ? 0 : node.external ? 7 : hint?.[2] ?? 2;
+      if (!weight) continue;
+      const suffix = walkedPath(down, id);
+      const nodeIds = [...prefix.nodeIds, ...suffix.nodeIds.slice(1)];
+      if (new Set(nodeIds).size !== nodeIds.length || nodeIds.length > 16) continue;
+      const edgeIds = [...prefix.edgeIds, ...suffix.edgeIds];
+      const candidate = edgeIds.some(key => index.edges.get(key)?.confidence !== "confirmed");
+      const score = weight + Number(leaf) + Number(!!entry) - (candidate ? 10 : 0);
+      ranked.push({ nodeIds, edgeIds, score, seed, truncated: up.truncated || down.truncated });
+    }
+  }
+  ranked.sort((a, b) => b.score - a.score || a.nodeIds.length - b.nodeIds.length);
+  for (const item of ranked) {
+    if (choices.some(other => item.edgeIds.every((id, i) => other.edgeIds[i] === id))) continue;
+    choices.push(item);
+    if (choices.length === 4) break;
+  }
+  return choices.map(item => {
+    const first = index.nodes.get(item.nodeIds[0]), last = index.nodes.get(item.nodeIds.at(-1));
+    return makeRoute(index, graph, "business", item, {
+      title: first.name + " → " + last.name,
+      description: "静态业务分支 · " + item.nodeIds.map(id => index.nodes.get(id).name).join(" → ") +
+        "。仅展示源码关系，请核对实际执行条件。", heuristic: true
+    }, item, startId, item.seed);
+  });
+}
+
+export function recommendReadingRoutes(graph, startId, options = {}) {
+  const index = useIndex(graph, options), seeds = readingSeeds(index, startId);
   const groups = new Map([["upstream", []], ["downstream", []], ["data", []], ["external", []]]);
   for (const id of seeds) for (const route of recommendationsFrom(index, graph, id, startId, options)) groups.get(route.kind).push(route);
   const routes = [], seen = new Set();

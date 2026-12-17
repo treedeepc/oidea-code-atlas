@@ -1077,3 +1077,46 @@ fn overview_prepares_bounded_entry_evidence_instead_of_parsing_the_repository() 
             <= 32
     );
 }
+
+#[test]
+fn source_search_is_snapshot_bound_and_reads_only_verified_files() {
+    let (host, mut plugin, state) = setup();
+    let node = pending_id(&state, "src/alpha.rs");
+    host.add_file(
+        "src/alpha.rs",
+        &format!("// {}\nfn marker() {{}}\n", "x".repeat(12000)),
+    );
+    let graph = success(&mut plugin, &host, "analyze-scope", json!({"nodeId":node}));
+    let id = actual_file_id(&graph, "src/alpha.rs");
+    for (mode, query) in [
+        ("contains", "fn Marker"),
+        ("regex", "^fn mar.er"),
+        ("exact", "fn marker() {}"),
+    ] {
+        let page = success(
+            &mut plugin,
+            &host,
+            "search-source",
+            json!({"ids":[id],"query":query,"mode":mode}),
+        );
+        assert_eq!(page["hits"][0]["line"], 2);
+        assert_eq!(page["hits"][0]["snippet"], "fn marker() {}");
+    }
+    let mut payload = json!({"ids":[id],"query":"marker","mode":"contains"});
+    let (project, _) = binding(&host);
+    payload["projectId"] = json!(project);
+    payload["expectedSnapshotId"] = json!("old");
+    assert_eq!(
+        send_bound(&mut plugin, &host, "search-source", payload.clone())["ok"],
+        false
+    );
+    host.add_file("src/alpha.rs", "fn changed() {}");
+    let page = success(&mut plugin, &host, "search-source", payload.clone());
+    assert_eq!(page["skipped"], 1);
+    assert_eq!(page["hits"], json!([]));
+    payload["ids"] = json!(["src/beta.rs"]);
+    assert_eq!(
+        send(&mut plugin, &host, "search-source", payload)["ok"],
+        false
+    );
+}

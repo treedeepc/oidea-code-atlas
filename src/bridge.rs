@@ -40,6 +40,7 @@ mod api_authorization;
 mod archive;
 mod batch_schedule;
 mod demand;
+mod search;
 mod global_ai;
 mod incremental;
 mod mcp_workspace;
@@ -1363,6 +1364,7 @@ impl AtlasBridge {
                 host::open_url(url)?;
                 Ok(json!({"status":"requested","projectId":session.workspace.config.project_id}))
             }
+            "search-source" => search::source_page(session, project, payload),
             "select-node" => self.select_node(session, project, required(payload, "nodeId")?),
             "open-source" => {
                 let node = self.node(session, required(payload, "nodeId")?)?;
@@ -1531,7 +1533,9 @@ impl AtlasBridge {
                 self.open_authorization_actions(session, project, required(payload, "requestId")?)
             }
             "open-notification-center" => self.open_notification_center(session),
-            "overview-request" => {
+            "overview-request" | "ai-request"
+                if kind == "overview-request" || payload["kind"] == ai::overview::KIND =>
+            {
                 if session
                     .analysis_task
                     .as_ref()
@@ -1550,7 +1554,9 @@ impl AtlasBridge {
                         "请先在 Atlas 设置中保存工具自己的 API 密钥。",
                     ));
                 }
-                if session.analysis_mode == "on-demand" {
+                // 目录任务结束后仍为 scope，图中可能只有一个目录。按项目清单重新取样，
+                // 与按需阅读共用证据预算；完整项目图继续直接复用。
+                if matches!(session.analysis_mode.as_str(), "on-demand" | "scope") {
                     self.prepare_demand_overview(session, project)?;
                 }
                 self.overview_request(session, project, payload)
@@ -2911,6 +2917,7 @@ fn validate_ui_context(session: &Session, message: &Message) -> Result<()> {
     let sensitive = matches!(
         message.kind.as_str(),
         "select-node"
+            | "search-source"
             | "archive-file-page"
             | "analyze-scope"
             | "open-source"

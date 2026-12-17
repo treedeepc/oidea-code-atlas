@@ -1,4 +1,5 @@
-import { createReadingIndex, searchReadingNodes, recommendReadingRoutes, findReadingRoute, describeReadingStep, isReadingRelation, readingEdgeLabel } from "./atlas-reading.js";
+import { responsibility } from "./atlas-tour.js";
+import { businessRoutes, createReadingIndex, searchReadingNodes, recommendReadingRoutes, findReadingRoute, describeReadingStep, isReadingRelation, readingEdgeLabel } from "./atlas-reading.js";
 import { canOpenSource } from "./atlas-core.js";
 
 const ROUTE_KINDS = { upstream: "追溯入口", downstream: "核心调用", data: "数据访问线索", external: "外部调用", custom: "自定义" };
@@ -69,6 +70,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     if (changedProject) {
       projectId = context.projectId; mode = "recommended"; startId = null; activeRoute = null;
       recommendationKey = null; recommendations = []; status = ""; statusError = false; sourceInitialized = false;
+      showBusiness(false);
       selectEndpoint("source", null); selectEndpoint("target", null);
       $("path-panel").open = Boolean(context.path.length);
     }
@@ -128,6 +130,39 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     onApplyRoute(route);
     $("guide-active-route").scrollIntoView({ block: "nearest" });
   }
+  function showBusiness(open) {
+    $("business-panel").hidden = !open;
+    $("guide-routes").hidden = open;
+    $("guide-default-help").hidden = open;
+    $("business-toggle").textContent = open ? "业务流程 · 返回推荐路线" : "业务流程";
+    $("business-toggle").setAttribute("aria-expanded", String(open));
+    recommendationKey = null;
+  }
+  function openBusiness() {
+    sync(getContext());
+    $("path-panel").open = true;
+    setMode("recommended");
+    showBusiness(true);
+    useSelected();
+    $("business-toggle").focus();
+  }
+  function renderBusiness(context) {
+    const routes = startId ? businessRoutes(graph, startId, { ...OPTIONS, candidates: context.candidates, index: index() }) : [];
+    const container = $("business-routes");
+    container.replaceChildren(...routes.map(route => {
+      const card = button("guide-route-card", null, () => applyRoute(route));
+      card.dataset.routeId = route.id;
+      const last = nodes.get(route.nodeIds.at(-1));
+      card.append(el("strong", "guide-route-heading", route.title),
+        el("span", "guide-route-description", route.nodeIds.map(id => short(responsibility(nodes.get(id)), 32)).join(" → ")),
+        el("span", "guide-route-meta", route.nodeIds.length + " 步 · " +
+          (route.confidence === "confirmed" ? "静态关系" : "含候选关系") + " · " + identity(last)));
+      return card;
+    }));
+    if (!routes.length) container.append(el("p", "guide-empty",
+      "尚无可追踪的业务分支。选择入口函数或解析相关文件后刷新，或用自定义路线指定起点和终点。" +
+      (context.candidates ? "" : " 当前已隐藏候选关系。")));
+  }
   function renderRecommendations(context) {
     const start = nodes.get(startId);
     $("guide-start-label").textContent = start ? identity(start) : startId ? "推荐起点暂未载入，原选择已保留" : "先选择一个文件、函数或组件";
@@ -135,9 +170,12 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     $("guide-refresh").disabled = !start;
     const key = JSON.stringify([startId, context.candidates]);
     if (recommendationKey !== key) {
-      recommendations = start ? recommendReadingRoutes(graph, startId, { ...OPTIONS, candidates: context.candidates, index: index() }) : [];
+      recommendations = start && $("business-panel").hidden ? recommendReadingRoutes(graph, startId, { ...OPTIONS, candidates: context.candidates, index: index() }) : [];
+      if (!$("business-panel").hidden) renderBusiness(context);
       recommendationKey = key;
     }
+    for (const card of $("business-routes").children)
+      if (card.dataset.routeId) card.setAttribute("aria-pressed", String(card.dataset.routeId === activeRoute?.id));
     $("guide-routes").replaceChildren(...recommendations.map(route => {
       const card = button("guide-route-card", null, () => applyRoute(route));
       card.dataset.routeId = route.id; card.setAttribute("aria-pressed", String(activeRoute?.id === route.id));
@@ -150,7 +188,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
         el("span", "guide-route-meta", last?.source?.path ? last.source.path + ":" + (Number(last.source.range?.start?.line || 0) + 1) : last?.qualifiedName || "外部依赖边界"));
       return card;
     }));
-    $("guide-routes-empty").hidden = recommendations.length > 0;
+    $("guide-routes-empty").hidden = !$("business-panel").hidden || recommendations.length > 0;
     $("guide-routes-empty").textContent = !start ? "在地图中选一个文件、函数或组件后打开向导，或切换到自定义路线搜索起点。" :
       "当前分析范围内没有可推荐的调用或渲染路线。可以选择其他函数或组件、搜索起点与终点，或继续分析项目；未解析的关系不会补成路线。" +
       (!context.candidates ? " 当前已隐藏候选关系。" : "");
@@ -198,7 +236,18 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
       value: stepIndex >= 0 ? describeReadingStep(graph, activeRoute || context.path, stepIndex, { index: index() }) : null };
     const step = stepCache.value;
     $("guide-step-title").textContent = step?.node ? "第 " + (stepIndex + 1) + " 步 · " + (step.node.qualifiedName || step.node.name) : "选择一个步骤继续阅读";
-    $("guide-step-purpose").textContent = step ? (step.questions || []).join(" ") : "点击上方步骤，或使用“下一步”从头开始。";
+    $("guide-step-role").textContent = step?.node ? [
+      responsibility(step.node), step.location,
+      step.signature && !responsibility(step.node).includes(step.signature) ? step.signature : "",
+      step.incomingEdge ? "来自 " + step.previousNode.name : "",
+      step.outgoingEdge ? "接下来读 " + step.nextNode.name + "（" + responsibility(step.nextNode) + "）" : "",
+      ...[step.incomingEdge, step.outgoingEdge].flatMap(edge => edge?.conditions || []).map(value => "条件 · " + value)
+    ].filter(Boolean).join("\n") : "";
+    $("guide-step-purpose").textContent = step && activeRoute?.kind === "business" ?
+      (step.node.external ? "已到外部依赖，核对返回值和失败时的处理。" :
+        step.outgoingEdge ? "查看 " + step.node.name + " 在什么条件下" + readingEdgeLabel(step.outgoingEdge) +
+          " " + step.nextNode.name + "，传入了哪些数据。" : "核对本分支的返回值、错误及可能产生的副作用。") :
+      step ? (step.questions || []).join(" ") : "点击上方步骤，或使用“下一步”从头开始。";
     $("guide-step-evidence").textContent = step ? [...(step.warnings || []),
       step.incomingEdge ? "进入本步：" + short(step.incomingEdge.evidence || "静态源码关系", 220) : "",
       step.outgoingEdge ? "下一步：" + short(step.outgoingEdge.evidence || "静态源码关系", 220) : ""
@@ -336,7 +385,7 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
         $("add-path").focus();
         return;
       }
-      sync(getContext()); panel.open = true; setMode("recommended"); useSelected();
+      sync(getContext()); panel.open = true; showBusiness(false); setMode("recommended"); useSelected();
       $("guide-recommended-tab").focus();
     });
     $("path-panel").addEventListener("toggle", () => { if ($("path-panel").open) render(); });
@@ -349,6 +398,11 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
         setMode(event.key === "Home" ? "recommended" : event.key === "End" ? "custom" : mode === "recommended" ? "custom" : "recommended", true);
       });
     }
+    $("business-toggle").addEventListener("click", () => {
+      showBusiness($("business-panel").hidden);
+      if (!$("business-panel").hidden && getContext().selectedNodeId) useSelected();
+      else render();
+    });
     $("guide-use-selected").addEventListener("click", useSelected);
     $("guide-refresh").addEventListener("click", () => { recommendationKey = null; setStatus(""); render(); });
     for (const which of ["source", "target"]) {
@@ -378,5 +432,5 @@ export function createReadingGuide({ getContext, onApplyRoute, onSelectStep, onC
     $("flow-explain").addEventListener("click", () => explain(false));
     $("path-to-reading").addEventListener("click", writeSummary);
   }
-  return { render, install, updateActions, reset() { projectId = undefined; snapshotId = undefined; graph = undefined; } };
+  return { render, install, applyRoute, openBusiness, updateActions, reset() { projectId = undefined; snapshotId = undefined; graph = undefined; } };
 }
