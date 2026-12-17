@@ -44,7 +44,7 @@ const ui = {
   viewDirty: false, settingsDirty: false, settingsEditVersion: 0, settingsFeedback: null, analysisSettingsDirty: false, analysisSettingsEditVersion: 0, globalModelUpdate: null, migration: null, toastTimer: null, fitPending: false, lastErrorType: null, importBundle: null, windowUnsupported: false, staleRecovery: null, staleRecoveryCutoff: null, graphRecovery: null, selectionVersion: 0, bannerOwner: null,
   bannerNotice: null, dismissedBanners: new Set(), bannerRequests: new Map(),
   sourceNavigationRequest: null, sourceNavigationRetry: null,
-  graphSelection: new Set(), suppressGraphMenuUntil: 0
+  graphSelection: new Set(), suppressGraphMenuUntil: 0, hideExternalEdges: false
 };
 const sourceComments = installSourceCommentTooltip({
   container: $("graph-nodes"), tooltip: $("source-comment-tooltip"), readNode: id => graphIndex.nodes.get(id),
@@ -1258,6 +1258,7 @@ function readFiltersFromView(restoreGroups = true) {
   ui.candidates = !filters.includes("confirmed-only");
   ui.showExternalUsers = !filters.includes("hide-external-users");
   ui.allEdges = filters.includes("all-edges");
+  ui.hideExternalEdges = filters.includes("hide-external-edges");
   ui.direction = filters.find(f => f.startsWith("direction:"))?.slice(10) || null;
   ui.inspectorPinned = filters.includes("inspector:pinned");
   ui.analysisScope = null;
@@ -1275,6 +1276,7 @@ function updateFilters() {
   view.filters = ["kind:" + ui.kind, "edge:" + ui.edgeKind, ...(ui.candidates ? [] : ["confirmed-only"]),
     ...(ui.direction ? ["direction:" + ui.direction] : []), ...(ui.allEdges ? ["all-edges"] : []),
     ...(ui.showExternalUsers ? [] : ["hide-external-users"]),
+    ...(ui.hideExternalEdges ? ["hide-external-edges"] : []),
     ...(ui.scopeMode === "file-relations" ? ["scope:file-relations"] : []),
     ...(ui.scopeMode === "path-relations" && ui.analysisScope ? ["scope:path-relations",
       "scope-kind:" + ui.analysisScope.kind, "scope-path:" + encodeURIComponent(ui.analysisScope.path)] : []),
@@ -1310,7 +1312,10 @@ function resizeMapDisplay(change) {
 }
 function setInspectorOpen(open) {
   if (ui.inspectorOpen === open) return;
-  resizeMapDisplay(() => { ui.inspectorOpen = open; });
+  // 阅读栏只改变画布可用宽度，保留左上角原点和当前缩放。
+  ui.inspectorOpen = open;
+  updateMapChrome();
+  applyPanelWidths();
 }
 function openNodeDetailDialog() {
   if (!ui.canvasMaximized || ui.tab !== "map" || !selectedNode() || activeEdge()) return;
@@ -1631,7 +1636,8 @@ function renderArchitectureOverview() {
   });
 }
 function graphOptions() {
-  return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction, scopeMode: ui.scopeMode, analysisScope: ui.analysisScope, showExternalUsers: ui.showExternalUsers };
+  return { kind: ui.kind, edgeKind: ui.edgeKind, candidates: ui.candidates, direction: ui.direction, scopeMode: ui.scopeMode,
+    analysisScope: ui.analysisScope, showExternalUsers: ui.showExternalUsers, hideExternalEdges: ui.hideExternalEdges };
 }
 function nodeCardLines(node, density) {
   if (density === "compact") return [];
@@ -1697,6 +1703,7 @@ function renderMap() {
   $("graph-empty").querySelector("p").textContent = state.graph ? "调整搜索、过滤或聚焦范围，或恢复隐藏节点。" : "这里仅展示项目的真实结构和证据。";
   $("graph-info").textContent = !empty ? ui.visible.nodes.length + " 个节点 · " + ui.drawnEdges + " / " + ui.visible.edges.length + " 条连线" +
     (ui.drawnEdges < ui.visible.edges.length ? " · 选中节点展开关系" : "") +
+    (ui.hideExternalEdges ? " · 外部依赖连线已隐藏" : "") +
     (ui.visible.fileScope ? " · " + (ui.analysisScope?.kind === "package" ? "包" : ui.analysisScope ? "目录" : "文件") + "直接关联" : "") +
     (ui.visible.truncated ? " · 画布显示前 " + GRAPH_LIMIT + " 个，请聚焦或搜索" : "") : "";
   const budgetNotice = analysisBudgetNotice(state), demandCoverage = onDemandCoverageText(state.graph?.coverage);
@@ -1960,7 +1967,7 @@ function renderSvg() {
       "aria-pressed": String(graphSelected),
       "aria-label": label(node.kind) + " " + (node.qualifiedName || node.name) + (sourceContext ? "；" + sourceContext : "") +
         (comment.summary ? "；源码注释：" + comment.summary : "") +
-        (node.external ? "，外部依赖，仅预览" : "") + "；Ctrl或Command点击多选，拖动选中节点整体移动；Enter 阅读节点，空格展开；最大化时双击查看详情；右键或 Shift+F10 打开节点菜单" });
+        (node.external ? "，外部依赖，仅预览" : "") + "；Ctrl或Command点击多选节点及可见直接子节点，拖动选中节点整体移动；Enter 阅读节点，空格展开；最大化时双击查看详情；右键或 Shift+F10 打开节点菜单" });
     const name = svgElement("text", { class: "node-name", x: 14, y: 27 }, node.name);
     const meta = svgElement("text", { class: "node-meta", x: 14, y: isFile ? 46 : 47 });
     const type = svgElement("tspan", { class: "node-type" }, label(node.kind));
@@ -2027,7 +2034,7 @@ function renderSvg() {
     group.addEventListener("click", event => {
       if (event.detail === 0 && !event.target.closest(".node-expand")) {
         if (event.ctrlKey || event.metaKey) toggleGraphSelection(node.id);
-        else selectNode(node.id);
+        else selectGraphNode(node.id);
       }
     });
     group.addEventListener("keydown", event => {
@@ -2036,7 +2043,7 @@ function renderSvg() {
         event.preventDefault(); event.stopPropagation(); toggleGraphSelection(node.id); return;
       }
       if (event.key === "Enter") {
-        event.preventDefault(); selectNode(node.id); if (ui.canvasMaximized) openNodeDetailDialog();
+        event.preventDefault(); selectGraphNode(node.id); if (ui.canvasMaximized) openNodeDetailDialog();
       }
       if (event.key === " ") { event.preventDefault(); toggleExpansion(node.id); }
     });
@@ -2230,6 +2237,7 @@ function openNodeMenu(event, nodeElement, surface, keyboard = false) {
   action.disabled = !connected || !canOpenSource(node);
   const children = $("node-context-children");
   children.disabled = !nodeExpansion(node).children.some(id => ui.graphNodes.has(id));
+  $("node-context-external-edges").querySelector("span").textContent = ui.hideExternalEdges ? "显示外部依赖连线" : "隐藏外部依赖连线";
   children.title = children.disabled ? "画布上没有可见的直接子节点" : "将画布上可见的直接子节点加入当前选区";
   action.title = action.disabled ? node.external ? "外部源码仅支持 Atlas 内预览" : "此节点没有可定位的源码" : "在编辑器中定位 " + node.name;
   $("node-context-pin").querySelector("span").textContent = view.pinned.includes(node.id) ? "取消保留" : "保留节点";
@@ -2258,9 +2266,10 @@ function setupNodeMenu() {
   const analyze = $("node-context-analyze");
   analyze.prepend(icon("code"));
   const children = $("node-context-children");
-  for (const item of menu.querySelectorAll("[data-node-action], #node-context-children, #node-context-impact, #node-context-trace")) {
+  const externalEdges = $("node-context-external-edges");
+  for (const item of menu.querySelectorAll("[data-node-action], #node-context-children, #node-context-external-edges, #node-context-impact, #node-context-trace")) {
     const controlId = item.dataset.nodeAction;
-    item.prepend(icon(item.id === "node-context-impact" ? "target" : item.id === "node-context-trace" ? "list" : item === children ? "children" : ({ "focus-node": "target", upstream: "back", downstream: "chevron",
+    item.prepend(icon(item.id === "node-context-impact" ? "target" : item.id === "node-context-trace" ? "list" : item === children || item === externalEdges ? "children" : ({ "focus-node": "target", upstream: "back", downstream: "chevron",
       "pin-node": "pin", "hide-node": "minimize", "add-path": "journal" })[controlId]));
     item.addEventListener("click", () => {
       const target = ui.nodeMenu;
@@ -2270,6 +2279,12 @@ function setupNodeMenu() {
       if (target.projectId !== currentProject(state) || target.snapshotId !== snapshot(state) ||
           !graphIndex.nodes.has(target.nodeId)) {
         toast("项目地图已更新，请在新节点上重新选择操作。", "warning"); return;
+      }
+      if (item === externalEdges) {
+        ui.hideExternalEdges = !ui.hideExternalEdges;
+        markViewDirty();
+        renderMap();
+        return;
       }
       if (item === children) {
         const ids = nodeExpansion(graphIndex.nodes.get(target.nodeId)).children;
@@ -2383,18 +2398,33 @@ function updateGraphSelection(ids = ui.graphSelection) {
     count.textContent = "已选 " + ui.graphSelection.size + " 个节点 · 拖动任一节点整体移动";
   }
 }
+function graphSelectionGroup(id, expandedOnly = false) {
+  const node = graphIndex.nodes.get(id);
+  if (!node) return [];
+  const expansion = nodeExpansion(node);
+  if (expandedOnly && (expansion.semanticEntry || !view.expanded.includes(id))) return [id];
+  return [id, ...expansion.children.filter(child => ui.graphNodes.has(child))];
+}
+function selectGraphNode(id) {
+  selectNode(id, false, graphSelectionGroup(id, true));
+}
 function toggleGraphSelection(id) {
   sourceComments.hide(); closeNodeMenu();
   const ids = new Set(ui.graphSelection);
-  if (ids.has(id)) ids.delete(id); else ids.add(id);
+  const group = graphSelectionGroup(id);
+  const remove = group.every(member => ids.has(member));
+  for (const member of group) {
+    if (remove) ids.delete(member);
+    else ids.add(member);
+  }
   updateGraphSelection(ids);
 }
-function selectNode(id, reveal = false) {
+function selectNode(id, reveal = false, selection = [id]) {
   const node = graphIndex.nodes.get(id);
   if (!node) return;
   explorer.reveal(id);
   explorer.record(id);
-  ui.graphSelection = new Set([id]);
+  ui.graphSelection = new Set(selection);
   const navigationRetry = sourceNavigationNeedsRead(node) ? ui.sourceNavigationRetry : null;
   ui.selectionVersion++;
   const changed = view.selectedNode !== id;
@@ -3872,7 +3902,7 @@ function setupGraphGestures() {
         const position = ui.layout?.positions.get(completed.nodeId);
         const screen = !ui.canvasMaximized && !ui.inspectorOpen && !ui.inspectorPinned && position ?
           { x: position.x * view.zoom + view.panX, y: position.y * view.zoom + view.panY } : null;
-        selectNode(completed.nodeId);
+        selectGraphNode(completed.nodeId);
         if (screen) keepNodePosition(completed.nodeId, screen);
         nodeClicks = nextClicks;
         if (repeated) {
@@ -3881,7 +3911,7 @@ function setupGraphGestures() {
         }
         if (!ui.nodeDetailOpen) ui.graphNodes.get(completed.nodeId)?.focus({ preventScroll: true });
       } else {
-        updateGraphSelection(new Set());
+        updateGraphSelection(!completed.edgeId && view.selectedNode ? [view.selectedNode] : []);
         if (completed.edgeId) {
           const key = currentProject(state) + ":" + snapshot(state), at = performance.now();
           const repeated = edgeClicks?.id === completed.edgeId && edgeClicks.key === key &&

@@ -2571,7 +2571,10 @@ async function verifyCanvasPanel(page) {
   await page.locator("#inspector-splitter").focus(); await page.keyboard.press("ArrowLeft"); await settle();
   const originalWidth = await page.locator("#inspector").evaluate(node => node.getBoundingClientRect().width);
   const originalGraphWidth = await page.locator("#graph-viewport").evaluate(node => node.getBoundingClientRect().width);
+  const graphTransform = () => page.locator("#graph-transform").getAttribute("transform");
+  const originalTransform = await graphTransform();
   await blankClick();
+  check(await graphTransform() === originalTransform, "收起阅读栏保持关系图位置和缩放");
   check(await page.locator("#inspector").isHidden() && await page.locator("#inspector-splitter").isHidden() &&
     await page.locator('.graph-node[data-node-id="unrelated-fn"]').getAttribute("class").then(value => value.includes("selected")) &&
     await page.locator("#graph-viewport").evaluate(node => node.getBoundingClientRect().width) > originalGraphWidth + originalWidth - 2,

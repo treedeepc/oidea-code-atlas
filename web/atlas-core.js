@@ -958,6 +958,7 @@ function visibleEdges(graph, displayed, view, options, index, scope = null) {
       options.edgeKind && options.edgeKind !== "all" && edge.kind !== options.edgeKind) continue;
     const fromNode = index.nodes.get(edge.from), toNode = index.nodes.get(edge.to);
     if (!fromNode || !toNode) continue;
+    if (options.hideExternalEdges && Boolean(fromNode.external) !== Boolean(toNode.external)) continue;
     const projectEndpoints = edge.kind !== "contains" &&
       (scope?.projectRelations || fromNode.external || toNode.external);
     const from = projectEndpoints ? nearest(edge.from) : ids.has(edge.from) ? edge.from : null;

@@ -1,5 +1,11 @@
 # Release Notes
 
+## 0.1.45 · 2026-12-17
+
+- Keep the graph in place when opening or closing the reading panel.
+- Click an expanded parent to select it and its visible direct children. Ctrl-click or Command-click to add or remove a group.
+- Hide or restore links between the project and external dependencies from any node's context menu. Save the view to retain this preference.
+
 ## 0.1.44 · 2026-12-17
 
 - Fit long labels and source comments before showing the graph after directory or reading views. Recheck widths when the graph becomes visible or fonts finish loading.

@@ -264,6 +264,20 @@ describe("图可见性与有界证据", () => {
     expect(ids(visible.nodes)).not.toContain("dep-fn");
     expect(label("new-language-kind")).toBe("new-language-kind");
   });
+  test("隐藏外部依赖连线在投影前生效，保留两侧内部结构和节点", () => {
+    const { graph } = makeFixture(), view = baseView(graph);
+    graph.edges.push({ id: "external-call", from: "pkg", to: "dep-fn", kind: "calls", confidence: "confirmed" });
+    const original = visibleGraph(graph, view);
+    expect(original.edges.find(edge => edge.id === "external-call")?.to).toBe("dep");
+    const filtered = visibleGraph(graph, view, { hideExternalEdges: true });
+    expect(ids(filtered.nodes)).toEqual(ids(original.nodes));
+    expect(ids(filtered.edges)).not.toContain("external-call");
+    expect(ids(filtered.edges)).not.toContain("dependency");
+    view.expanded.push("dep");
+    const expanded = visibleGraph(graph, view, { hideExternalEdges: true });
+    expect(ids(expanded.edges)).toContain("contains-dep-fn");
+    expect(ids(expanded.edges)).toContain("contains-pkg");
+  });
   test("显式展开模块才显示其函数；隐藏祖先也隐藏固定后代", () => {
     const { graph } = makeFixture(), view = baseView(graph);
     view.expanded.push("index");

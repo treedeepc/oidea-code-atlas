@@ -57,15 +57,15 @@ export async function verifyMultiSelect(page, check, screenshots) {
   await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
   await controlClick("multi-a"); await controlClick("multi-b");
-  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b"]) &&
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b", "multi-child"]) &&
     await node("multi-a").getAttribute("aria-pressed") === "true" &&
     await page.locator("#graph-selection-count").isVisible() &&
     await page.evaluate(count => window.__ATLAS_TEST__.messages.length === count, readsBefore),
-    "Ctrl点击增选两个节点，不触发阅读请求、分析或源码跳转");
+    "Ctrl点击加入节点及可见直接子节点，不触发阅读请求、分析或源码跳转");
   await controlClick("multi-a");
-  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-b"]), "Ctrl再次点击移除该节点");
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-b"]), "Ctrl再次点击移除整组，保留其他节点");
   await controlClick("multi-a", "Meta");
-  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b"]) &&
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b", "multi-child"]) &&
     !await page.locator("#node-detail-dialog").isVisible(),
     "Command兼容多选且修饰点击不误触双击详情或聚焦");
 
@@ -79,12 +79,13 @@ export async function verifyMultiSelect(page, check, screenshots) {
     near(during["multi-a"].y - before["multi-a"].y, 26 / zoom) &&
     near(during["multi-b"].x - before["multi-b"].x, 52 / zoom) &&
     near(during["multi-b"].y - before["multi-b"].y, 26 / zoom) &&
+    near(during["multi-child"].x - before["multi-child"].x, 52 / zoom) &&
     near(during["multi-b"].x - during["multi-a"].x, before["multi-b"].x - before["multi-a"].x) &&
     JSON.stringify(during["multi-c"]) === JSON.stringify(before["multi-c"]) &&
     await page.locator('[data-edge-id="multi-call"]').getAttribute("d") !== routeBefore,
     "0.65倍缩放下拖动任一选中节点，整组位移一致、相对位置不变、外部节点不动且连线实时跟随");
   await page.mouse.up();
-  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b"]) &&
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b", "multi-child"]) &&
     !await page.locator("#source-comment-tooltip").isVisible(),
     "释放多选拖动保留选择，不触发悬浮预览、阅读或双击");
   await page.locator("#save-view").click();
@@ -113,7 +114,7 @@ export async function verifyMultiSelect(page, check, screenshots) {
   await page.mouse.move(blank.x + 30, blank.y - 10, { steps: 3 }); await page.mouse.up();
   const panAfter = await transform();
   check(near(panAfter.x - panBefore.x, 30) && near(panAfter.y - panBefore.y, -10) &&
-    JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b"]),
+    JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b", "multi-child"]),
     "普通空白拖动仍平移画布并保留多选，不变成框选");
 
   const bounds = await Promise.all(["multi-a", "multi-b"].map(id => box(id).boundingBox()));
@@ -135,7 +136,14 @@ export async function verifyMultiSelect(page, check, screenshots) {
   check((await chosen()).length === 0 && !await page.locator("#graph-selection-count").isVisible(),
     "Escape清除多选，不修改坐标或阅读草稿");
 
-  await controlClick("multi-a"); await controlClick("multi-child");
+  await controlClick("multi-a");
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-child"]), "Ctrl点击自动选中直接子节点");
+  await box("root").click();
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-b", "multi-c", "root"]),
+    "单击展开的根节点选中本人及直接子节点，排除孙节点");
+  await box("multi-a").click();
+  check(JSON.stringify(await chosen()) === JSON.stringify(["multi-a", "multi-child"]) &&
+    (await page.locator("#inspector-title").textContent()).includes("模块 A"), "单击展开的父节点同时选中子节点，阅读栏显示父节点");
   await node("multi-a").locator(".node-expand").click();
   check(await node("multi-child").count() === 0 && JSON.stringify(await chosen()) === JSON.stringify(["multi-a"]),
     "折叠父节点后移除不可见的子节点选择");
@@ -169,4 +177,24 @@ export async function verifyMultiSelect(page, check, screenshots) {
   });
   check((await chosen()).length === 0 && !await page.locator("#graph-selection-count").isVisible(),
     "切换项目即使节点ID相同也不继承旧项目多选");
+  await page.evaluate(dep => {
+    const memory = window.__ATLAS_TEST__;
+    memory.state.graph.nodes.push(dep);
+    memory.state.graph.edges.push({ id: "external-call", from: "multi-a", to: dep.id,
+      kind: "calls", confidence: "confirmed", conditions: [] });
+    memory.state.graph.snapshotId = "external-edge-test";
+    memory.pushState();
+  }, makeFixture().graph.nodes.find(item => item.id === "dep"));
+  await page.locator("#show-all-edges").check();
+  const external = page.locator('[data-edge-id="external-call"]');
+  const toggle = page.locator("#node-context-external-edges");
+  await external.waitFor();
+  await box("multi-a").click({ button: "right" });
+  await toggle.click();
+  check(await external.count() === 0 && await node("dep").count() === 1 &&
+    await page.locator('[data-edge-id="multi-call"]').count() === 1, "隐藏外部依赖连线保留节点和项目内部连线");
+  await box("multi-b").click({ button: "right" });
+  check(await toggle.textContent() === "显示外部依赖连线", "任意节点均可恢复外部依赖连线");
+  await toggle.click();
+  check(await external.count() === 1, "恢复外部依赖连线");
 }
