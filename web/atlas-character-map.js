@@ -1,8 +1,12 @@
 import { plausibleName } from "./atlas-person.js";
 
+function relationKind(link) {
+  return link.ai ? "ai" : link.label === "同句出现" ? "together" : "typed";
+}
+
 // Each unordered pair gets one line. Keep the directional claims and their
 // evidence separately so a later chapter can change a relationship.
-export function characterNetwork(local, rows, chapter, fixed = []) {
+export function characterNetwork(local, rows, chapter, fixed = [], palette = new Map()) {
   const pairs = new Map(), cast = new Set(fixed);
   const counts = new Map(local.people.map(p => [p.name,p.count]));
   function connect(a,b,claim) {
@@ -12,7 +16,6 @@ export function characterNetwork(local, rows, chapter, fixed = []) {
     edge.claims.push(claim);
     edge.weight += claim.count;
     if (claim.ai) edge.ai = true;
-    if (claim.label !== "同句出现") edge.typed = true;
     pairs.set(key,edge);
   }
   const excluded = new Set(), reviewed = new Set(), corrections = [];
@@ -36,7 +39,8 @@ export function characterNetwork(local, rows, chapter, fixed = []) {
     if (excluded.has(personKey(row.chapter,a)) || excluded.has(personKey(row.chapter,b))) continue;
     reviewed.add(pairKey(row.chapter,a,b));
     const passages = [{chapter:row.chapter,paragraph:row.paragraph,text:row.quote}];
-    connect(a,b,{a,b,label:row.detail,ai:true,count:1,passages});
+    const label = (typeof row.relationship === "string" && row.relationship.trim()) || (row.detail.length <= 12 ? row.detail : "关系未明");
+    connect(a,b,{a,b,label,detail:row.detail===label ? "" : row.detail,ai:true,count:1,passages});
   }
   for (const link of local.links) {
     const {a,b} = link;
@@ -57,9 +61,20 @@ export function characterNetwork(local, rows, chapter, fixed = []) {
     edge.from = person(edge.a);
     edge.to = person(edge.b);
     edge.claims.sort((a,b)=>Number(!!b.ai)-Number(!!a.ai) || b.passages[0].chapter-a.passages[0].chapter);
-    edge.label = (edge.claims.find(c=>c.ai) || edge.claims.find(c=>c.label !== "同句出现") || edge.claims[0]).label;
+    const primary = edge.claims.find(c=>c.ai) || edge.claims.find(c=>c.label !== "同句出现") || edge.claims[0];
+    edge.label = primary.label;
+    edge.kind = relationKind(primary);
   }
   const people = [...nodes.values()].sort((a,b)=>b.count-a.count || b.degree-a.degree);
+  // Keep existing colors when changing chapter, filtering the cast or adding AI edges.
+  for (const person of people) {
+    if (!palette.has(person.name)) {
+      const i = palette.size;
+      const hue = (214 + i * 137.508) % 360;
+      palette.set(person.name, "hsl("+hue.toFixed(3)+" "+(62+i%3*7)+"% "+(41+i%4*4)+"%)");
+    }
+    person.color = palette.get(person.name);
+  }
   return {people,edges,corrections};
 }
 
@@ -144,6 +159,20 @@ function interactive(el, name, select) {
   };
 }
 
+// Preserve the order of the book. Co-occurrence alone is not a relationship.
+export function relationshipDigest(edge) {
+  const entries = edge.claims.flatMap(c=>c.passages.map(item=>({
+    ...item, ai:Boolean(c.ai), label:c.label, detail:c.detail, a:c.a, b:c.b,
+  }))).sort((a,b)=>a.chapter-b.chapter || a.paragraph-b.paragraph);
+  const chapters = new Set(entries.map(x=>x.chapter)).size;
+  const labels = [...new Set(entries.filter(x=>edge.ai ? x.ai : x.label!=="同句出现").map(x=>x.label))];
+  const summary = labels.length
+    ? "涉及 "+chapters+" 章，"+(edge.ai ? "含 AI 解读" : "根据原文关键词推测")+"。"
+    : "两人在 "+chapters+" 章中同句出现，具体关系尚待核实。";
+  const latest = entries.findLast(item=>item.ai && item.detail);
+  return {entries,summary,labels,latest};
+}
+
 export function drawCharacterMap(parent, network, {go, title, selected, choose, highlights}) {
   const {people,edges} = network;
   arrangeCharacters(network);
@@ -162,7 +191,16 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
   const info = element("div",null,"map-info");
   const evidence = element("div",null,"map-passages");
   const legend = element("div",null,"map-legend");
-  legend.append(element("span","AI 关系","ai"),element("span","本地推测","typed"),element("span","同句出现","together"));
+  legend.setAttribute("role","group");
+  legend.setAttribute("aria-label","突出显示关系类型");
+  const kinds = {ai:"AI 关系",typed:"本地推测",together:"同句出现"};
+  let highlighted;
+  const choices = Object.entries(kinds).map(([kind,label])=>{
+    const choice = button(legend,label,()=>select(null,null,highlighted===kind ? null : kind));
+    choice.className = kind;
+    choice.disabled = !edges.some(e=>e.kind===kind);
+    return {kind,choice};
+  });
   container.prepend(bar);
   container.append(legend,info,evidence);
   parent.append(container,dialog);
@@ -210,31 +248,55 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
     expand.textContent = "全窗口";
     fit();
   };
-  function select(p,edge) {
+  function select(p,edge,kind) {
+    highlighted=kind;
+    for (const {kind,choice} of choices) {
+      const on = highlighted===kind;
+      choice.setAttribute("aria-pressed",String(on));
+      choice.title = choice.disabled ? "暂无此类连线" : on ? "取消高亮，恢复原图" : "高亮此类关系和相关人物，其他内容变暗";
+    }
     active=p; pair=edge;
     picker.value = p?.name || "";
     choose(picker.value);
-    const related = pair ? [pair] : active ? edges.filter(e=>e.from===p || e.to===p) : edges;
+    const related = highlighted ? edges.filter(e=>e.kind===highlighted)
+      : pair ? [pair] : active ? edges.filter(e=>e.from===p || e.to===p) : edges;
     if (pair && dialog.open && dialog.classList.contains("canvas-only")) hideList.click();
-    const marking = !pair && !active && highlights;
+    const marking = !pair && !active && !highlighted && highlights;
     const near = new Set(related.flatMap(e=>[e.from,e.to]));
     for (const n of people) {
       const dim = marking ? !highlights.has(n.name) : !near.has(n);
       n.el.setAttribute("class","map-person " + (n===active ? "graph-center" : "graph-peer") + (dim ? " faded" : marking ? " in-chapter" : ""));
     }
     for (const e of edges) {
-      const on = pair ? pair===e : active && (e.from===active || e.to===active);
+      const on = highlighted ? e.kind===highlighted : pair ? pair===e : active && (e.from===active || e.to===active);
       e.hot = !!on;
       e.line.classList.toggle("hot",e.hot);
-      e.line.classList.toggle("faded",marking ? !(highlights.has(e.a) && highlights.has(e.b)) : !!(pair || active) && !on);
+      e.line.classList.toggle("faded",marking ? !(highlights.has(e.a) && highlights.has(e.b)) : !!(pair || active || highlighted) && !on);
     }
     info.replaceChildren();
-    const caption = pair ? pair.a+" ↔ "+pair.b : active ? active.name+" · "+related.length+" 条关系"
+    const caption = highlighted ? kinds[highlighted]+" · "+near.size+" 人 · "+related.length+" 条连线" : active ? active.name+" · "+related.length+" 条关系"
       : (marking ? "本章高亮 "+people.filter(p=>highlights.has(p.name)).length+" 人 · " : "")+people.length+" 人 · "+edges.length+" 条连线";
-    info.append(element("strong",caption));
-    if (pair || active) button(info,"查看全部",()=>select());
-    const claims = related.filter(e=> !marking || highlights.has(e.a) || highlights.has(e.b)).flatMap(e=>e.claims).sort((a,b)=>Number(!!b.ai)-Number(!!a.ai) || b.passages.length-a.passages.length || b.count-a.count);
+    if (pair) {
+      const names = element("strong",null,"pair-names");
+      for (const person of [pair.from,pair.to]) {
+        if (names.childNodes.length) names.append(" ↔ ");
+        const name = element("b",person.name);
+        name.style.setProperty("--person-color",person.color);
+        names.append(name);
+      }
+      info.append(names);
+    } else info.append(element("strong",caption));
+    if (pair || active || highlighted) button(info,"查看全部",()=>select());
+    const claims = related.filter(e=> !marking || highlights.has(e.a) || highlights.has(e.b)).flatMap(e=>e.claims)
+      .filter(c=>!highlighted || relationKind(c)===highlighted)
+      .sort((a,b)=>Number(!!b.ai)-Number(!!a.ai) || b.passages.length-a.passages.length || b.count-a.count);
     evidence.replaceChildren();
+    if (pair) {
+      showDigest(pair);
+      evidence.scrollTop=0;
+      paint();
+      return;
+    }
     let shown=0;
     function more() {
       for (const c of claims.slice(shown,shown+24)) {
@@ -244,6 +306,7 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
         box.append(element("summary",source+c.a+" ─ "+c.label+" ─ "+c.b+amount));
         box.ontoggle = () => {
           if (!box.open || box.childElementCount>1) return;
+          if (c.detail) box.append(element("div",c.detail,"relation-detail"));
           for (const item of c.passages) {
             const b = button(box,item.chapter+" · "+title(item.chapter)+" · 第 "+item.paragraph+" 段",()=>{
               if (dialog.open) dialog.close();
@@ -252,7 +315,6 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
             b.append(element("span",item.text));
           }
         };
-        if (pair) box.open=true;
         evidence.append(box);
       }
       shown+=24;
@@ -262,6 +324,35 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
     evidence.scrollTop=0;
     paint();
   }
+  function showDigest(edge) {
+    const {entries,labels,summary,latest} = relationshipDigest(edge);
+    const card = element("section",null,"relation-digest");
+    card.setAttribute("aria-label","关系摘要");
+    card.setAttribute("aria-live","polite");
+    card.append(element("strong","关系摘要"),element("div",labels.join("、") || "同句出现","digest-label"));
+    if (latest) card.append(element("div","第 "+latest.chapter+" 章 · "+latest.detail,"relation-detail"));
+    card.append(element("small",summary));
+    evidence.append(card);
+    let shown=0;
+    function more() {
+      for (const item of entries.slice(shown,shown+12)) {
+        const source = item.ai ? "AI 解读" : item.label==="同句出现" ? "原文" : "本地推测";
+        const entry = button(evidence,"",()=>{
+          if (dialog.open) dialog.close();
+          go(item.chapter,item.paragraph);
+        });
+        entry.className="digest-passage";
+        entry.append(element("small",item.chapter+" · "+title(item.chapter)+" · 第 "+item.paragraph+" 段 ↗"),
+          element("strong",source+" · "+item.a+" ─ "+item.label+" ─ "+item.b));
+        if (item.detail && item!==latest) entry.append(element("div",item.detail,"relation-detail"));
+        entry.append(element("span",item.text));
+      }
+      shown+=12;
+      if (shown<entries.length) button(evidence,"更多原文",e=>{ e.currentTarget.remove(); more(); });
+    }
+    more();
+    if (!dialog.open) evidence.querySelector(".digest-passage")?.scrollIntoView({block:"nearest"});
+  }
   picker.onchange = () => {
     const p = people.find(n=>n.name===picker.value);
     if (p) { tx=svg.clientWidth/2-p.x*scale; ty=svg.clientHeight/2-p.y*scale; }
@@ -270,12 +361,16 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
   };
 
   const targets = new Map();
+  // A continuous hit area also spans the gaps in dashed lines.
   for (const e of edges) {
-    const kind = e.ai ? "ai" : e.typed ? "typed" : "together";
-    e.line = shape(svg,"path","map-line "+kind);
+    e.hit = shape(svg,"line","map-edge-hit");
+    targets.set(e.hit,{activate:()=>select(null,e)});
+  }
+  for (const e of edges) {
+    e.line = shape(svg,"path","map-line "+e.kind+(e.label==="关系未明" ? " uncertain" : ""));
     e.line.style.strokeWidth = Math.min(4,1+Math.log2(1+e.weight)*.5);
     const activate = ()=>select(null,e);
-    interactive(e.line,e.a+" · "+e.label+" · "+e.b,activate);
+    interactive(e.line,e.a+" · "+e.label+" · "+e.b+(e.claims[0].detail ? "。"+e.claims[0].detail : ""),activate);
     targets.set(e.line,{activate});
   }
   for (const e of edges) {
@@ -285,8 +380,9 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
   }
   for (const p of [...people].reverse()) {
     p.el = shape(svg,"g","map-person");
+    p.el.style.setProperty("--person-color",p.color);
     p.radius = 6 + Math.min(11,Math.log2(p.degree+1)*2);
-    p.dot = shape(p.el,"circle","map-dot"+(p.degree>=5 ? " hub" : ""));
+    p.dot = shape(p.el,"circle","map-dot");
     const caption = p.name.length>8 ? p.name.slice(0,7)+"…" : p.name;
     p.text = shape(p.el,"text","map-name",caption);
     p.text.setAttribute("y",p.radius+15);
@@ -315,12 +411,12 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
       p.dot.setAttribute("r",p.r);
       if (x>=-20 && x<=width+20 && y>=-20 && y<=height+20) dots.push({x,y:y+4,r:p.r});
     }
-    const priority = p=>p===active || (pair && (p===pair.from || p===pair.to)) || (!active && !pair && highlights?.has(p.name));
+    const priority = p=>highlighted ? !p.el.classList.contains("faded") : p===active || (pair && (p===pair.from || p===pair.to)) || (!active && !pair && highlights?.has(p.name));
     for (const first of [true,false]) for (const [i,p] of people.entries()) {
       if (!!priority(p)!==first) continue;
       const x=screenX(p), y=screenY(p), w=p.text.textContent.length*6.6+3;
       const slots=[[0,p.r+14],[0,-p.r-7],[p.r+3+w,4],[-p.r-3-w,4]];
-      const important = first || (i<8 && !active && !pair && !highlights);
+      const important = first || (i<8 && !active && !pair && !highlights && !highlighted);
       const visible = slots.filter(([dx,dy])=>x+dx>=w && x+dx<=width-w && y+dy>=13 && y+dy<height-2);
       let slot=visible.find(([dx,dy])=>!occupied(x+dx,y+dy,w));
       if (!slot && important) slot=visible.find(([dx,dy])=>!occupied(x+dx,y+dy,w,false));
@@ -332,8 +428,10 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
     }
     for (const e of edges) {
       const x=screenX(e.from), y=screenY(e.from), u=screenX(e.to), v=screenY(e.to);
+      e.hit.setAttribute("x1",x); e.hit.setAttribute("y1",y);
+      e.hit.setAttribute("x2",u); e.hit.setAttribute("y2",v);
       e.line.setAttribute("d","M"+x+" "+y+" L"+u+" "+v);
-      if (e===pair || e.hot || edges.length<10 || (e.ai && !active && !pair)) {
+      if (e.hot || (!active && !pair && !highlighted && !e.line.classList.contains("faded") && (edges.length<10 || e.ai))) {
         e.text.setAttribute("x",(x+u)/2);
         e.text.setAttribute("y",(y+v)/2-4);
         label(e.text,(x+u)/2,(y+v)/2-4,e===pair);
@@ -347,7 +445,7 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
   };
   svg.onpointerdown = e => {
     if (e.button!==0 || drag) return;
-    const hit=targets.get(e.target.closest("g,path,text.map-caption"));
+    const hit=targets.get(e.target.closest("g,path,line,text.map-caption"));
     const p=hit?.p;
     drag={id:e.pointerId,hit,x:e.clientX,y:e.clientY,left:p?.x ?? tx,top:p?.y ?? ty};
     svg.setPointerCapture(e.pointerId);

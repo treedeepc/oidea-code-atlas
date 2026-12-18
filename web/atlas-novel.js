@@ -173,6 +173,16 @@ function detect(lines) {
   return [...names];
 }
 
+// A long sentence may introduce both people after the opening excerpt.
+function pairExcerpt(sentence, a, b, evidence) {
+  if (sentence.length<=110 || (evidence.text.includes(a) && evidence.text.includes(b))) return evidence;
+  const [first,last] = [sentence.indexOf(a),sentence.indexOf(b)].sort((x,y)=>x-y);
+  const cut = (start,end) => (start>0 ? "…" : "")+sentence.slice(Math.max(0,start),end)+(end<sentence.length ? "…" : "");
+  const text = last-first<=90 ? cut(first-35,last+55)
+    : cut(first-20,first+45)+" "+cut(last-20,last+45);
+  return {index:evidence.index,text};
+}
+
 // Only retain bounded excerpts and paragraph references, never HTML from the book.
 export function analyze(lines, fixed = [], recurring = []) {
   const candidates = fixed.length ? fixed : [...new Set([...detect(lines), ...recurring])];
@@ -205,7 +215,7 @@ export function analyze(lines, fixed = [], recurring = []) {
         present.sort();
         for (const [i, a] of present.entries()) for (const b of present.slice(i + 1)) {
           const key = JSON.stringify([a, b, label]);
-          const item = links.get(key) || { a, b, label: label || "同句出现", count: 0, evidence };
+          const item = links.get(key) || { a, b, label: label || "同句出现", count: 0, evidence:pairExcerpt(sentence,a,b,evidence) };
           item.count++;
           links.set(key, item);
         }
@@ -387,6 +397,7 @@ function setupReader(host, uid, mode) {
       query.oninput();
     }
   }
+  const palette = new Map();
   let whole = false, graph, graphTask, disposeMap, centerName = "", chapterPerson = "";
   function resetGraph() {
     graph = graphTask = undefined;
@@ -407,6 +418,7 @@ function setupReader(host, uid, mode) {
     whole = mode === "novel";
     resetGraph();
     book = next;
+    palette.clear();
     filename = name;
     track = study ? get("track").value : "";
     lessons = initial;
@@ -474,7 +486,7 @@ function setupReader(host, uid, mode) {
       status.remove();
     }
     const rows = ai.relations();
-    const network = characterNetwork(graph,rows,current+1,fixed);
+    const network = characterNetwork(graph,rows,current+1,fixed,palette);
     const ignored = new Set(network.corrections.filter(r=>r.kind==="notPerson" && r.chapter===current+1).map(r=>r.subject));
     const highlights = whole ? null : new Set();
     if (highlights) {
@@ -493,7 +505,7 @@ function setupReader(host, uid, mode) {
         selected: whole ? centerName : chapterPerson,
         choose: name => { if (whole) centerName = name; else chapterPerson = name; },
       });
-      box.append(node("p","拖动人物或画布，滚轮缩放。点连线查原文，点人物高亮相关连线。AI 关系优先显示，虚线仅表示同句出现。"));
+      box.append(node("p","拖动人物或画布，滚轮缩放。点连线查看关系摘要和原文，点人物高亮相关连线。点击图例高亮一类关系，再点取消。灰色虚线仅表示同句出现。"));
     } else box.append(node("p", "全文暂无关系线索。可指定人物，或用 AI 分析全文。"));
     if (network.corrections.length) {
       const details = node("details","");

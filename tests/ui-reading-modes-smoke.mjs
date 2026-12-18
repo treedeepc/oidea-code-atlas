@@ -42,6 +42,8 @@ try {
           const row = {subject:"小林",target:"苏月",kind:"relation",paragraph:1,quote:active.lines[0],detail:"好友"};
           const result = {summary:"分析完成",items:[row]};
           if (active.localGraph) {
+            row.relationship="好友";
+            row.detail="原文明确交代小林和苏月是好友。";
             result.reviewedCast=active.names;
             if (active.chapter===2 && active.lines.includes("苏月救下林舟。"))
               result.items=[{kind:"relation",subject:"苏月",target:"林舟",quote:"苏月救下林舟。",paragraph:3,detail:"救命恩人"}];
@@ -184,8 +186,12 @@ try {
   await localGraph.waitFor();
   assert.equal(await localGraph.locator("g").count(),3);
   assert.equal(await localGraph.locator("path").count(),2);
+  const colors = () => localGraph.locator(".map-dot").evaluateAll(nodes=>nodes.map(p=>getComputedStyle(p).fill));
+  const initialColors = await colors();
+  assert.equal(new Set(initialColors).size,3);
   await page.click("#novel-results .graph-scope button:has-text('本章')");
   assert.equal(await localGraph.locator(".in-chapter").count(),2);
+  assert.deepEqual(await colors(),initialColors);
   assert.equal(await localGraph.locator(".map-person.faded").getAttribute("aria-label"),"林舟");
   assert.match(await localGraph.textContent(),/同行/);
   await localGraph.locator('.graph-peer[aria-label="苏月"]').click();
@@ -244,6 +250,26 @@ try {
   await page.click("#novel-analyze");
   await page.waitForSelector("#novel-results .map-line.ai");
   assert.match(await localGraph.textContent(),/好友/);
+  const legend = page.locator("#novel-results .map-legend");
+  const aiChoice = legend.locator("button.ai");
+  const graphPositions = () => localGraph.locator("g").evaluateAll(nodes=>nodes.map(p=>p.getAttribute("transform")));
+  const beforeHighlight = await graphPositions();
+  await aiChoice.click();
+  assert.equal(await aiChoice.getAttribute("aria-pressed"),"true");
+  assert.equal(await localGraph.locator("path.ai.hot").count(),1);
+  assert.equal(await localGraph.locator("path.typed.faded").count(),1);
+  assert.equal(await localGraph.locator(".map-person.faded").getAttribute("aria-label"),"林舟");
+  assert.equal(await page.locator(".map-passages .graph-evidence").count(),1);
+  await legend.locator("button.typed").click();
+  assert.equal(await aiChoice.getAttribute("aria-pressed"),"false");
+  assert.equal(await localGraph.locator("path.ai.faded").count(),1);
+  await legend.locator("button.typed").press("Space");
+  assert.equal(await legend.locator('[aria-pressed="true"]').count(),0);
+  assert.deepEqual(await graphPositions(),beforeHighlight);
+  await localGraph.locator("path.ai").press("Enter");
+  assert.match(await page.innerText(".relation-digest"),/好友[\s\S]*原文明确交代/);
+  assert.match(await page.innerText(".digest-passage span"),/小林与苏月是好友/);
+  await page.click(".map-info button:has-text('查看全部')");
   await page.waitForSelector("#novel-ai .novel-sequence");
   const tabsBox = await page.locator("#novel-ai .reading-tabs").boundingBox();
   const rangeBox = await page.locator("#novel-ai .reading-range").boundingBox();
@@ -255,6 +281,17 @@ try {
   assert.deepEqual(await page.evaluate(()=>window.openidea.requests.filter(r=>r.type==="novel-analyze").map(r=>r.search)),[true,false,false]);
   await page.click("#novel-results .map-update");
   assert.match(await page.innerText(".review-book"),/预计 1 次模型请求/);
+  const repeat = page.getByRole("checkbox",{name:"重新分析已完成的章节"});
+  const metrics = await repeat.evaluate(input=>{
+    const range = document.createRange();
+    range.selectNodeContents(input.parentElement.lastChild);
+    const text = range.getBoundingClientRect(), box = input.getBoundingClientRect();
+    return {gap:text.left-box.right, offset:Math.abs((text.top+text.bottom-box.top-box.bottom)/2)};
+  });
+  assert.ok(metrics.gap>=8 && metrics.offset<=2, JSON.stringify(metrics));
+  await repeat.press("Space");
+  assert.match(await page.innerText(".review-book"),/预计 2 次模型请求/);
+  await repeat.uncheck();
   await page.click(".review-book button:has-text('开始分析')");
   await page.waitForSelector("#novel-state:has-text('全文分析完成')");
   assert.equal(await localGraph.locator("path.ai").count(),2);
@@ -271,6 +308,10 @@ try {
   await page.click("#novel-results .map-toolbar button:has-text('全窗口')");
   await page.waitForSelector(".character-dialog[open] .character-canvas");
   assert.ok((await localGraph.boundingBox()).width>page.viewportSize().width*.85);
+  await aiChoice.click();
+  assert.equal(await localGraph.locator("path.ai.hot").count(),2);
+  await aiChoice.click();
+  assert.equal(await localGraph.locator("path.hot").count(),0);
   await page.keyboard.press("Escape");
   await page.waitForSelector(".character-dialog[open]",{state:"hidden"});
   assert.equal(await page.isVisible(".reading-fullside[open]"),true);

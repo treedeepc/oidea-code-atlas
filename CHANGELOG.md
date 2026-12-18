@@ -3,8 +3,8 @@
 ## 0.1.48 · 2026-12-18
 
 - Open plain text from the project tree with Atlas: Read. Detect GBK, GB18030, Big5 and common Unicode encodings, or choose one manually. PDFs, Office files and ebooks open through the host viewer.
-- Explore a novel’s full character network. Highlight the current chapter’s cast, follow connections to the text, drag nodes and zoom. Expand the map or the analysis pane independently. Improved name detection filters out more objects, actions and descriptions.
-- Review relationships with AI for one chapter or the whole book. Corrections use cited passages and preserve evidence from other chapters. Preview the request count, stop and resume a book review. Optional web research can suggest a topic from the title and chapter.
+- Explore a novel’s full character network. Each character has a distinct color. Highlight the current cast or select a legend entry to emphasize AI relationships, local estimates or mentions in the same sentence. Other connections and characters fade. Select the same entry again to reset. Drag nodes and zoom. Expand the map or the analysis pane independently. Improved name detection filters out more objects, actions and descriptions.
+- Review relationships with AI for one chapter or the whole book. Lines show relationship labels such as mentor and student or allies. Select a line to see how the relationship develops and jump to the cited passages. Corrections use cited passages and preserve evidence from other chapters. Preview the request count, stop and resume a book review. Improved the spacing of the checkbox for reviewing completed chapters again. Optional web research can suggest a topic from the title and chapter.
 - Bookmark paragraphs, jump back to them and write private chapter reflections in a collapsible pane. Fixed bookmark creation in sandboxed plugin views. Bookmarks and reflections are stored locally, separately from reading progress, and excluded from model requests.
 
 ## 0.1.47 · 2026-12-18

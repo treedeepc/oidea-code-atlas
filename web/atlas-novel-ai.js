@@ -260,7 +260,9 @@ export function createNovelAI(host, uid, get, mode, reader) {
     const list = element("div", null, "novel-sequence");
     panel.append(list);
     for (const row of rows.slice(0, limit)) {
-      const title = row.subject + (row.target ? " → " + row.target : "");
+      const title = relations && row.relationship
+        ? row.subject + " ─ " + row.relationship + " ─ " + row.target
+        : row.subject + (row.target ? " → " + row.target : "");
       const web = notes.get(row.chapter).webParagraph === row.paragraph;
       const date = history && category === "event" && row.year ? (row.date || (row.year<0 ? "公元前" + -row.year : row.year) + " 年") + " · " : "";
       const badge = notes.get(row.chapter).supplement?.evidence === "text" ? " · 待核实" : " · 补充资料";
@@ -423,6 +425,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
         if (queue===plan) { queue=null; controls(); }
       }
     });
+    start.classList.add("primary");
     button(actions,"取消",()=>dialog.close());
     repeat.onchange = () => {
       const count = repeat.checked ? all.length : pending.length;

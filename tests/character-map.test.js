@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { analyze, analyzeBook, chapters } from "../web/atlas-novel.js";
-import { characterNetwork, arrangeCharacters } from "../web/atlas-character-map.js";
+import { characterNetwork, arrangeCharacters, relationshipDigest } from "../web/atlas-character-map.js";
 
 test("descriptions, objects, actions and pronoun fragments do not become repeated speakers", async () => {
   const fragments = ["向他","小说","任务","我要","高额头","蓝眼睛","白发","温厚地","小心地","许多路","方下",
@@ -41,4 +41,23 @@ test("a correction replaces only the reviewed chapter, preserving unrelated link
   expect(removed.corrections).toHaveLength(2);
   expect(characterNetwork(graph,[{...row,web:true}],1).edges.some(e=>e.ai)).toBe(false);
   expect(characterNetwork(graph,[],1).edges).toHaveLength(2);
+});
+
+test("an AI edge labels a role, explains the change and keeps colors across chapters", () => {
+  const palette = new Map();
+  const local = analyze(["林舟和苏月是朋友。","苏月救下秦云。"],["林舟","苏月","秦云"]);
+  const initial = characterNetwork(local,[],1,[],palette);
+  const colors = new Map(initial.people.map(p=>[p.name,p.color]));
+  expect(new Set(colors.values()).size).toBe(3);
+  const row = {kind:"relation",subject:"林舟",target:"苏月",chapter:2,paragraph:1,
+    relationship:"师徒",detail:"林舟正式收苏月为徒。",quote:"林舟收苏月为徒。"};
+  const graph = characterNetwork(local,[row],1,[],palette);
+  for (const p of graph.people) expect(p.color).toBe(colors.get(p.name));
+  const pair = graph.edges.find(e=>e.ai);
+  expect(pair.label).toBe("师徒");
+  expect(pair.kind).toBe("ai");
+  const {entries,latest} = relationshipDigest(pair);
+  expect(entries.map(x=>x.chapter)).toEqual([1,2]);
+  expect(latest.detail).toBe(row.detail);
+  expect(latest.text).toBe(row.quote);
 });

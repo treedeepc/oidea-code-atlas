@@ -2,7 +2,7 @@ id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
 version = "0.1.48"
-description = "Explore code maps and trace characters across a novel with AI-assisted analysis. Save bookmarks and chapter reflections, compare historical timelines, and study English or Rust."
+description = "Map source code and explore novels with AI. Highlight characters by relationship, check summaries against passages, save bookmarks and reflections, compare timelines and learn new languages."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"

@@ -1217,22 +1217,36 @@ dialog .field { margin: 15px 0; }
 }
 .character-canvas:active { cursor: grabbing; }
 .map-person { cursor: pointer; }
-.map-person .map-dot { fill: var(--surface); stroke: var(--accent); stroke-width: 2.4; }
-.map-person.graph-center .map-dot, .map-person:hover .map-dot, .map-person:focus .map-dot { fill: var(--accent); stroke: var(--surface); }
+.map-person .map-dot { fill: var(--person-color); stroke: var(--surface); stroke-width: 1.5; }
+.map-person:is(.graph-center,:hover,:focus,.in-chapter) .map-dot { stroke-width: 2.5; filter: drop-shadow(0 0 3px var(--person-color)); }
+.map-edge-hit { stroke: transparent; stroke-width: 12px; pointer-events: stroke; cursor: pointer; }
 .novel-columns .character-canvas .map-line { stroke: var(--map-co); cursor: pointer; opacity: .52; }
-.novel-columns .character-canvas .together { stroke-dasharray: 4 4; }
+.novel-columns .character-canvas :is(.together,.uncertain) { stroke-dasharray: 4 4; }
 .novel-columns .character-canvas .typed { stroke: var(--map-local); opacity: .74; }
 .novel-columns .character-canvas .ai { stroke: var(--map-ai); opacity: .92; }
-.novel-columns .character-canvas .map-line:is(:hover,:focus,.hot) { stroke-width: 3.5px !important; opacity: 1; }
+.character-canvas .map-line:focus { outline: none; }
+.character-canvas .map-line:focus-visible { filter: drop-shadow(0 0 3px var(--accent)); }
+.novel-columns .character-canvas .map-line:is(:hover,:focus-visible,.hot) { stroke-width: 3.5px !important; opacity: 1; }
 .novel-columns .character-canvas .faded { opacity: .16; }
 .novel-columns .character-canvas .faded:hover { opacity: .9; }
 .novel-columns .character-canvas text { paint-order: stroke; stroke-width: 4px; stroke-linejoin: round; stroke: var(--bg); font-weight: 600; }
 .novel-columns .character-canvas text.map-caption { font-size: 11px; font-weight: 400; fill: var(--fg); }
-.map-legend { gap: 12px; color: var(--muted); font-size: 11px; }
-#novel-results .map-legend span { display: inline-flex; align-items:center; gap: 4px; color: var(--muted); }
-.map-legend span::before { content: ""; width: 16px; border-top: 2px solid var(--map-local); }
-.map-legend .ai::before { border-color: var(--map-ai); }
-.map-legend .together::before { border-color: var(--map-co); border-top-style: dashed; }
+.map-legend { gap: 4px; color: var(--muted); font-size: 12px; }
+#novel-results .map-legend button {
+  --line-color: var(--map-local);
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; min-height: 26px;
+  color: inherit; font-size: inherit; line-height: 1.4; border: 1px solid transparent;
+  border-radius: 4px; background: transparent; white-space: nowrap;
+}
+#novel-results .map-legend button.ai { --line-color: var(--map-ai); }
+#novel-results .map-legend button.together { --line-color: var(--map-co); }
+#novel-results .map-legend button:hover:enabled { background: var(--hover); color: var(--fg); }
+#novel-results .map-legend button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--line-color) 14%, transparent);
+  border-color: var(--line-color); color: var(--fg); font-weight: 600;
+}
+.map-legend button::before { content: ""; width: 16px; border-top: 2px solid var(--line-color); }
+.map-legend .together::before { border-top-style: dashed; }
 .map-info { margin: 12px 0 6px; justify-content: space-between; }
 .map-passages { max-height: 330px; overflow: auto; overscroll-behavior: contain; }
 .character-dialog { padding: 16px; width: 95vw; height: 92vh; max-width: none; max-height: none; }
@@ -1248,11 +1262,6 @@ dialog .field { margin: 15px 0; }
   .novel-columns .character-dialog svg.character-canvas { flex: 1; }
 }
 
-.map-person .map-dot { fill: color-mix(in srgb,var(--accent) 22%,var(--surface)); stroke-width: 1.5; }
-.map-person .map-dot.hub { fill: var(--accent); stroke: var(--surface); }
-.map-person.graph-center .map-dot { stroke-width: 3; filter: drop-shadow(0 0 3px var(--accent)); }
-
-
 .reading-maximize { margin-left: auto; }
 dialog.reading-fullside, dialog.character-dialog { width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; inset: 0; border: none; border-radius: 0; }
 dialog.reading-fullside { padding: 0; overflow: hidden; }
@@ -1263,8 +1272,19 @@ dialog.reading-fullside { padding: 0; overflow: hidden; }
 .character-dialog.canvas-only .character-canvas { flex: 1; }
 .character-dialog.canvas-only :is(.map-passages,.map-info) { display: none; }
 .character-dialog .map-toolbar button { white-space: nowrap; }
-.map-person.in-chapter .map-dot { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
-.review-book .novel-bar { margin-top: 16px; justify-content: end; }
+.pair-names b::before { content: ""; display: inline-block; margin-right: 5px; width: 10px; height: 10px; border-radius: 50%; background: var(--person-color); }
+.relation-digest { border-radius: 6px; padding: 12px; background: var(--subtle-fill); line-height: 1.65; overflow-wrap: anywhere; }
+.relation-digest strong, .relation-digest small { color: var(--muted); font-size: 12px; }
+.relation-detail { color: var(--fg); margin: 5px 0; line-height: 1.65; overflow-wrap: anywhere; }
+.digest-label { margin: 4px 0; color: var(--fg); font-size: 15px; font-weight: 600; }
+#novel-results .digest-passage { display: grid; gap: 5px; width: 100%; text-align: left; padding: 10px 12px; background: transparent; line-height: 1.6; margin-top: 8px; white-space: normal; overflow-wrap: anywhere; }
+#novel-results .digest-passage:hover { background: var(--hover); }
+.digest-passage strong { color: var(--fg); }
+#novel-results .digest-passage span { color: var(--muted); }
+.review-book > h3 { margin: 0 0 12px; font-size: 15px; }
+.review-book > label { display: flex; align-items: center; gap: 10px; width: fit-content; max-width: 100%; min-height: 32px; margin: 14px 0 0; }
+.review-book .novel-bar { margin-top: 18px; justify-content: flex-end; gap: 10px; }
+.review-book .novel-bar button { min-width: 72px; }
 
 .reading-tabs { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 0 2px; margin: 14px 0; border-bottom: 1px solid var(--border); }
 .reading-tabs button.button { white-space: nowrap; color: var(--muted); border: 0; border-radius: 0; border-bottom: 2px solid transparent; padding: 8px 1px; height: auto; background: transparent; }
