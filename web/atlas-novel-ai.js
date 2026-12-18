@@ -1,3 +1,5 @@
+import { plausibleName } from "./atlas-person.js";
+import { setupReflections } from "./atlas-reflections.js";
 import { renderMarkdownPreview } from "./atlas-markdown.js";
 
 const fiction = { relation: "人物图谱", event: "故事时间线", thread: "伏笔与呼应", growth: "成长轨迹", world: "世界观" };
@@ -35,16 +37,17 @@ export function visibleItems(notes, chapter, kind) {
       .map(i => ({ ...i, chapter: n })).sort((a,b) => a.paragraph - b.paragraph));
 }
 
-function relationshipGraph(parent, rows, center, choose) {
+export function relationshipGraph(parent, rows, center, choose) {
   const peers = new Map();
   for (const row of rows) {
     const name = row.subject === center ? row.target : row.subject;
-    peers.set(name, row.detail);
+    if (!peers.has(name) || peers.get(name) === "同句出现") peers.set(name, row.detail);
   }
   const entries = [...peers].slice(0, 8);
   const height = Math.max(128, entries.length * 52);
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
+  svg.classList.add("reading-graph");
   svg.setAttribute("viewBox", "0 0 310 " + height);
   svg.setAttribute("aria-label", center + " 的人物关系，点击人物切换中心");
   parent.append(svg);
@@ -56,13 +59,19 @@ function relationshipGraph(parent, rows, center, choose) {
     return node;
   };
   function person(x, y, name) {
+    const group = add("g", {role:"button", tabindex:0, "aria-label":name, class:name === center ? "graph-center" : "graph-peer"});
     const rect = add("rect", { x, y: y - 16, width: 84, height: 32, rx: 16 });
     const label = add("text", { x: x + 42, y: y + 4 }, name.length > 6 ? name.slice(0,5) + "…" : name);
-    for (const node of [rect, label]) node.onclick = () => choose(name);
+    group.append(rect, label);
+    group.onclick = () => choose(name);
+    group.onkeydown = event => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(name); }
+    };
   }
   entries.forEach(([name, detail], index) => {
     const y = (index + .5) * height / entries.length;
-    add("path", { d: "M 86 " + height/2 + " C 124 " + height/2 + ", 108 " + y + ", 222 " + y });
+    const line = add("path", { d: "M 86 " + height/2 + " C 120 " + height/2 + ", 105 " + y + ", 138 " + y + " H 222" });
+    if (detail === "同句出现") line.setAttribute("stroke-dasharray","4 4");
     add("text", { x: 171, y: y - 7 }, detail.length > 7 ? detail.slice(0,6) + "…" : detail);
     person(223, y, name);
   });
@@ -140,8 +149,10 @@ export function createNovelAI(host, uid, get, mode, reader) {
     check.title = "仅请求 DeepSeek 官方模型列表，不发送正文或搜索词";
   }
   const pending = new Map();
+  let allRelations = false;
   let session, task, queue, category = "relation", selected = "", limit = 24;
   const state = get("state"), saved = get("saved"), panel = get("ai");
+  const reflections = mode === "novel" ? setupReflections(get, rpc) : null;
   function rpc(method, payload) {
     return new Promise((resolve, reject) => {
       const requestId = uid(prefix);
@@ -175,7 +186,8 @@ export function createNovelAI(host, uid, get, mode, reader) {
     const current = notes.get(chapter);
     const extraBody = get("body").querySelector(".reading-supplement");
     if (extraBody && extraBody.dataset.chapter !== String(chapter)) extraBody.remove();
-    const through = history ? Infinity : chapter;
+    const relations = !history && !study && category === "relation";
+    const through = history || (relations && allRelations) ? Infinity : chapter;
     const count = [...notes.keys()].filter(n => n <= through).length;
     get("analyze").textContent = (current && !current.builtin ? "重新分析" : "AI 分析") + (study ? "本课" : "本章");
     if (current) {
@@ -196,14 +208,34 @@ export function createNovelAI(host, uid, get, mode, reader) {
       if (current.omitted) panel.append(element("p", "已略去 " + current.omitted + " 条格式或引文不符的线索。"));
     }
     if (!current?.supplement) extraBody?.remove();
-    if (!count) return;
-    panel.append(element("p", (history ? "全部史料 · " : "截至当前章 · ") + count + " 章有笔记 · 请核对引文"));
-    const tabs = element("div", null, "novel-bar");
+    if (!notes.size) return;
+    const scope = history ? "全部史料" : relations && allRelations ? "全文已分析章节" : "截至当前章";
+    panel.append(element("p", scope + " · " + count + " 章有笔记 · 请核对引文"));
+    const tabs = element("div", null, "reading-tabs");
+    tabs.setAttribute("role","group");
+    tabs.setAttribute("aria-label","笔记分类");
     panel.append(tabs);
     for (const [key, label] of Object.entries(labels)) button(tabs, label, () => {
       category = key; selected = ""; limit = 24; render();
     }, category === key);
+    if (relations) {
+      const range = element("div",null,"reading-range");
+      const switcher = element("div", null, "reading-segment");
+      switcher.setAttribute("role","group");
+      switcher.setAttribute("aria-label","人物笔记范围");
+      range.append(element("span","范围"),switcher);
+      for (const full of [false, true]) {
+        button(switcher, full ? "全文（含后续）" : "截至本章", () => {
+          allRelations = full; selected = ""; limit = 24; render();
+        }, allRelations === full);
+      }
+      panel.append(range);
+    }
     let rows = visibleItems(notes, through, category);
+    if (relations) {
+      const cast = reader.names().split("、").filter(Boolean);
+      rows = rows.filter(r=>[r.subject,r.target].every(n=>cast.length ? cast.includes(n) : plausibleName(n)));
+    }
     if (study) rows = rows.filter(row => row.chapter === chapter);
     if (history && category === "event") rows.sort((a,b) => (a.year ?? initial.get(a.chapter)?.year ?? Infinity)-(b.year ?? initial.get(b.chapter)?.year ?? Infinity));
     if (!rows.length) { panel.append(element("p", "已分析章节暂无此类证据。")); return; }
@@ -219,7 +251,11 @@ export function createNovelAI(host, uid, get, mode, reader) {
       select.onchange = () => choose(select.value);
       panel.append(select);
       if (selected) rows = rows.filter(r => r.subject === selected || r.target === selected);
-      if (category === "relation") relationshipGraph(panel, rows, selected, choose);
+      if (relations) {
+        const full = allRelations || !rows.some(r=>r.chapter===chapter);
+        button(panel,full ? "查看全文关系图（含后续）" : "在全书图上高亮本章",()=>reader.showMap(full)).className="text-button map-link";
+      }
+      else if (category === "relation") relationshipGraph(panel, rows, selected, choose);
     }
     const list = element("div", null, "novel-sequence");
     panel.append(list);
@@ -265,6 +301,12 @@ export function createNovelAI(host, uid, get, mode, reader) {
       get("range").disabled = !!queue;
     }
     get("analyze").disabled = !session?.loaded || !!queue || !!task || !reader.current().lines.length;
+    const mapUpdate = get("results").querySelector(".map-update");
+    if (mapUpdate) mapUpdate.disabled = !canReview();
+    if (mode === "novel") {
+      get("names").disabled = !!queue;
+      get("cast").querySelector("button").disabled = !!queue;
+    }
     get("save").disabled = !session?.ready;
     get("stop").hidden = !task && !queue;
     get("change").disabled = !!task || !!queue;
@@ -281,6 +323,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
   }
   function move(chapter, ratio = 0, restore = false) {
     if (!session) return;
+    reflections?.move(session.ready ? session.book : "", chapter, reader.at(chapter).title);
     session.chapter = chapter;
     session.ratio = ratio;
     selected = "";
@@ -343,20 +386,70 @@ export function createNovelAI(host, uid, get, mode, reader) {
       if (queue === plan) { queue = null; controls(); }
     }
   };
+  function canReview() { return mode==="novel" && session?.loaded && !queue && !task; }
+  function reviewBook() {
+    if (!canReview()) return;
+    const s = session;
+    const all = Array.from({length:s.length},(_,i)=>i+1).filter(n=>reader.at(n).lines.length);
+    const pending = all.filter(n=>s.notes.get(n)?.reviewedCast!==reader.names());
+    const dialog = element("dialog",null,"review-book");
+    dialog.setAttribute("aria-label","AI 分析全文");
+    const estimate = element("p");
+    const label = element("label","重新分析已完成的章节");
+    const repeat = element("input");
+    repeat.type = "checkbox";
+    label.prepend(repeat);
+    dialog.append(element("h3","AI 分析全文"),estimate,
+      element("p","按章发送原文、候选关系、指定人物和最多 12 个前章的笔记节选。会更新章节笔记和全书关系图，可能产生费用。此操作不联网检索，不发送读后感和书签。"),
+      label);
+    const actions = element("div",null,"novel-bar");
+    dialog.append(actions);
+    const start = button(actions,"开始分析",async ()=>{
+      dialog.close();
+      if (s!==session || !canReview()) return;
+      const plan = queue = repeat.checked ? all : pending;
+      get("notes").scrollTop = 0;
+      try {
+        for (const [i,n] of plan.entries()) {
+          const ok = await analyze(n,"全文分析 "+(i+1)+"/"+plan.length+" · ",true);
+          if (queue!==plan || s!==session) return;
+          if (ok!==true) {
+            state.textContent += " 本次已保存 "+i+" 章，可继续分析。";
+            return;
+          }
+        }
+        state.textContent = "全文分析完成 · 已更新 "+plan.length+" 章笔记和人物关系图。";
+      } finally {
+        if (queue===plan) { queue=null; controls(); }
+      }
+    });
+    button(actions,"取消",()=>dialog.close());
+    repeat.onchange = () => {
+      const count = repeat.checked ? all.length : pending.length;
+      estimate.textContent = "共 "+all.length+" 个有正文的章节，已分析 "+(all.length-pending.length)+" 章。本次预计 "+count+" 次模型请求。";
+      start.disabled = !count;
+    };
+    repeat.onchange();
+    dialog.onclose = () => dialog.remove();
+    get("notes").append(dialog);
+    dialog.showModal();
+  }
   get("analyze").onclick = () => analyze(session.chapter, "");
-  async function analyze(chapter, progress) {
+  async function analyze(chapter, progress, fullBook = false) {
     if (!session?.loaded || task) return false;
     const { book } = session;
-    const search = Boolean(progress) || get("search").checked;
-    const query = progress ? reader.topic(chapter) : get("query").value.trim();
-    if (search && !query) {state.textContent = "请填写可公开的检索主题。"; get("query").focus(); return;}
+    const requested = !fullBook && (Boolean(progress) || get("search").checked);
+    const query = (progress ? "" : get("query").value.trim()) || reader.topic(chapter).trim().slice(0,160);
+    const search = requested && Boolean(query);
+    const skipped = requested && !search ? "未识别到书名或明确标题，仅分析本章。" : "";
     const { title, lines } = reader.at(chapter);
     auth.hidden = true;
     const active = task = { book, chapter, token: uid("chapter") };
     controls();
-    state.textContent = progress + (search ? "正在联网检索…" : "正在连接模型…");
+    state.textContent = progress + skipped + (search ? "正在联网检索…" : "正在连接模型…");
     try {
-      let data = await rpc("analyze", { ...active, history, track:reader.track(), draft:progress ? "" : reader.at(chapter).draft || "", search, query: search ? query : "", lines, title, names: progress ? "" : reader.names() });
+      const localGraph = mode === "novel" ? reader.review(chapter) : undefined;
+      let data = await rpc("analyze", { ...active, history, track:reader.track(), draft:progress ? "" : reader.at(chapter).draft || "", search, query: search ? query : "", lines, title, localGraph, names: progress && !fullBook ? "" : reader.names() });
       let searching = search;
       while (task === active && !data.result) {
         if (data.searched) searching = false;
@@ -368,7 +461,8 @@ export function createNovelAI(host, uid, get, mode, reader) {
       if (task !== active) return;
       session.updated.add(chapter);
       storeNote(chapter, data.result);
-      state.textContent = "第 " + chapter + " 章分析已保存。" + (data.result.supplement?.evidence === "text" ? "仅有模型链接，未确认联网。" : "");
+      reader.relationsChanged?.(chapter);
+      state.textContent = skipped + "第 " + chapter + " 章分析已保存。" + (data.result.supplement?.evidence === "text" ? "仅有模型链接，未确认联网。" : "");
       if (chapter === session.chapter || history) render();
       if (data.result.analysisError) {
         state.textContent = progress + "补充资料已保存。" + data.result.analysisError + " 同一主题可直接重试分析。";
@@ -386,21 +480,26 @@ export function createNovelAI(host, uid, get, mode, reader) {
     }
   };
   async function open(text, length, initial = new Map()) {
+    reflections?.flush();
     auth.hidden = true;
     clearTimeout(session?.timer);
     get("batch").open = false;
     get("range").value = "stage";
-    const s = session = { initial, updated:new Set(), chapter: 1, ratio: 0, notes: new Map(initial), sequence: 0 };
+    const s = session = { initial, length, updated:new Set(), chapter: 1, ratio: 0, notes: new Map(initial), sequence: 0 };
     state.textContent = "";
     category = history ? "event" : study ? "grammar" : "relation";
     controls();
+    allRelations = false;
+    reader.bookmarks?.(null);
     saved.textContent = host ? "读取进度…" : "请在 Atlas 插件中保存和调用 AI";
     try {
       let position;
       if (host) {
         s.book = await bookId(mode + "/" + reader.track() + "/" + text, rpc);
         const data = await rpc("load", { book: s.book });
+        if (s !== session) return;
         position = data.position;
+        reader.bookmarks?.(data.bookmarks || []);
         s.ready = true;
         s.ids = data.chapters;
       }
@@ -419,6 +518,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
       }
       if (s === session) {
         s.loaded = true;
+        if (s.ids.length) reader.relationsChanged?.();
         controls();
         render();
         if (s.chapter === chapter && s.sequence === 0 && position) body.scrollTop = position.ratio * (body.scrollHeight - body.clientHeight);
@@ -433,5 +533,18 @@ export function createNovelAI(host, uid, get, mode, reader) {
   function lookup() {
     if (session.loaded && !session.notes.size) get("analyze").click();
   }
-  return { open, receive, move, save, stop, lookup, link };
+  return { open, receive, move, save, stop, lookup, link, reviewBook, canReview,
+    relations: chapter => {
+      const rows = [];
+      for (const [n,note] of session.notes) {
+        if (chapter != null && n !== chapter) continue;
+        for (const item of note.items) {
+          if (["relation","notPerson","unlink"].includes(item.kind) && item.paragraph !== note.webParagraph)
+            rows.push({...item,chapter:n});
+        }
+      }
+      return rows;
+    },
+    bookmark: change => rpc("bookmark", { book: session.book, ...change }),
+    readDocument: token => rpc("document", { token }) };
 }

@@ -40,6 +40,7 @@ mod api_authorization;
 mod archive;
 mod batch_schedule;
 mod demand;
+mod document;
 mod global_ai;
 mod incremental;
 mod mcp_workspace;
@@ -263,6 +264,7 @@ pub struct AtlasBridge {
     sessions: BTreeMap<String, Session>,
     streams: ai::Streams,
     novel_job: Option<novel::Job>,
+    reading_documents: BTreeMap<String, document::Pending>,
     grants: Vec<String>,
     cancelled_requests: BTreeSet<(String, String)>,
     incoming: BTreeMap<String, IncomingTransfer>,
@@ -307,6 +309,7 @@ impl AtlasBridge {
     pub fn deactivate(&mut self) {
         self.mcp.clear();
         self.novel_job = None;
+        self.reading_documents.clear();
         host::cancel_schedule("atlas-reading-expire");
         self.streams = ai::Streams::default();
         self.incoming.clear();
@@ -686,7 +689,12 @@ impl AtlasBridge {
             }
         }
         if message.kind.starts_with("novel-") {
-            return match self.novel_message(&message.kind, &message.payload) {
+            let response = if message.kind == "novel-document" {
+                self.read_document(ctx, &message.payload)
+            } else {
+                self.novel_message(&message.kind, &message.payload)
+            };
+            return match response {
                 Ok(data) => self.post(Some(&message.request_id), &message.kind, data),
                 Err(error) => self.post_error(Some(&message.request_id), &message.kind, &error),
             };
@@ -749,7 +757,11 @@ impl AtlasBridge {
         match result {
             Ok(data) => self.post(Some(&message.request_id), &message.kind, data),
             Err(error) => self.post_error(Some(&message.request_id), &message.kind, &error),
+        }?;
+        if message.kind == "ready" {
+            self.notify_document(ctx)?;
         }
+        Ok(())
     }
 
     fn assemble_message(&mut self, message: Message, ctx: &Invocation) -> Result<Option<Message>> {
@@ -2502,6 +2514,9 @@ impl AtlasBridge {
         id: &str,
         ctx: &Invocation,
     ) -> std::result::Result<Option<String>, Error> {
+        if id == "read-document" || id.starts_with("read-document-") {
+            return self.open_document(ctx).map_err(Error::from);
+        }
         if !matches!(
             id,
             "open"

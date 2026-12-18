@@ -1,7 +1,68 @@
+import { setupBookmarks } from "./atlas-bookmarks.js";
+import { plausibleName } from "./atlas-person.js";
+import { characterNetwork, drawCharacterMap } from "./atlas-character-map.js";
 import { createNovelAI } from "./atlas-novel-ai.js";
 import { historyBook, importData, nearbyEvents } from "./atlas-history.js";
 import { course, practice, reviewStage } from "./atlas-lessons.js";
 const heading = /^(?:#{1,6}\s+.{1,100}|第[零〇一二三四五六七八九十百千万两\d０-９]+[章回卷节部篇]\s*.{0,60}|chapter\s+(?:\d+|[ivxlcdm]+)\b.{0,60}|(?:序章|楔子|尾声|后记)(?:\s+.{1,60})?)$/i;
+
+const maxImportBytes = 8 * 1024 * 1024;
+const fileEncodings = ["utf-8", "gb18030", "big5", "utf-16le", "utf-16be", "windows-1252"];
+
+function unicodeEncoding(bytes) {
+  const [a,b,c] = bytes;
+  if (a === 0xef && b === 0xbb && c === 0xbf) return "utf-8";
+  if (a === 0xff && b === 0xfe) return "utf-16le";
+  if (a === 0xfe && b === 0xff) return "utf-16be";
+  // Without a BOM, only infer UTF-16 from repeated, consistently aligned ASCII bytes.
+  if (bytes.length % 2) return;
+  let le = 0, be = 0, leLines = 0, beLines = 0;
+  for (let i = 0; i < Math.min(bytes.length, 8192); i += 2) {
+    const lo = bytes[i], hi = bytes[i+1];
+    if (lo === 0 && hi > 0 && hi < 128) be++;
+    if (hi === 0 && lo > 0 && lo < 128) le++;
+    if (lo === 0 && hi === 10) beLines++;
+    if (hi === 0 && lo === 10) leLines++;
+  }
+  // Common Chinese characters such as 一 (U+4E00) also contain a zero byte.
+  if (leLines && !beLines) return "utf-16le";
+  if (beLines && !leLines) return "utf-16be";
+  if (le >= 2 && le > 4 * be) return "utf-16le";
+  if (be >= 2 && be > 4 * le) return "utf-16be";
+}
+
+export function decodeReadingFile(buffer, encoding = "auto") {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.length > maxImportBytes) throw Error("超过 8 MiB，请分卷打开。");
+  const signature = String.fromCharCode(...bytes.subarray(0,4));
+  if (signature === "%PDF" || signature === "PK\x03\x04" || signature === "\xd0\xcf\x11\xe0") {
+    throw Error("请选择纯文本文件。PDF、Word 或电子书请先导出为 TXT 或 Markdown。");
+  }
+  const decode = name => {
+    try {
+      const text = new TextDecoder(name, { fatal: true }).decode(bytes);
+      if (!/[\x00-\x08\x0e-\x1a\x1c-\x1f]/.test(text)) return text;
+    } catch (error) {
+      if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
+    }
+  };
+  const selected = encoding === "auto" ? unicodeEncoding(bytes) : encoding;
+  if (selected) {
+    const text = fileEncodings.includes(selected) ? decode(selected) : undefined;
+    if (text !== undefined) return text;
+    throw Error("文件与 " + selected.toUpperCase() + " 编码不符或内容损坏，请检查文件或改选编码。");
+  }
+  const utf8 = decode("utf-8");
+  if (utf8 !== undefined) return utf8;
+  // GB18030 covers common GBK/GB2312 books. Many Big5 byte pairs are also valid GBK.
+  const gb = decode("gb18030"), big5 = decode("big5");
+  if (gb !== undefined && big5 !== undefined) {
+    const score = text => (text.slice(0,8192).match(/[的一是了在不有他我人这這中大来來上个個到说說们們第章，。！？]/g) || []).length;
+    return score(big5) > score(gb) ? big5 : gb;
+  }
+  if (gb !== undefined || big5 !== undefined) return gb ?? big5;
+  throw Error("无法识别文本编码，请在“文件编码”中手动选择后重新打开，或检查文件是否损坏。");
+}
 
 export function chapters(text, code = false) {
   const result = [];
@@ -29,6 +90,28 @@ export function chapters(text, code = false) {
   return result;
 }
 
+// Public search suggestions use the file's base name and explicit headings only.
+// Never substitute a passage, a local path, a bookmark or the user's cast list.
+export function novelTopic(book, index, filename = "") {
+  const stem = filename.split(/[\\/]/).pop().replace(/\.[^.]+$/, "").trim();
+  const cover = book[0].title === "正文" ? book[0].lines[0] : book[0].title;
+  const title = cover?.match(/^《([^《》\n]{1,80})》$/u)?.[1]
+    || (/^(?:novel|book|text|untitled|正文|小说|新建文本文档|未命名|\d+)$/i.test(stem) ? "" : stem);
+  const parts = [];
+  if (title) parts.push("《" + title.replace(/^《|》$/g,"").slice(0,80) + "》");
+  for (let i = index; i >= 0; i--) {
+    const heading = book[i].title;
+    if (/^第[零〇一二三四五六七八九十百千万两\d０-９]+[部卷篇]/.test(heading)) {
+      if (i !== index) parts.push(heading);
+      break;
+    }
+  }
+  const chapter = book[index].title;
+  if (!/^(?:正文|续读 \d+)$/.test(chapter) && !parts.includes(chapter)) parts.push(chapter);
+  if (!title && !parts.some(h => !/^(?:第[零〇一二三四五六七八九十百千万两\d０-９]+[章回卷节部篇]|chapter\s+(?:\d+|[ivxlcdm]+)|序章|楔子|尾声|后记)$/i.test(h))) return "";
+  return Array.from(parts.join(" ")).slice(0,160).join("");
+}
+
 const surname = "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜谢邹苏潘葛范彭郎鲁韦马苗方俞任袁柳唐罗薛伍余米林钟徐邱骆高夏蔡田胡霍程陆白穆萧尹姚顾孟黄叶江宋楚肖梁杜傅闻温段洛云莫宁石乔许凌齐许贺邵丁韩邓郭蓝冷龙殷付阮裴季向许黎卓易燕谢";
 const relations = [
   ["师徒", /师父|师傅|徒弟|拜师|为师|弟子/],
@@ -50,11 +133,40 @@ const events = [
 ];
 const speaker = new RegExp("(?:^|[，。！？；：、‘“”’\\s]|于是|这时|突然|遇见|救下|背叛|发现|遇到|救了|帮助|喜欢|爱上|追杀|保护|来到|和|与|对|向|是|了|被)((?:欧阳|慕容|上官|司马|诸葛|[" + surname + "阿小])[\\u4e00-\\u9fff]{1,2}?)(?=说道|问道|说|问|道|笑|答|喊|看|点头|低声|突然|却|的|是|和|与|对|向|被|在|把|将|从|为|跟|让|来到|走|决定|发现|得知|遇|救|爱上|喜欢|背叛|追杀|联手|离开|回到|失踪|出发|[，。！？；：、“”]|$)", "gu");
 
+// A surname plus punctuation alone is a weak signal. Require a speaking or
+// personal action, an explicit interpersonal cue, or a recurring speaker.
+const personalAction = /^(?:说道|问道|说|问|回答|笑道|答道|喊|叫道|摇头|点头|低声|转身|站起|看见|看到|走到|听到|想起|决定|发现|得知|来到|离开|出发|回到|失踪|遇见|遇到|救下|救了|爱上|喜欢|背叛|追杀|联手|帮助|保护|对.{1,6}(?:说|喊|笑)|(?:和|与|跟).{1,8}(?:是|一起|同行|联手))/u;
+const interpersonal = /(?:遇见|遇到|重逢|帮助|喜欢|爱上|背叛|追杀|救下|救|保护|叫作|名叫|叫做|叫)(?:了)?$/u;
+// Transliterations need not start with a Chinese surname. Only accept a
+// phonetic spelling in a speaking/action position, never an entire clause.
+const translated = /^[阿奥安艾埃尔利卢加克乌谢多拉保宁维亚娜丽托罗布苏莫米菲弗洛伊卡潘帕普达沙基什斯尼科夫瓦塔巴德叶季姆文特焦杰马林西麦梅兰雷约列廖朱赫来杜冬妮扎奇切恩吉图萨比辛彼戈涅索奎金诺乔治里法海曼柳柯察玛库琳雅内查廷顿贝迪莉霞申茨耶格肖波泽伯捷塞伦士勒泰鲍森费哈凯朗纳丹]{2,7}$/u;
+
 function detect(lines) {
-  const names = new Set();
+  const names = new Set(), speakers = new Map();
+  for (const line of lines) {
+    for (const match of line.matchAll(/(?:^|[，。！？；：“”\s]|回答|叫做|名叫|叫|指着|看见|向|对|和|与)([\u4e00-\u9fff]{2,7}?)(?=说道|问道|回答|说|问|喊|叫道|笑道|摇头|点头|察看|看|走到|转身|站起|站住|听到|想起|坐下|认为|认出|转过|指着|抬起|握住|接过|同志|先生|小姐|夫人|少尉|上尉|上校|队长|·)/gu)) {
+      const name = match[1];
+      if (!plausibleName(name) || name.startsWith("向")) continue;
+      const tail = line.slice(match.index+match[0].length);
+      const quoted = /^(?:说道|问道|回答|说|问|喊|叫道|笑道)[：，]?[“「『"]/u.test(tail);
+      if (!translated.test(name)) continue;
+      const named = /^(?:同志|先生|小姐|夫人|少尉|上尉|上校|队长|·)/.test(tail);
+      speakers.set(name, (speakers.get(name) || 0) + (quoted || named || name.length>=3 ? 2 : 1));
+    }
+  }
+  for (const [name, score] of speakers) {
+    if (score >= 2) names.add(name);
+    if (names.size >= 40) break;
+  }
   for (const line of lines) {
     for (const match of line.matchAll(speaker)) {
-      if (!/^(?:小心|小时|小声|白天|突然|于是|向前|后来|高兴|何时|什么|小镇|小路|小屋|小雨)$/.test(match[1])) names.add(match[1]);
+      const name = match[1];
+      if (!plausibleName(name)) continue;
+      const end = match.index + match[0].length;
+      const before = line.slice(Math.max(0,end-name.length-8),end-name.length);
+      const after = line.slice(end,end+20);
+      const paired = /(?:和|与|跟)$/.test(before) && /^(?:是|一起|同行|联手|并肩|[。！？]|$)/.test(after);
+      if (interpersonal.test(before) || personalAction.test(after.replace(/^(?:却|突然|又|便)/, "")) || paired) names.add(name);
       if (names.size >= 80) return [...names];
     }
   }
@@ -62,8 +174,11 @@ function detect(lines) {
 }
 
 // Only retain bounded excerpts and paragraph references, never HTML from the book.
-export function analyze(lines, fixed = []) {
-  const names = fixed.length ? fixed : detect(lines);
+export function analyze(lines, fixed = [], recurring = []) {
+  const candidates = fixed.length ? fixed : [...new Set([...detect(lines), ...recurring])];
+  const names = fixed.length ? fixed : candidates.filter((name, _, all) =>
+    !all.some(other => (name.length > other.length && name.startsWith(other) && /[说问认比回喊答走看追来]$/.test(name))
+      || (other.length > name.length && other.includes(name) && !lines.some(line => line.replaceAll(other, "").includes(name)))));
   const people = new Map(), links = new Map(), plot = [];
   let first, last;
   for (const [index, line] of lines.entries()) {
@@ -73,7 +188,8 @@ export function analyze(lines, fixed = []) {
       const evidence = { index, text: sentence.slice(0, 110) + (sentence.length > 110 ? "…" : "") };
       first ??= evidence;
       last = evidence;
-      const present = names.filter(name => sentence.includes(name));
+      const present = names.filter(name => sentence.includes(name) && (fixed.length ||
+        !names.some(longer => longer.length > name.length && longer.includes(name) && !sentence.replaceAll(longer, "").includes(name))));
       for (const name of present) {
         const item = people.get(name) || { name, count: 0, evidence };
         item.count += sentence.split(name).length - 1;
@@ -81,7 +197,10 @@ export function analyze(lines, fixed = []) {
       }
       const relation = relations.find(([, test]) => test.test(sentence))?.[0];
       // A crowd or a negation gives no reliable attribution.
-      const label = present.length === 2 && !/不是|没有|并非|从未|不曾/.test(sentence) ? relation : null;
+      let label = present.length === 2 && !/不是|没有|并非|从未|不曾/.test(sentence) ? relation : null;
+      // "A met B's mother" is not evidence that A and B are relatives.
+      if (label === "亲属" && /的(?:父亲|母亲|儿子|女儿|哥哥|姐姐|弟弟|妹妹)/.test(sentence)
+        && !present.some(name => sentence.includes("是" + name + "的"))) label = null;
       if (present.length >= 2 && present.length <= 6) {
         present.sort();
         for (const [i, a] of present.entries()) for (const b of present.slice(i + 1)) {
@@ -103,7 +222,43 @@ export function analyze(lines, fixed = []) {
   return { people: [...people.values()].sort(byCount), links: [...links.values()].sort(byCount), plot };
 }
 
-export function setupNovel(host, uid) {
+// Find recurring names first so a speaker in one chapter can be recognised in
+// another. Keep sentence boundaries and one original passage per chapter/edge.
+export async function analyzeBook(book, fixed = [], progress = () => true) {
+  const people = new Map(), links = new Map(), frequency = new Map();
+  let recurring = [], last = performance.now();
+  const passes = fixed.length ? 1 : 2;
+  for (let pass = 0; pass < passes; pass++) {
+    const collect = pass === passes - 1;
+    for (const [i, {lines}] of book.entries()) {
+      if (performance.now() - last >= 12) {
+        if (!progress(pass * book.length + i, passes * book.length)) return;
+        await new Promise(resolve => setTimeout(resolve, 0));
+        last = performance.now();
+      }
+      const result = analyze(lines, fixed, recurring);
+      for (const {name,count} of result.people) {
+        const counts = collect ? people : frequency;
+        counts.set(name, (counts.get(name) || 0) + count);
+      }
+      if (!collect) continue;
+      for (const {a,b,label,count,evidence} of result.links) {
+        const key = JSON.stringify([a,b,label]);
+        const edge = links.get(key) || {a,b,label,count:0,passages:[]};
+        edge.count += count;
+        edge.passages.push({chapter:i+1, paragraph:evidence.index+1, text:evidence.text, count});
+        links.set(key,edge);
+      }
+    }
+    if (!collect) recurring = [...frequency].sort((a,b) => b[1]-a[1]).slice(0,80).map(([name]) => name);
+  }
+  return {
+    people: [...people].sort((a,b) => b[1]-a[1]).map(([name,count]) => ({name,count})),
+    links: [...links.values()].sort((a,b) => b.passages.length-a.passages.length || b.count-a.count),
+  };
+}
+
+export function setupNovel(host, uid, showNovel) {
   const template = document.getElementById("novel-panel");
   for (const mode of ["history","study"]) {
     const panel = template.cloneNode(true);
@@ -111,17 +266,36 @@ export function setupNovel(host, uid) {
     template.after(panel);
   }
   const readers = ["novel","history","study"].map(mode => setupReader(host, uid, mode));
-  return message => readers.some(receive => receive(message));
+  let lastDocument;
+  return message => {
+    if (message?.type === "reading-document" && typeof message.data?.token === "string") {
+      const { token } = message.data;
+      if (lastDocument !== token) {
+        lastDocument = token;
+        showNovel();
+        readers[0].readDocument(token);
+      }
+      return true;
+    }
+    return readers.some(reader => reader.receive(message));
+  };
 }
 
 function setupReader(host, uid, mode) {
   const get = id => document.getElementById(mode + "-" + id);
   const study = mode === "study", history = mode === "history";
-  let track = "", lessons;
+  let track = "", lessons, filename = "";
+  const topicFor = n => mode === "novel" ? novelTopic(book, n-1, filename)
+    : (study ? (track === "rust" ? "Rust " : "英语 ") : "") + book[n-1].title;
+  function go(chapter, paragraph) {
+    if (chapter !== current + 1) read(chapter - 1);
+    jump(paragraph - 1);
+  }
+  const bookmarks = setupBookmarks(get, () => current + 1, n => book[n-1], go, change => ai.bookmark(change));
   const ai = createNovelAI(host, uid, get, mode, {
     current: () => book[current],
     at: n => book[n-1],
-    topic: n => (study ? (track === "rust" ? "Rust " : "英语 ") : "") + book[n-1].title,
+    topic: topicFor,
     track: () => track,
     names: () => fixed.join("、"),
     restore: (chapter, ratio, names) => {
@@ -131,9 +305,24 @@ function setupReader(host, uid, mode) {
       showReader(true);
       body.scrollTop = ratio * (body.scrollHeight - body.clientHeight);
     },
-    go: (chapter, paragraph) => {
-      if (chapter !== current + 1) read(chapter - 1);
-      jump(paragraph - 1);
+    go, bookmarks,
+    review: chapter => {
+      const data = graph ? graph.links.flatMap(edge => {
+        const hit = edge.passages.find(p=>p.chapter === chapter);
+        return hit ? [{subject:edge.a,target:edge.b,detail:edge.label,paragraph:hit.paragraph}] : [];
+      }) : [];
+      const local = chapter === current+1 ? summary : analyze(book[chapter-1].lines,fixed);
+      if (!graph) for (const edge of local.links)
+        data.push({subject:edge.a,target:edge.b,detail:edge.label,paragraph:edge.evidence.index+1});
+      const paired = new Set(data.flatMap(row=>[row.subject,row.target]));
+      for (const p of local.people) if (!paired.has(p.name)) data.push({subject:p.name,paragraph:p.evidence.index+1});
+      return data.slice(0,60);
+    },
+    relationsChanged: () => { if (mode === "novel") notes(); },
+    showMap: full => {
+      whole = full;
+      notes();
+      results.scrollIntoView({block:"start"});
     },
   });
   const node = (tag, text) => {
@@ -141,19 +330,84 @@ function setupReader(host, uid, mode) {
     element.textContent = text;
     return element;
   };
+  if (mode === "novel") {
+    const shortcut = action(get("save").parentElement, "人物关系图", () => get("results").scrollIntoView({block:"start"}));
+    shortcut.className = "button";
+    get("cast").previousElementSibling.previousElementSibling.textContent = "人物与情节";
+  }
   const stage = get("stage"), select = get("chapter"), body = get("body"), results = get("results");
+  const side = get("notes"), fullSide = node("dialog","");
+  fullSide.className = "reading-fullside";
+  fullSide.setAttribute("aria-label","阅读分析");
+  side.after(fullSide);
+  function closeSide() {
+    if (!fullSide.open) return;
+    fullSide.close();
+    restoreSide();
+  }
+  function restoreSide() {
+    if (!fullSide.contains(side)) return;
+    const top = side.scrollTop;
+    fullSide.before(side);
+    side.scrollTop = top;
+    maximize.textContent = "全屏";
+    maximize.setAttribute("aria-expanded","false");
+  }
+  const maximize = action(get("save").parentElement,"全屏",()=>{
+    if (fullSide.open) return closeSide();
+    const top = side.scrollTop;
+    fullSide.append(side);
+    maximize.textContent = "退出全屏";
+    maximize.setAttribute("aria-expanded","true");
+    fullSide.showModal();
+    side.scrollTop = top;
+  });
+  maximize.className = "button reading-maximize";
+  maximize.title = "全屏查看右侧分析栏";
+  maximize.setAttribute("aria-expanded","false");
+  fullSide.onclose = restoreSide;
   let book = [], fixed = [], focus = "", current = 0, summary;
+  const query = get("query");
+  let queryBox = query;
+  if (mode === "novel") {
+    queryBox = node("details", "");
+    queryBox.className = "reading-query";
+    query.before(queryBox);
+    query.hidden = false;
+    queryBox.append(node("summary", ""), query);
+    query.oninput = () => {
+      const value = query.value.trim() || topicFor(current+1);
+      queryBox.firstElementChild.textContent = value ? "检索主题 · " + value : "未识别标题，仅分析本章 · 可选填主题";
+    };
+  }
+  function suggestQuery(value) {
+    query.value = value.slice(0,160);
+    if (mode === "novel") {
+      queryBox.open = false;
+      query.oninput();
+    }
+  }
+  let whole = false, graph, graphTask, disposeMap, centerName = "", chapterPerson = "";
+  function resetGraph() {
+    graph = graphTask = undefined;
+    centerName = chapterPerson = "";
+  }
   function showReader(active) {
+    if (!active) closeSide();
     get("reader").hidden = !active;
     get("import").hidden = active;
     get("back").hidden = !book.length;
     get("message").textContent = "";
   }
-  function open(text, initial, topic = "") {
-    if (new Blob([text]).size > 8388608) throw Error("超过 8 MiB，请分卷打开。");
+  function open(text, initial, topic = "", sourceBytes, name = "") {
+    // Count an imported file in its original encoding, even when its UTF-8 form is larger.
+    if ((sourceBytes ?? new Blob([text]).size) > maxImportBytes) throw Error("超过 8 MiB，请分卷打开。");
     const next = chapters(text, study && get("track").value === "rust");
     if (!next.length) throw Error("请先输入正文。");
+    whole = mode === "novel";
+    resetGraph();
     book = next;
+    filename = name;
     track = study ? get("track").value : "";
     lessons = initial;
     body.classList.toggle("rust-text",track === "rust");
@@ -177,13 +431,12 @@ function setupReader(host, uid, mode) {
     stage.onchange = () => read(Number(stage.value));
     get("message").textContent = "正在打开…";
     get("search").checked = Boolean(topic || initial);
-    get("query").hidden = !get("search").checked;
-    get("query").value = "";
+    queryBox.hidden = !get("search").checked;
     get("start").disabled = get("open").disabled = get("back").disabled = true;
     get("lookup").disabled = true;
     return ai.open(text, book.length, initial).then(() => {
       if (topic) {
-        get("query").value = ((study ? track + " " : "") + topic).slice(0,160);
+        suggestQuery((study ? track + " " : "") + topic);
         ai.lookup();
       }
     }).finally(() => {
@@ -192,8 +445,9 @@ function setupReader(host, uid, mode) {
     });
   }
   function jump(index) {
+    closeSide();
     body.querySelector(".novel-hit")?.classList.remove("novel-hit");
-    const target = index === book[current].lines.length ? body.querySelector(".reading-supplement") : body.children[index + 1];
+    const target = index === book[current].lines.length ? body.querySelector(".reading-supplement") || body.firstElementChild : body.children[index + 1];
     if (!target) return;
     target.classList.add("novel-hit");
     target.scrollIntoView({ block: target.classList.contains("reading-supplement") ? "start" : "center" });
@@ -205,14 +459,88 @@ function setupReader(host, uid, mode) {
     parent.append(button);
     return button;
   }
+  async function fullGraph(box) {
+    if (!graph) {
+      const status = node("p", "正在本地统计全文人物关系…");
+      status.setAttribute("role", "status");
+      box.append(status);
+      graphTask = status;
+      const data = await analyzeBook(book, fixed, (done,total) => {
+        status.textContent = "正在本地统计全文人物关系 · " + Math.floor(done * 100 / total) + "%";
+        return graphTask === status;
+      });
+      if (graphTask !== status || !data) return;
+      graph = data;
+      status.remove();
+    }
+    const rows = ai.relations();
+    const network = characterNetwork(graph,rows,current+1,fixed);
+    const ignored = new Set(network.corrections.filter(r=>r.kind==="notPerson" && r.chapter===current+1).map(r=>r.subject));
+    const highlights = whole ? null : new Set();
+    if (highlights) {
+      const lines = book[current].lines;
+      for (const {name} of network.people)
+        if (!ignored.has(name) && lines.some(line=>line.includes(name))) highlights.add(name);
+      for (const row of rows) if (row.chapter===current+1 && row.kind==="relation") {
+        if (!ignored.has(row.subject)) highlights.add(row.subject);
+        if (!ignored.has(row.target)) highlights.add(row.target);
+      }
+    }
+    box.append(node("p", "全文共 " + book.length + " 章 · 含后续情节" + (whole ? "" : " · 高亮「"+book[current].title+"」中的人物")));
+    if (network.edges.length) {
+      disposeMap = drawCharacterMap(box, network,{
+        title: n => book[n-1].title, go, highlights,
+        selected: whole ? centerName : chapterPerson,
+        choose: name => { if (whole) centerName = name; else chapterPerson = name; },
+      });
+      box.append(node("p","拖动人物或画布，滚轮缩放。点连线查原文，点人物高亮相关连线。AI 关系优先显示，虚线仅表示同句出现。"));
+    } else box.append(node("p", "全文暂无关系线索。可指定人物，或用 AI 分析全文。"));
+    if (network.corrections.length) {
+      const details = node("details","");
+      details.className = "graph-evidence";
+      details.append(node("summary","AI 排除记录 · "+network.corrections.length));
+      for (const row of network.corrections) {
+        const caption = row.kind==="unlink" ? row.subject+" ↔ "+row.target : row.subject;
+        const b = action(details,row.chapter+" · "+caption+" · "+row.detail,()=>go(row.chapter,row.paragraph));
+        b.append(node("span",row.quote));
+      }
+      box.append(details);
+    }
+  }
   function notes() {
+    disposeMap?.();
+    disposeMap = graphTask = undefined;
     results.replaceChildren();
-    const { people, links, plot } = summary;
+    const { links, plot } = summary;
+    const invalid = new Set(history ? [] : ai.relations(current+1).filter(r=>r.kind==="notPerson" && !fixed.includes(r.subject)).map(r=>r.subject));
+    const people = summary.people.filter(p=>!invalid.has(p.name));
     const heading = title => results.append(node("h3", title));
     const clue = (caption, evidence) => {
       const button = action(results, caption, () => jump(evidence.index));
       button.append(node("span", evidence.text));
     };
+    if (!history) {
+      const bar = node("div", "");
+      bar.className = "novel-bar graph-scope";
+      bar.append(node("strong", "人物关系图"));
+      for (const full of [true, false]) {
+        const button = action(bar, full ? "全文" : "本章", () => {
+          if (whole === full) return;
+          whole = full;
+          graphTask = undefined;
+          notes();
+        });
+        button.setAttribute("aria-pressed", String(whole === full));
+        button.title = full ? "查看全书人物关系，含后续情节" : "在全书图上高亮本章人物";
+      }
+      const update = action(bar, "AI 分析全文", () => ai.reviewBook());
+      update.className = "map-update";
+      update.disabled = !ai.canReview();
+      const box = node("div","");
+      results.append(bar,box);
+      fullGraph(box);
+      if (whole) return;
+    }
     heading("本章人物 · 提及次数");
     const cast = node("div", "");
     cast.className = "novel-bar";
@@ -220,19 +548,22 @@ function setupReader(host, uid, mode) {
     for (const { name, count, evidence } of people) {
       const button = action(cast, name + " " + count, () => {
         focus = focus === name ? "" : name;
+        chapterPerson = focus;
         notes();
         if (focus) jump(evidence.index);
       });
       button.setAttribute("aria-pressed", String(name === focus));
     }
     if (!people.length) results.append(node("p", "未识别到人物，可在上方输入人名。"));
-    const related = links.filter(item => !focus || item.a === focus || item.b === focus);
-    heading("关系线索" + (focus ? " · " + focus : ""));
-    if (!related.length) results.append(node("p", "本章暂无同句出现的两个人物。"));
-    for (const item of related.slice(0, 30)) {
-      clue(item.a + " ─ " + item.label + " ─ " + item.b + "  × " + item.count, item.evidence);
+    if (history) {
+      const related = links.filter(item => !focus || item.a === focus || item.b === focus);
+      heading("关系线索" + (focus ? " · " + focus : ""));
+      if (!related.length) results.append(node("p", "本章暂无同句出现的两个人物。"));
+      for (const item of related.slice(0, 30)) {
+        clue(item.a + " ─ " + item.label + " ─ " + item.b + "  × " + item.count, item.evidence);
+      }
+      if (related.length > 30) results.append(node("p", "显示次数最多的 30 条，可点击人物筛选。"));
     }
-    if (related.length > 30) results.append(node("p", "显示次数最多的 30 条，可点击人物筛选。"));
     heading(history ? "史料段落线索" : "情节脉络 · 按原文顺序");
     const rows = plot.filter(item => !focus || (item.present ? item.present.includes(focus) : item.text.includes(focus)));
     if (!rows.length) results.append(node("p", "未找到相关情节线索。"));
@@ -259,7 +590,7 @@ function setupReader(host, uid, mode) {
   function read(index, ratio = 0, restore = false) {
     if (study) window.speechSynthesis?.cancel();
     current = index;
-    focus = "";
+    focus = chapterPerson = "";
     select.selectedIndex = current;
     get("prev").disabled = !index;
     get("next").disabled = current === book.length - 1;
@@ -295,13 +626,17 @@ function setupReader(host, uid, mode) {
         extra.append(node("p","按起始年代对照，事件未必同时发生，也不表示存在因果关系。"));
       }
     }
-    body.scrollTop = get("notes").scrollTop = 0;
+    body.scrollTop = 0;
+    if (mode !== "novel" || restore) get("notes").scrollTop = 0;
     if (history) {
       for (let n = get("ai").nextElementSibling; n; n = n.nextElementSibling) n.hidden = Boolean(unit);
     }
-    if (!study && !unit) { summary = analyze(lines, fixed); notes(); }
+    if (!study && !unit) {
+      summary = analyze(lines, fixed);
+      if (!whole || restore) notes();
+    }
     if (study) practice(get, book[index], unit?.lesson, track);
-    if (mode !== "novel") get("query").value = ((study ? (track === "rust" ? "Rust " : "英语 ") : "") + title).slice(0,160);
+    suggestQuery(topicFor(index+1));
     ai.move(index + 1, ratio, restore);
   }
   get("lookup").onclick = () => {
@@ -318,17 +653,26 @@ function setupReader(host, uid, mode) {
   get("file").onchange = async event => {
     const file = event.target.files[0];
     if (!file) return;
+    if (!/\.(?:txt|md|markdown|json)$/i.test(file.name) && !(study && /\.rs$/i.test(file.name))) {
+      event.target.value = "";
+      get("message").textContent = "请选择 TXT、Markdown 或 JSON 文本文件。复杂文档请使用 OpenIDEA 查看器打开。";
+      return;
+    }
     if (study && /\.rs$/i.test(file.name)) get("track").value = "rust";
     event.target.value = "";
-    get("open").disabled = get("start").disabled = get("back").disabled = true;
+    const encoding = get("encoding");
+    encoding.disabled = get("open").disabled = get("start").disabled = get("back").disabled = true;
+    get("message").textContent = "正在读取文件…";
     try {
-      if (file.size > 8388608) throw Error("超过 8 MiB，请分卷打开。");
-      const raw = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
-      await open(/\.json$/i.test(file.name) ? importData(raw) : raw);
+      if (file.size > maxImportBytes) throw Error("超过 8 MiB，请分卷打开。");
+      const raw = decodeReadingFile(await file.arrayBuffer(), encoding.value);
+      const text = /\.json$/i.test(file.name) ? importData(raw) : raw;
+      await open(text, undefined, "", file.size, file.name);
     } catch (error) {
-      get("message").textContent = error instanceof TypeError ? "无法解码，请转为 UTF-8。" : error.message;
+      get("message").textContent = error instanceof SyntaxError
+        ? "JSON 格式无效，请检查章节数组或文件编码。" : error.message || "无法读取文件，请重新选择。";
     } finally {
-      get("open").disabled = get("start").disabled = get("back").disabled = false;
+      encoding.disabled = get("open").disabled = get("start").disabled = get("back").disabled = false;
     }
   };
   get("change").onclick = () => { ai.save(); showReader(false); };
@@ -340,13 +684,14 @@ function setupReader(host, uid, mode) {
     event.preventDefault();
     fixed = [...new Set(get("names").value.split(/[\s、，,;；]+/).filter(Boolean))].slice(0, 30);
     get("names").value = fixed.join("、");
+    resetGraph();
     focus = "";
     summary = analyze(book[current].lines, fixed);
     notes();
     ai.save();
   };
   get("names").onkeydown = e => { if (e.key === "Enter") get("cast").querySelector("button").click(); };
-  get("search").onchange = () => { get("query").hidden = !get("search").checked; };
+  get("search").onchange = () => { queryBox.hidden = !get("search").checked; };
   if (study || history) {
     const title = study ? "语言学习" : "人类历史";
     get("panel").setAttribute("aria-label", title);
@@ -392,5 +737,28 @@ function setupReader(host, uid, mode) {
       for (let n = get("ai").nextElementSibling; n; n = n.nextElementSibling) n.hidden = true;
     }
   }
-  return ai.receive;
+  let latestToken;
+  async function readDocument(token) {
+    latestToken = token;
+    ai.stop();
+    ai.save();
+    showReader(false);
+    const message = get("message");
+    message.textContent = "正在读取所选文档…";
+    get("open").disabled = get("start").disabled = get("back").disabled = true;
+    try {
+      const data = await ai.readDocument(token);
+      if (latestToken !== token) return;
+      const binary = atob(data.bytes);
+      const bytes = new Uint8Array(binary.length);
+      for (let i=0; i<binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const raw = decodeReadingFile(bytes, get("encoding").value);
+      await open(raw, undefined, "", bytes.length, data.name);
+    } catch (error) {
+      if (latestToken === token) message.textContent = error.message || "无法读取所选文档。";
+    } finally {
+      if (latestToken === token) get("open").disabled = get("start").disabled = get("back").disabled = false;
+    }
+  }
+  return { receive:ai.receive, readDocument };
 }

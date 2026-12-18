@@ -75,6 +75,32 @@ fn save(key: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn update_bookmark(key: &str, p: &Value) -> Result<Value> {
+    let chapter = number(&p["chapter"])?;
+    let paragraph = number(&p["paragraph"])?;
+    let mut marks = match load(key)? {
+        Value::Array(marks) => marks,
+        Value::Null => Vec::new(),
+        _ => return Err(BridgeError::new("NOVEL_STORAGE", "书签记录无法解析")),
+    };
+    marks.retain(|m| m["chapter"] != chapter || m["paragraph"] != paragraph);
+    match p["action"].as_str() {
+        Some("set") => {
+            let label = p["label"]
+                .as_str()
+                .filter(|s| s.chars().count() <= 80)
+                .ok_or_else(invalid)?;
+            marks.push(json!({"chapter":chapter,"paragraph":paragraph,"label":label.trim()}));
+            marks.sort_by_key(|m| (m["chapter"].as_u64(), m["paragraph"].as_u64()));
+        }
+        Some("remove") => {}
+        _ => return Err(invalid()),
+    }
+    let marks = Value::Array(marks);
+    save(key, &marks)?;
+    Ok(json!({"bookmarks":marks}))
+}
+
 fn attach_supplement(analysis: &mut Value, extra: &Value) -> Result<()> {
     let lines = analysis["lines"].as_array_mut().ok_or_else(invalid)?;
     lines.push(json!(extra["text"].as_str().ok_or_else(invalid)?));
@@ -182,9 +208,29 @@ impl AtlasBridge {
         let base = format!("code-atlas/novel/v1/{book}/");
         let prefix = format!("{base}chapter/");
         let position = format!("{base}position");
+        let bookmarks = format!("{base}bookmarks");
         match kind {
             "novel-load" => {
-                return Ok(json!({"position":load(&position)?,"chapters":history(&prefix)?}));
+                return Ok(json!({
+                    "position":load(&position)?,
+                    "chapters":history(&prefix)?,
+                    "bookmarks":load(&bookmarks)?
+                }));
+            }
+            "novel-bookmark" => return update_bookmark(&bookmarks, p),
+            // Private reflections are never part of the chapter/ AI context prefix.
+            "novel-reflection" => {
+                let chapter = number(&p["chapter"])?;
+                let key = format!("{base}reflection/{chapter}");
+                if let Some(value) = p.get("text") {
+                    let text = value
+                        .as_str()
+                        .filter(|s| s.chars().count() <= 10000)
+                        .ok_or_else(invalid)?;
+                    save(&key, &json!(text))?;
+                    return Ok(json!({"saved":true}));
+                }
+                return Ok(json!({"text":load(&key)?}));
             }
             "novel-progress" => {
                 let chapter = number(&p["chapter"])?;
@@ -290,6 +336,25 @@ impl AtlasBridge {
             }
             let is_history = p["history"] == true && track.is_empty();
             let mut context = json!({"kind":ai::novel::KIND,"track":track,"draft":draft,"history":is_history,"chapter":chapter,"title":title,"lines":lines,"names":names,"previous":previous});
+            if !is_history
+                && track.is_empty()
+                && let Some(rows) = p["localGraph"].as_array()
+            {
+                let candidates: Vec<_> = rows.iter().take(60).filter_map(|row| {
+                    let paragraph = row["paragraph"].as_u64()?;
+                    let line = lines.get(paragraph.checked_sub(1)? as usize)?.as_str()?;
+                    let subject = row["subject"].as_str()?;
+                    let target = row["target"].as_str().unwrap_or("");
+                    let detail = row["detail"].as_str().unwrap_or("");
+                    if subject.is_empty() || subject.len() > 120 || target.len() > 120
+                        || detail.len() > 60 || !line.contains(subject) || !line.contains(target)
+                    {
+                        return None;
+                    }
+                    Some(json!({"paragraph":paragraph,"subject":subject,"target":target,"detail":detail}))
+                }).collect();
+                context["localGraph"] = json!(candidates);
+            }
             let mut analysis = None;
             let mut supplement = None;
             if p["search"] == true {
@@ -401,6 +466,18 @@ impl AtlasBridge {
                 Ok(result) => result,
                 Err(reason) => return save_pending(&job, reason),
             };
+            if job.context["localGraph"].is_array() {
+                result["reviewedCast"] = job.context["names"].clone();
+                // A full-book pass reviews the original text without web search.
+                // Keep saved references separate from the new model input.
+                if job.supplement.is_none() {
+                    let prior = load(&key)?;
+                    if prior["supplement"].is_object() {
+                        result["supplement"] = prior["supplement"].clone();
+                        result["webParagraph"] = prior["webParagraph"].clone();
+                    }
+                }
+            }
             if let Some(extra) = job.supplement {
                 result["supplement"] = extra;
                 result["webParagraph"] = job.context["webParagraph"].clone();
@@ -613,6 +690,67 @@ mod tests {
         let result = b.novel_message("novel-poll", &p).unwrap();
         assert_eq!(result["result"]["supplement"]["evidence"], "text");
         assert_eq!(host.requests().len(), 2);
+    }
+    #[test]
+    fn reflections_are_private_and_independent_by_book_and_chapter() {
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let mut b = AtlasBridge::default();
+        b.activate(&host.context("treedeep.atlas")).unwrap();
+        let mut p = json!({"book":"a".repeat(64),"chapter":1,"text":"我的读后感"});
+        b.novel_message("novel-reflection", &p).unwrap();
+        p["text"] = json!("x".repeat(10001));
+        assert!(b.novel_message("novel-reflection", &p).is_err());
+        p.as_object_mut().unwrap().remove("text");
+        let mut fresh = AtlasBridge::default();
+        fresh.activate(&host.context("treedeep.atlas")).unwrap();
+        assert_eq!(
+            fresh.novel_message("novel-reflection", &p).unwrap()["text"],
+            "我的读后感"
+        );
+        assert_eq!(
+            fresh.novel_message("novel-load", &p).unwrap()["chapters"],
+            json!([])
+        );
+        p["chapter"] = json!(2);
+        assert!(fresh.novel_message("novel-reflection", &p).unwrap()["text"].is_null());
+        p["chapter"] = json!(1);
+        p["book"] = json!("b".repeat(64));
+        assert!(fresh.novel_message("novel-reflection", &p).unwrap()["text"].is_null());
+    }
+    #[test]
+    fn bookmarks_survive_progress_and_are_scoped_to_the_book() {
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let mut b = AtlasBridge::default();
+        b.activate(&host.context("treedeep.atlas")).unwrap();
+        let mut p =
+            json!({"book":"a".repeat(64),"chapter":2,"paragraph":3,"label":"初遇","action":"set"});
+        b.novel_message("novel-bookmark", &p).unwrap();
+        p["label"] = json!("重逢");
+        b.novel_message("novel-bookmark", &p).unwrap();
+        p["chapter"] = json!(1);
+        p["label"] = json!("");
+        b.novel_message("novel-bookmark", &p).unwrap();
+        p["names"] = json!("");
+        p["ratio"] = json!(0.8);
+        b.novel_message("novel-progress", &p).unwrap();
+        let mut fresh = AtlasBridge::default();
+        fresh.activate(&host.context("treedeep.atlas")).unwrap();
+        let loaded = fresh.novel_message("novel-load", &p).unwrap();
+        assert_eq!(
+            loaded["bookmarks"],
+            json!([
+                {"chapter":1,"paragraph":3,"label":""},
+                {"chapter":2,"paragraph":3,"label":"重逢"}
+            ])
+        );
+        assert_eq!(loaded["position"]["ratio"], 0.8);
+        p["action"] = json!("remove");
+        let result = fresh.novel_message("novel-bookmark", &p).unwrap();
+        assert_eq!(result["bookmarks"].as_array().unwrap().len(), 1);
+        p["paragraph"] = json!(0);
+        assert!(fresh.novel_message("novel-bookmark", &p).is_err());
+        p["book"] = json!("b".repeat(64));
+        assert!(fresh.novel_message("novel-load", &p).unwrap()["bookmarks"].is_null());
     }
     #[test]
     fn search_analyze_restore_and_isolate_books() {

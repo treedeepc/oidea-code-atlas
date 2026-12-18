@@ -1,8 +1,8 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.47"
-description = "Explore source code with interactive maps, reading guides, notes and AI. Read novels, compare Chinese and world history, or study English and Rust with guided lessons and optional web research."
+version = "0.1.48"
+description = "Explore code maps and trace characters across a novel with AI-assisted analysis. Save bookmarks and chapter reflections, compare historical timelines, and study English or Rust."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"
@@ -43,6 +43,150 @@ category = "Atlas"
 id = "focus-current"
 title = "Atlas: Locate Current Source"
 category = "Atlas"
+
+# 文档菜单按宿主 when 长度分组，条件互斥，右键只显示一个阅读入口。
+[[contributes.commands]]
+id = "read-document"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.txt||resourceExtname==.TXT||resourceExtname==.text||resourceExtname==.TEXT||resourceExtname==.log||resourceExtname==.LOG||resourceExtname==.md||resourceExtname==.MD||resourceExtname==.mdx||resourceExtname==.MDX||resourceExtname==.markdown||resourceExtname==.MARKDOWN||resourceExtname==.mdown||resourceExtname==.MDOWN||resourceExtname==.mkd||resourceExtname==.MKD)"
+
+[[contributes.commands]]
+id = "read-document-2"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-2"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.mkdn||resourceExtname==.MKDN||resourceExtname==.mdt||resourceExtname==.MDT||resourceExtname==.rmd||resourceExtname==.RMD||resourceExtname==.qmd||resourceExtname==.QMD||resourceExtname==.rst||resourceExtname==.RST||resourceExtname==.org||resourceExtname==.ORG||resourceExtname==.adoc||resourceExtname==.ADOC||resourceExtname==.asciidoc||resourceExtname==.ASCIIDOC)"
+
+[[contributes.commands]]
+id = "read-document-3"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-3"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.asc||resourceExtname==.ASC||resourceExtname==.tex||resourceExtname==.TEX||resourceExtname==.latex||resourceExtname==.LATEX||resourceExtname==.bib||resourceExtname==.BIB||resourceExtname==.typ||resourceExtname==.TYP||resourceExtname==.nfo||resourceExtname==.NFO||resourceExtname==.json||resourceExtname==.JSON||resourceExtname==.jsonl||resourceExtname==.JSONL)"
+
+[[contributes.commands]]
+id = "read-document-4"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-4"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.ndjson||resourceExtname==.NDJSON||resourceExtname==.yaml||resourceExtname==.YAML||resourceExtname==.yml||resourceExtname==.YML||resourceExtname==.toml||resourceExtname==.TOML||resourceExtname==.xml||resourceExtname==.XML||resourceExtname==.html||resourceExtname==.HTML||resourceExtname==.htm||resourceExtname==.HTM||resourceExtname==.xhtml||resourceExtname==.XHTML)"
+
+[[contributes.commands]]
+id = "read-document-5"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-5"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.csv||resourceExtname==.CSV||resourceExtname==.tsv||resourceExtname==.TSV||resourceExtname==.srt||resourceExtname==.SRT||resourceExtname==.vtt||resourceExtname==.VTT||resourceExtname==.lrc||resourceExtname==.LRC||resourceExtname==.ipynb||resourceExtname==.IPYNB||resourceExtname==.opml||resourceExtname==.OPML||resourceExtname==.fountain||resourceExtname==.FOUNTAIN)"
+
+[[contributes.commands]]
+id = "read-document-6"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-6"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.fb2||resourceExtname==.FB2||resourceExtname==.docx||resourceExtname==.DOCX||resourceExtname==.docm||resourceExtname==.DOCM||resourceExtname==.dotx||resourceExtname==.DOTX||resourceExtname==.dotm||resourceExtname==.DOTM||resourceExtname==.odt||resourceExtname==.ODT||resourceExtname==.ott||resourceExtname==.OTT||resourceExtname==.ods||resourceExtname==.ODS)"
+
+[[contributes.commands]]
+id = "read-document-7"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-7"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.odp||resourceExtname==.ODP||resourceExtname==.pptx||resourceExtname==.PPTX||resourceExtname==.pptm||resourceExtname==.PPTM||resourceExtname==.ppsx||resourceExtname==.PPSX||resourceExtname==.xlsx||resourceExtname==.XLSX||resourceExtname==.xlsm||resourceExtname==.XLSM||resourceExtname==.epub||resourceExtname==.EPUB||resourceExtname==.pdf||resourceExtname==.PDF)"
+
+[[contributes.commands]]
+id = "read-document-8"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-8"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.ofd||resourceExtname==.OFD||resourceExtname==.xps||resourceExtname==.XPS||resourceExtname==.oxps||resourceExtname==.OXPS||resourceExtname==.djvu||resourceExtname==.DJVU||resourceExtname==.djv||resourceExtname==.DJV||resourceExtname==.doc||resourceExtname==.DOC||resourceExtname==.dot||resourceExtname==.DOT||resourceExtname==.rtf||resourceExtname==.RTF)"
+
+[[contributes.commands]]
+id = "read-document-9"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-9"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.wps||resourceExtname==.WPS||resourceExtname==.wpt||resourceExtname==.WPT||resourceExtname==.ppt||resourceExtname==.PPT||resourceExtname==.pps||resourceExtname==.PPS||resourceExtname==.pot||resourceExtname==.POT||resourceExtname==.dps||resourceExtname==.DPS||resourceExtname==.xls||resourceExtname==.XLS||resourceExtname==.xlsb||resourceExtname==.XLSB)"
+
+[[contributes.commands]]
+id = "read-document-10"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-10"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.xlt||resourceExtname==.XLT||resourceExtname==.et||resourceExtname==.ET||resourceExtname==.pages||resourceExtname==.PAGES||resourceExtname==.numbers||resourceExtname==.NUMBERS||resourceExtname==.key||resourceExtname==.KEY||resourceExtname==.mobi||resourceExtname==.MOBI||resourceExtname==.azw||resourceExtname==.AZW||resourceExtname==.azw3||resourceExtname==.AZW3)"
+
+[[contributes.commands]]
+id = "read-document-11"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-11"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.kfx||resourceExtname==.KFX||resourceExtname==.chm||resourceExtname==.CHM||resourceExtname==.cbz||resourceExtname==.CBZ||resourceExtname==.cbr||resourceExtname==.CBR||resourceExtname==.lit||resourceExtname==.LIT||resourceExtname==.pdb||resourceExtname==.PDB||resourceExtname==.lrf||resourceExtname==.LRF||resourceExtname==.Txt||resourceExtname==.Md)"
+
+[[contributes.commands]]
+id = "read-document-12"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-12"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.Markdown||resourceExtname==.Pdf||resourceExtname==.Doc||resourceExtname==.Docx||resourceExtname==.Epub||resourceFilename==README||resourceFilename==readme||resourceFilename==LICENSE||resourceFilename==license||resourceFilename==LICENCE||resourceFilename==licence||resourceFilename==CHANGELOG||resourceFilename==changelog||resourceFilename==AUTHORS||resourceFilename==authors||resourceFilename==CONTRIBUTING)"
+
+[[contributes.commands]]
+id = "read-document-13"
+title = "Atlas: Read"
+category = "Atlas"
+hidden = true
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "read-document-13"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==contributing||resourceFilename==NOTICE||resourceFilename==notice||resourceFilename==COPYING||resourceFilename==copying||resourceFilename==INSTALL||resourceFilename==install||resourceFilename==NEWS||resourceFilename==news||resourceFilename==TODO||resourceFilename==todo||resourceFilename==HISTORY||resourceFilename==history)"
 
 # 文件菜单携带右键目标；单独命令不出现在缺少目标的全局动作搜索中。
 [[contributes.commands]]

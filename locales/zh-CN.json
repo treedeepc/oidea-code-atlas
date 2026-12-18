@@ -1,6 +1,7 @@
 {
   "Code Atlas": "代码地图",
-  "Explore source code with interactive maps, reading guides, notes and AI. Read novels, compare Chinese and world history, or study English and Rust with guided lessons and optional web research.": "用代码地图、阅读向导、笔记与 AI 探索多语言源码。支持小说情节和人物分析、中外历史时间线、英语与 Rust 分级课程，可导入材料或联网补充资料。",
+  "Explore code maps and trace characters across a novel with AI-assisted analysis. Save bookmarks and chapter reflections, compare historical timelines, and study English or Rust.": "用代码地图和 AI 研读源码，浏览全书人物关系图，按章核对线索、收藏段落和记录读后感。支持中外历史时间线、英语与 Rust 分级课程及可选的联网检索。",
+  "Atlas: Read": "Atlas：阅读",
   "Atlas: Analyze Current": "Atlas：分析当前",
   "Atlas: Open Source Reading Workspace": "Atlas：打开源码阅读工作区",
   "Atlas: Refresh Project Directory": "Atlas：更新当前项目目录",

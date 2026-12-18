@@ -4784,3 +4784,95 @@ fn runtime_view_bounds_payload_and_never_accepts_command_targets() {
         state["workspace"]["revision"]
     );
 }
+
+#[test]
+fn reading_menu_replays_on_ready_and_only_reads_the_selected_document_once() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let host = MockHost::install().with_capabilities(CAPS);
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    host.add_file("小说.TXT", "on disk");
+    host.add_file_bytes("小说.TXT", &[0xb5, 0xda, 0xd2, 0xbb, 0xd5, 0xc2]);
+    host.add_file("other.txt", "unrelated");
+    host.add_file("code.rs", "fn main() {}");
+    for paths in [
+        vec![],
+        vec!["/project/code.rs"],
+        vec!["/project/../other.txt"],
+        vec!["/project/小说.TXT", "/project/other.txt"],
+    ] {
+        host.select_paths(&paths);
+        assert!(
+            plugin
+                .run_command("read-document", &host.invocation(), None)
+                .is_err()
+        );
+    }
+    host.select_paths(&["/project/小说.TXT"]);
+    plugin
+        .run_command("read-document", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(host.revealed_views().last().unwrap(), "atlas");
+    let tokens = || {
+        host.view_messages()
+            .iter()
+            .map(|(_, s)| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|m| m["type"] == "reading-document")
+            .map(|m| m["data"]["token"].clone())
+            .collect::<Vec<_>>()
+    };
+    let token = tokens()[0].clone();
+    success(&mut plugin, &host, "ready", json!({}));
+    assert_eq!(tokens(), vec![token.clone(), token.clone()]);
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "novel-document", json!({"token":"bad"}))["ok"],
+        false
+    );
+    let read = send_unbound(
+        &mut plugin,
+        &host,
+        "novel-document",
+        json!({"token":token,"path":"other.txt"}),
+    );
+    assert_eq!(read["data"]["name"], "小说.TXT");
+    assert_eq!(
+        read["data"]["bytes"],
+        STANDARD.encode([0xb5, 0xda, 0xd2, 0xbb, 0xd5, 0xc2])
+    );
+    assert_eq!(
+        send_unbound(&mut plugin, &host, "novel-document", json!({"token":token}))["ok"],
+        false
+    );
+    assert!(host.requests().is_empty() && host.process_runs().is_empty());
+}
+
+#[test]
+fn complex_document_menu_defers_to_ide_without_reading_into_atlas() {
+    let host = MockHost::install().with_capabilities(CAPS);
+    let mut plugin = Main::default();
+    plugin.activate(&host.context("treedeep.atlas")).unwrap();
+    for file in [
+        "paper.pdf",
+        "brief.docx",
+        "sheet.xlsx",
+        "slides.pptx",
+        "book.epub",
+        "legacy.doc",
+    ] {
+        host.add_file(file, "opaque document");
+        let absolute = format!("/project/{file}");
+        host.select_paths(&[&absolute]);
+        let result = plugin
+            .run_command("read-document", &host.invocation(), None)
+            .unwrap();
+        assert!(result.unwrap().contains("OpenIDEA"));
+        assert_eq!(host.invocation().editor().unwrap().path(), absolute);
+    }
+    assert!(host.revealed_views().is_empty());
+    assert!(
+        host.view_messages()
+            .iter()
+            .all(|(_, s)| !s.contains("reading-document") && !s.contains("opaque document"))
+    );
+    assert!(host.requests().is_empty() && host.process_runs().is_empty());
+}

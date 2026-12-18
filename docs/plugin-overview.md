@@ -8,13 +8,15 @@ Sass / SCSS, Less, and Stylus support file recognition, dependencies, source rea
 
 ## Reading and study
 
-Choose a reading mode from the toolbar without running project analysis. Import TXT, Markdown or JSON files, or bring Rust source files into the Rust course.
+Choose a reading mode from the toolbar or use Atlas: Read in the project tree. Atlas detects plain-text encodings and hands complex documents to the host viewer. Import TXT, Markdown or JSON files, or bring Rust source files into the Rust course.
 
-- **Novels** — Follow character relationships, plot timelines, foreshadowing, character development and worldbuilding with links to the text.
+- **Novels** — Highlight the current cast on a whole-book map. Zoom, move characters and follow links to cited passages. Explore the plot, foreshadowing, character development and worldbuilding.
 - **History** — Compare 43 entries on Chinese history with 50 on world history. Explore people, causes, consequences and conflicting accounts.
 - **English and Rust** — Each course has 36 lessons across six stages with examples, exercises and review. Practice spoken English or read and rewrite Rust examples.
 
-Atlas saves progress and notes locally. Drag the divider to resize your notes. Optionally use your configured AI service for analysis and web research. Search requests use public topics and categories. Analysis sends the selected chapter, relevant earlier notes and applicable study material. Batches start on request, exclude exercise drafts and may incur model charges.
+Save reading progress, paragraph bookmarks and chapter reflections locally. Expand the map or analysis pane independently. AI can check relationship clues against the text. Whole-book review shows an estimated request count, runs chapter by chapter and can resume after cancellation. It sends chapter text, candidate relationships, specified names and earlier note excerpts. Bookmarks and reflections stay private.
+
+Optionally use your configured AI service for analysis and web research. Search requests use public topics and categories. Analysis sends the selected chapter, relevant earlier notes and applicable study material. Batches start on request, exclude exercise drafts and may incur model charges.
 
 ## Project Architecture Overview
 

@@ -50,13 +50,26 @@ describe('Atlas 原生菜单贡献', () => {
     }
   });
 
+  test('项目树文档单选只显示一个阅读入口，目录和源码不占用此入口', async () => {
+    const entries = menus.filter(m => m.command.startsWith("read-document"));
+    const locale = JSON.parse(await Bun.file(new URL("../locales/zh-CN.json", import.meta.url)).text());
+    for (const entry of entries) {
+      expect(entry.menu).toBe("projectView.context");
+      expect(entry.when).toStartWith("resourceSelectionCount==1&&!resourceIsDir&&");
+      expect(commands.get(entry.command).hidden).toBe(true);
+      expect(locale[commands.get(entry.command).title]).toBe("Atlas：阅读");
+    }
+    const matches = ext => entries.filter(m => m.when.split(/[()|]/).includes("resourceExtname==."+ext));
+    for (const ext of ["txt","TXT","md","json","csv","docx","pdf","xlsx","pptx","epub","rtf"]) expect(matches(ext)).toHaveLength(1);
+    for (const ext of ["rs","png","zip","exe"]) expect(matches(ext)).toHaveLength(0);
+  });
   test('项目树与标签页分别保留范围命令和全部源码扩展名', () => {
     const extensions = [
       '.rs', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs',
       '.vue', '.html', '.htm', '.css', '.scss', '.sass', '.less', '.styl', '.stylus'
     ];
     for (const location of ['projectView.context', 'editorTab.context']) {
-      const entries = menus.filter(menu => menu.menu === location);
+      const entries = menus.filter(menu => menu.menu === location && menu.command.startsWith('analyze-'));
       expect(entries).toHaveLength(10);
       const scope = entries.find(menu => menu.command === 'analyze-current');
       const source = entries.find(menu => menu.command === 'analyze-file');

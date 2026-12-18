@@ -3664,7 +3664,7 @@ function setupEvents() {
   window.addEventListener("pagehide", checkpoint);
   document.addEventListener("visibilitychange", () => { if (document.hidden) checkpoint(); });
   setupReadingPicker();
-  novelReply = setupNovel(connected ? host : null, uid);
+  novelReply = setupNovel(connected ? host : null, uid, () => setTab("novel"));
   for (const node of $$("[data-tab]")) node.addEventListener("click", () => setTab(node.dataset.tab));
   for (const node of $$("[data-go]")) node.addEventListener("click", () => setTab(node.dataset.go));
   for (const node of $$("[data-inspector]")) node.addEventListener("click", () => setInspector(node.dataset.inspector));
