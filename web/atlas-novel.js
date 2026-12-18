@@ -1,10 +1,9 @@
-import { setupToday, setupCourses } from "./atlas-reading-home.js";
+import { setupToday } from "./atlas-reading-home.js";
 import { setupBookmarks } from "./atlas-bookmarks.js";
 import { plausibleName } from "./atlas-person.js";
 import { characterNetwork, drawCharacterMap, personMenu } from "./atlas-character-map.js";
 import { createNovelAI } from "./atlas-novel-ai.js";
 import { historyBook, importData, nearbyEvents } from "./atlas-history.js";
-import { course, practice, reviewStage } from "./atlas-lessons.js";
 const heading = /^(?:#{1,6}\s+.{1,100}|第[零〇一二三四五六七八九十百千万两\d０-９]+[章回卷节部篇]\s*.{0,60}|chapter\s+(?:\d+|[ivxlcdm]+)\b.{0,60}|(?:序章|楔子|尾声|后记)(?:\s+.{1,60})?)$/i;
 
 const maxImportBytes = 8 * 1024 * 1024;
@@ -271,12 +270,10 @@ export async function analyzeBook(book, fixed = [], progress = () => true) {
 
 export function setupNovel(host, uid, showNovel) {
   const template = document.getElementById("novel-panel");
-  for (const mode of ["history","study"]) {
-    const panel = template.cloneNode(true);
-    for (const node of [panel, ...panel.querySelectorAll("[id]")]) node.id = node.id.replace(/^novel-/, mode + "-");
-    template.after(panel);
-  }
-  const readers = ["novel","history","study"].map(mode => setupReader(host, uid, mode));
+  const panel = template.cloneNode(true);
+  for (const node of [panel, ...panel.querySelectorAll("[id]")]) node.id = node.id.replace(/^novel-/, "history-");
+  template.after(panel);
+  const readers = ["novel", "history"].map(mode => setupReader(host, uid, mode));
   let lastDocument;
   return message => {
     if (message?.type === "reading-document" && typeof message.data?.token === "string") {
@@ -294,10 +291,10 @@ export function setupNovel(host, uid, showNovel) {
 
 function setupReader(host, uid, mode) {
   const get = id => document.getElementById(mode + "-" + id);
-  const study = mode === "study", history = mode === "history";
-  let track = "", lessons, filename = "";
+  const history = mode === "history";
+  let lessons, filename = "";
   const topicFor = n => mode === "novel" ? novelTopic(book, n-1, filename)
-    : (study ? (track === "rust" ? "Rust " : "英语 ") : "") + book[n-1].title;
+    : book[n-1].title;
   function go(chapter, paragraph) {
     if (chapter !== current + 1) read(chapter - 1);
     jump(paragraph - 1);
@@ -307,7 +304,6 @@ function setupReader(host, uid, mode) {
     current: () => book[current],
     at: n => book[n-1],
     topic: topicFor,
-    track: () => track,
     names: () => fixed.join("、"),
     restore: (chapter, ratio, names) => {
       fixed = names.split("、").filter(Boolean);
@@ -424,16 +420,14 @@ function setupReader(host, uid, mode) {
   function open(text, initial, topic = "", sourceBytes, name = "") {
     // Count an imported file in its original encoding, even when its UTF-8 form is larger.
     if ((sourceBytes ?? new Blob([text]).size) > maxImportBytes) throw Error("超过 8 MiB，请分卷打开。");
-    const next = chapters(text, study && get("track").value === "rust");
+    const next = chapters(text);
     if (!next.length) throw Error("请先输入正文。");
     whole = mode === "novel";
     resetGraph();
     book = next;
     palette.clear();
     filename = name;
-    track = study ? get("track").value : "";
     lessons = initial;
-    body.classList.toggle("rust-text",track === "rust");
     fixed = [];
     focus = "";
     get("names").value = get("text").value = "";
@@ -459,7 +453,7 @@ function setupReader(host, uid, mode) {
     get("lookup").disabled = true;
     return ai.open(text, book.length, initial).then(() => {
       if (topic) {
-        suggestQuery((study ? track + " " : "") + topic);
+        suggestQuery(topic);
         ai.lookup();
       }
     }).finally(() => {
@@ -616,7 +610,6 @@ function setupReader(host, uid, mode) {
     }
   }
   function read(index, ratio = 0, restore = false) {
-    if (study) window.speechSynthesis?.cancel();
     current = index;
     focus = chapterPerson = "";
     select.selectedIndex = current;
@@ -634,9 +627,8 @@ function setupReader(host, uid, mode) {
     body.replaceChildren(heading, ...lines.map((line,i) => {
       const p = node("p",line);
       if (unit) {
-        const labels = history ? ["背景","经过","影响","史料与思考"] : [track === "rust" ? "示例" : "跟读","本课目标","拆解","再想一步"];
+        const labels = ["背景","经过","影响","史料与思考"];
         p.dataset.caption = labels[i] || "";
-        if (track === "rust" && i === 0) { p.className = "reading-code"; p.textContent = unit.lesson.sample; }
       }
       return p;
     }));
@@ -644,26 +636,22 @@ function setupReader(host, uid, mode) {
       const extra = node("details", "");
       extra.className = "reading-review";
       body.append(extra);
-      if (study) reviewStage(extra, lessons, unit.stage, n => read(n-1));
-      else {
-        extra.append(node("summary","中外对照 · 查看起始年代相邻的事件"));
-        for (const other of nearbyEvents(unit.collection, unit.year)) {
-          extra.append(node("strong",other.collection + " · " + other.date + " · " + other.items[1].subject),node("p",other.summary));
-          ai.link(extra,other.source);
-        }
-        extra.append(node("p","按起始年代对照，事件未必同时发生，也不表示存在因果关系。"));
+      extra.append(node("summary","中外对照 · 查看起始年代相邻的事件"));
+      for (const other of nearbyEvents(unit.collection, unit.year)) {
+        extra.append(node("strong",other.collection + " · " + other.date + " · " + other.items[1].subject),node("p",other.summary));
+        ai.link(extra,other.source);
       }
+      extra.append(node("p","按起始年代对照，事件未必同时发生，也不表示存在因果关系。"));
     }
     body.scrollTop = 0;
     if (mode !== "novel" || restore) get("notes").scrollTop = 0;
     if (history) {
       for (let n = get("ai").nextElementSibling; n; n = n.nextElementSibling) n.hidden = Boolean(unit);
     }
-    if (!study && !unit) {
+    if (!unit) {
       summary = analyze(lines, fixed);
       if (!whole || restore) notes();
     }
-    if (study) practice(get, book[index], unit?.lesson, track);
     suggestQuery(topicFor(index+1));
     ai.move(index + 1, ratio, restore);
   }
@@ -681,12 +669,11 @@ function setupReader(host, uid, mode) {
   get("file").onchange = async event => {
     const file = event.target.files[0];
     if (!file) return;
-    if (!/\.(?:txt|md|markdown|json)$/i.test(file.name) && !(study && /\.rs$/i.test(file.name))) {
+    if (!/\.(?:txt|md|markdown|json)$/i.test(file.name)) {
       event.target.value = "";
       get("message").textContent = "请选择 TXT、Markdown 或 JSON 文本文件。复杂文档请使用 OpenIDEA 查看器打开。";
       return;
     }
-    if (study && /\.rs$/i.test(file.name)) get("track").value = "rust";
     event.target.value = "";
     const encoding = get("encoding");
     encoding.disabled = get("open").disabled = get("start").disabled = get("back").disabled = true;
@@ -720,59 +707,32 @@ function setupReader(host, uid, mode) {
   };
   get("names").onkeydown = e => { if (e.key === "Enter") get("cast").querySelector("button").click(); };
   get("search").onchange = () => { queryBox.hidden = !get("search").checked; };
-  if (study || history) {
-    const title = study ? "学习工坊" : "史海拾贝";
+  if (history) {
+    const title = "史海拾贝";
     get("panel").setAttribute("aria-label", title);
     get("import").querySelector("h2").textContent = title;
-    get("topic").placeholder = study ? "输入语法或知识点" : "输入历史时期、人物或事件";
-    get("text").placeholder = study ? "粘贴英语或其他语言材料…" : "粘贴历史资料…";
+
     get("text").setAttribute("aria-label", title + "材料");
     get("change").textContent = "换材料";
-    get("search").parentElement.previousElementSibling.textContent = study
-      ? "单课分析会发送本课材料、当前草稿和最多 12 课的笔记节选。"
-      : "单章分析会发送本章材料、指定人物和最多 12 章的笔记节选。";
+    get("search").parentElement.previousElementSibling.textContent = "单章分析会发送本章材料、指定人物和最多 12 章的笔记节选。";
     get("search").parentElement.lastChild.textContent = " 单章分析时联网补充（可能产生费用）";
-    if (study) {
-      get("prev").textContent = "上一课";
-      get("next").textContent = "下一课";
-    }
     get("query").placeholder = "公开检索主题";
     get("back").textContent = "返回阅读";
+    get("topic").placeholder = "输入历史时期、人物或事件";
+    get("text").placeholder = "粘贴历史资料…";
     const box = node("div", "");
     box.className = "novel-bar reading-entry-actions";
     get("import").querySelector("h2").after(box);
-    box.after(node("p",study ? "英语与 Rust 各 36 课，分六个阶段。可按阶段跳转，完成例题后再看参考答案。导入前先选课程。" : "中国史 43 个节点，世界史 50 个节点。按时期浏览背景、经过与影响，点击资料出处核对。"));
-    if (study) {
-      const choice = node("select", "");
-      choice.id = "study-track";
-      choice.setAttribute("aria-label","导入课程");
-      choice.add(new Option("英语","english"));
-      choice.add(new Option("Rust","rust"));
-      box.after(choice);
-      choice.before(node("span","导入到 "));
-      get("file").accept += ",.rs";
-      get("text").placeholder = "粘贴英语短文或 Rust 代码…";
-    }
-    for (const name of study ? ["英语课程","Rust 课程"] : ["世界史","中国史"]) {
+    box.after(node("p","中国史 43 个节点，世界史 50 个节点。按时期浏览背景、经过与影响，点击资料出处核对。"));
+    for (const name of ["世界史","中国史"]) {
       const button = action(box, name, () => {
-        if (study) {
-          get("track").value = name.startsWith("Rust") ? "rust" : "english";
-          get("track").dispatchEvent(new Event("change"));
-        }
-        const data = study ? course(get("track").value) : historyBook(name);
-        if (!get("start").disabled) open(data.text, data.notes);
+        if (get("start").disabled) return;
+        const data = historyBook(name);
+        open(data.text, data.notes);
       });
       button.className = "button primary";
     }
-    if (history) setupToday(box,get,ai);
-    if (study) {
-      setupCourses(get,async (data,n)=>{
-        if (get("start").disabled) return;
-        await open(data.text,data.notes);
-        if (lessons===data.notes && !get("reader").hidden) read(n-1);
-      });
-      for (let n = get("ai").nextElementSibling; n; n = n.nextElementSibling) n.hidden = true;
-    }
+    setupToday(box,get,ai);
   }
   let latestToken;
   async function readDocument(token) {

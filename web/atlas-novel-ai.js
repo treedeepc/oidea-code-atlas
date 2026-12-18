@@ -80,7 +80,7 @@ export function relationshipGraph(parent, rows, center, choose) {
 }
 
 export function createNovelAI(host, uid, get, mode, reader) {
-  const history = mode === "history", study = mode === "study";
+  const history = mode === "history";
   const prefix = "novel-" + mode;
   const openLink = url => {
     if (!host) { state.textContent = url; return; }
@@ -180,16 +180,14 @@ export function createNovelAI(host, uid, get, mode, reader) {
     panel.replaceChildren();
     if (!session) return;
     const { chapter, notes, initial } = session;
-    const labels = history ? {event:"事件年表",relation:"人物与组织",cause:"背景与成因",impact:"事件影响",debate:"争议与局限"} :
-      study ? (reader.track() === "rust" ? {grammar:"语法关系",word:"类型与机制",reading:"代码走读",writing:"编写练习",evolution:"版本演进"} :
-      {grammar:"句法关系",word:"单词演变",reading:"阅读理解",writing:"写作",speaking:"口语",evolution:"英语发展"}) : fiction;
+    const labels = history ? {event:"事件年表",relation:"人物与组织",cause:"背景与成因",impact:"事件影响",debate:"争议与局限"} : fiction;
     const current = notes.get(chapter);
     const extraBody = get("body").querySelector(".reading-supplement");
     if (extraBody && extraBody.dataset.chapter !== String(chapter)) extraBody.remove();
-    const relations = !history && !study && category === "relation";
+    const relations = !history && category === "relation";
     const through = history || (relations && allRelations) ? Infinity : chapter;
     const count = [...notes.keys()].filter(n => n <= through).length;
-    get("analyze").textContent = (current && !current.builtin ? "重新分析" : "AI 分析") + (study ? "本课" : "本章");
+    get("analyze").textContent = (current && !current.builtin ? "重新分析" : "AI 分析") + "本章";
     if (current) {
       const pending = current.analysisError;
       const summary = current.summary || initial.get(chapter)?.summary;
@@ -236,11 +234,10 @@ export function createNovelAI(host, uid, get, mode, reader) {
       const cast = reader.names().split("、").filter(Boolean);
       rows = rows.filter(r=>[r.subject,r.target].every(n=>!session.excluded.has(n) && (cast.length ? cast.includes(n) : plausibleName(n))));
     }
-    if (study) rows = rows.filter(row => row.chapter === chapter);
     if (history && category === "event") rows.sort((a,b) => (a.year ?? initial.get(a.chapter)?.year ?? Infinity)-(b.year ?? initial.get(b.chapter)?.year ?? Infinity));
     if (!rows.length) { panel.append(element("p", "已分析章节暂无此类证据。")); return; }
     const choose = value => { selected = value; limit = 24; render(); };
-    if (category !== "event" && !study) {
+    if (category !== "event") {
       const options = [...new Set(rows.flatMap(r => r.target ? [r.subject, r.target] : [r.subject]))];
       if (!options.includes(selected)) selected = category === "relation" || category === "growth" ? (rows.find(r => r.chapter === chapter)?.subject || options[0]) : "";
       const select = element("select");
@@ -270,7 +267,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
         reader.go(row.chapter, row.paragraph);
       });
       item.append(element("strong", row.detail));
-      if (row.detail !== row.quote && !study) item.append(element("span", "“" + row.quote + "”"));
+      if (row.detail !== row.quote) item.append(element("span", "“" + row.quote + "”"));
       if (row.origin && row.origin < row.chapter) {
         const original = notes.get(row.origin)?.items.find(r => r.kind === "thread" && r.subject === row.subject);
         button(list, "追溯第 " + row.origin + " 章", () => reader.go(row.origin, original?.paragraph || 1));
@@ -470,7 +467,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
     state.textContent = progress + skipped + (search ? "正在联网检索…" : "正在连接模型…");
     try {
       const localGraph = mode === "novel" ? reader.review(chapter) : undefined;
-      let data = await rpc("analyze", { ...active, history, track:reader.track(), draft:progress ? "" : reader.at(chapter).draft || "", search, query: search ? query : "", lines, title, localGraph, names: progress && !fullBook ? "" : reviewNames() });
+      let data = await rpc("analyze", { ...active, history, track:"", draft:"", search, query: search ? query : "", lines, title, localGraph, names: progress && !fullBook ? "" : reviewNames() });
       let searching = search;
       while (task === active && !data.result) {
         if (data.searched) searching = false;
@@ -508,7 +505,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
     get("range").value = "stage";
     const s = session = { initial, length, excluded:new Set(), updated:new Set(), chapter: 1, ratio: 0, notes: new Map(initial), sequence: 0 };
     state.textContent = "";
-    category = history ? "event" : study ? "grammar" : "relation";
+    category = history ? "event" : "relation";
     controls();
     allRelations = false;
     reader.bookmarks?.(null);
@@ -516,7 +513,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
     try {
       let position;
       if (host) {
-        s.book = await bookId(mode + "/" + reader.track() + "/" + text, rpc);
+        s.book = await bookId(mode + "//" + text, rpc);
         const data = await rpc("load", { book: s.book });
         if (s !== session) return;
         position = data.position;

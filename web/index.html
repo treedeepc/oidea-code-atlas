@@ -74,6 +74,40 @@
     <div id="analysis-budget-pending" class="analysis-budget-pending" role="status" hidden><span id="analysis-budget-pending-message"></span><button id="analysis-budget-review" class="text-button" type="button">查看预算差异</button></div>
 
     <main class="workspace">
+      <section id="study-panel" class="page-panel" aria-labelledby="workshop-heading" hidden>
+        <article class="workshop">
+          <header class="workshop-title">
+            <svg class="workshop-book" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+              <rect width="32" height="32" rx="8" fill="#0E6959"/>
+              <g transform="translate(4 3.5)">
+                <path d="M12 6.7C9 4.6 5.6 4.2 2 5.1V19c3.6-.9 7-.5 10 1.6 3-2.1 6.4-2.5 10-1.6V5.1c-3.6-.9-7-.5-10 1.6Zm0 0v13.9" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
+                <path d="M15 5.2V13l2-1.6 2 1.6V4.7c-1.35-.06-2.69.11-4 .5Z" fill="#FFD078"/>
+              </g>
+            </svg>
+            <div>
+              <h2 id="workshop-heading">学习工坊</h2>
+              <code>Learning Workshop · treedeep.study</code>
+            </div>
+            <span class="workshop-preview">独立插件</span>
+          </header>
+          <p class="workshop-lead">学习工坊已从 Atlas 独立，成为面向学生和教师的 OpenIDEA 插件。你可以离线自学、加入课堂，也可以把自己的教材做成课程，分享给同学或发布到教室。</p>
+          <div class="workshop-features">
+            <section>
+              <h3>自主学习</h3>
+              <p>内置英语 120 课和 Rust 100 课。记录笔记、复习错题，需要时用 AI 联网查资料。</p>
+            </section>
+            <section>
+              <h3>加入课堂</h3>
+              <p>用教室码选课，或用课程码直接进入一门课。提交作业后，在教室里查看老师的反馈。</p>
+            </section>
+            <section>
+              <h3>制作课程</h3>
+              <p>从「新建项目」编排课文、音视频和练习，也能在 OpenIDEA 的 AI 对话中通过 MCP 直接制作 ZIP 课包。</p>
+            </section>
+          </div>
+          <footer>请安装 Learning Workshop（treedeep.study）使用课程和教室功能，支持中文和英文界面。</footer>
+        </article>
+      </section>
       <section id="novel-panel" class="page-panel" aria-label="材料阅读" hidden>
         <div id="novel-import">
           <h2>材料阅读</h2>
@@ -82,8 +116,8 @@
             <button id="novel-lookup" class="button">联网查资料</button>
           </div>
           <p>只检索公开主题，结果会自动分析并保存。联网能力取决于当前模型服务，可能产生费用。</p>
-          <p>打开 TXT、Markdown 或 JSON 文件，或粘贴正文。按“第一章”“Chapter 1”或 Markdown 标题分章。</p>
-          <p>JSON 格式示例 [{"title":"标题","text":"正文"}]</p>
+          <p class="reading-formats">打开 TXT、Markdown 或 JSON 文件，或粘贴正文。按“第一章”“Chapter 1”或 Markdown 标题分章。</p>
+          <p class="reading-json">JSON 格式示例 [{"title":"标题","text":"正文"}]</p>
           <textarea id="novel-text" aria-label="材料正文" placeholder="在这里粘贴材料正文…" rows="10"></textarea>
           <div class="novel-bar">
             <button class="button primary" id="novel-start">开始阅读</button>
@@ -103,7 +137,7 @@
             <button class="text-button" id="novel-back" hidden>返回原书</button>
           </div>
           <p id="novel-message" role="status"></p>
-          <p>最多 8 MiB。若有乱码，请改选文件编码后重新打开。插件会自动保存阅读位置、人物名单和分析笔记（含短引文）。用“书签”可另存多个段落。重新打开同一正文可恢复。本地规则和 AI 解读都可能有误，请对照原文核实。</p>
+          <p class="reading-save-info">最多 8 MiB。若有乱码，请改选文件编码后重新打开。插件会自动保存阅读位置、人物名单和分析笔记（含短引文）。用“书签”可另存多个段落。重新打开同一正文可恢复。本地规则和 AI 解读都可能有误，请对照原文核实。</p>
         </div>
         <div id="novel-reader" hidden>
           <div class="novel-bar">

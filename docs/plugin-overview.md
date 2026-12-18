@@ -25,15 +25,15 @@ tags: [Rust, 编程]
 
 Analyze the notes folder to see titles, dates, aliases and tags in document summaries. Shared tags connect related notes. Link to the example from another note with `[[借用笔记]]`. Title and alias matches must be unique in the same analysis batch. Use relative paths across batches. Simple values and lists are supported. Complex YAML fields are skipped.
 
-Browse all 366 dates offline in 史海拾贝 or request additional research. The calendar adapts [TodayInHistory](https://github.com/PrintNow/TodayInHistory) and [Chinese Wikipedia contributors' date pages](https://zh.wikipedia.org/wiki/历史上的今天) with selections, abridgments and corrections under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Follow each day's source link to check details. Open 学习工坊 (Learning Workshop) to choose English and Rust lessons by stage.
+Browse all 366 dates offline in 史海拾贝 or request additional research. The calendar adapts [TodayInHistory](https://github.com/PrintNow/TodayInHistory) and [Chinese Wikipedia contributors' date pages](https://zh.wikipedia.org/wiki/历史上的今天) with selections, abridgments and corrections under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Follow each day's source link to check details.
 
 ## Reading and study
 
-Choose a reading mode from the toolbar or use Atlas: Read in the project tree. Atlas detects plain-text encodings and hands complex documents to the host viewer. Import TXT, Markdown or JSON files, or bring Rust source files into the Rust course.
+Choose a reading mode from the toolbar or use Atlas: Read in the project tree. Atlas detects plain-text encodings and hands complex documents to the host viewer. Import TXT, Markdown or JSON files.
 
 - **Novels** — Each character has a distinct color on the whole-book map. Highlight the current cast or select a legend entry to focus on AI analysis, local estimates or mentions in the same sentence. Select a line to see how two characters are related, how that changes and which passages support it. Right-click a misidentified character to hide the name and its connections throughout the book. Exclusions are saved locally and can be undone from the map toolbar. Drag, zoom or expand the map. Explore the plot, foreshadowing, character development and worldbuilding.
 - **History** — Compare 43 entries on Chinese history with 50 on world history. Explore people, causes, consequences and conflicting accounts.
-- **English and Rust** — Each course has 36 lessons across six stages with examples, exercises and review. Practice spoken English or read and rewrite Rust examples.
+- **Learning Workshop** — Install treedeep.study separately for offline courses, AI-assisted course creation via MCP and classroom teaching.
 
 Save reading progress, paragraph bookmarks and chapter reflections locally. Expand the map or analysis pane independently. AI can check relationship clues against the text. Whole-book review shows an estimated request count, runs chapter by chapter and can resume after cancellation. It sends chapter text, candidate relationships, specified names and earlier note excerpts. Bookmarks and reflections stay private.
 

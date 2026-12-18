@@ -1,5 +1,9 @@
 # Release Notes
 
+## 0.1.51 · 2026-12-18
+
+- Learning Workshop is now an independent plugin. Its Atlas tab introduces offline study, classroom teaching and course authoring via MCP.
+
 ## 0.1.50 · 2026-12-18
 
 - Renamed the course menu and landing page to 学习工坊 (Learning Workshop). Existing English and Rust progress is preserved.

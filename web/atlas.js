@@ -236,7 +236,7 @@ const ICON_PATHS = {
   pin: ["M9 3h6l-1 6 4 4v2H6v-2l4-4-1-6ZM12 15v6"],
   map: ["m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2V5Z", "M9 3v16M15 5v16"],
   history: ["M3 9l9-6 9 6H3zM5 12v6m5-6v6m4-6v6m5-6v6M3 21h18"],
-  study: ["M2 8l10-5 10 5-10 5zM6 11v6q6 5 12 0v-6M22 8v9"],
+  study: ["M12 6.7C9 4.6 5.6 4.2 2 5.1V19c3.6-.9 7-.5 10 1.6 3-2.1 6.4-2.5 10-1.6V5.1c-3.6-.9-7-.5-10 1.6Zm0 0v13.9","M15 5.2V13l2-1.6 2 1.6V4.7c-1.35-.06-2.69.11-4 .5Z"],
   novel: ["M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"],
   journal: ["M5 3h14v18H5zM8 7h8M8 11h8M8 15h5"],
   overview: ["M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
@@ -258,6 +258,7 @@ const ICON_PATHS = {
 function icon(name, className = "") {
   const svg = svgElement("svg", { class: "ui-icon " + className, viewBox: "0 0 24 24", "aria-hidden": "true" });
   for (const d of ICON_PATHS[name] || ICON_PATHS.code) svg.append(svgElement("path", { d }));
+  if (name === "study") svg.lastElementChild.setAttribute("fill", "currentColor");
   return svg;
 }
 function nodeIcon(kind) {
@@ -3950,7 +3951,7 @@ function setupPanelResizing() {
     if (completed.handle.hasPointerCapture(completed.pointer)) completed.handle.releasePointerCapture(completed.pointer);
   };
   ui.cancelPanelResize = () => finish(null, true);
-  for (const name of ["navigation", "inspector", "novel", "history", "study"]) {
+  for (const name of ["navigation", "inspector", "novel", "history"]) {
     const handle = $(name + "-splitter");
     const reader = !!handle.closest(".novel-columns");
     handle.addEventListener("pointerdown", event => {

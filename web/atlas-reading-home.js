@@ -1,5 +1,4 @@
 import { calendar } from "./atlas-calendar.js";
-import { course } from "./atlas-lessons.js";
 
 function add(parent,tag,text,cls) {
   const el=document.createElement(tag);
@@ -13,39 +12,6 @@ function action(parent,label,click) {
   b.type="button";
   b.onclick=click;
   return b;
-}
-
-export function setupCourses(get, chooseLesson) {
-  const home=get("import"), track=get("track");
-  const nav=document.createElement("details");
-  nav.className="course-catalog";
-  nav.open=home.parentElement.clientWidth>820 || (!home.parentElement.clientWidth && innerWidth>820);
-  home.querySelector(".reading-entry-actions").after(nav);
-  add(nav,"summary","课件列表");
-  const tabs=add(nav,"div","","course-tabs");
-  const list=add(nav,"div","","course-stages");
-  function render() {
-    const subject=track.value;
-    for (const b of tabs.children) b.setAttribute("aria-pressed",String(b.dataset.track===subject));
-    list.replaceChildren();
-    const data=course(subject);
-    let group;
-    for (const [n,note] of data.notes) {
-      if (note.number===1) {
-        group=add(list,"details","");
-        group.open=n===1;
-        add(group,"summary",note.stage);
-      }
-      const lesson=action(group,note.items[0].subject,()=>chooseLesson(data,n));
-      lesson.prepend(Object.assign(document.createElement("span"),{textContent:String(n).padStart(2,"0")}));
-    }
-  }
-  for (const [id,label] of [["english","英语"],["rust","Rust"]]) {
-    const b=action(tabs,label,()=>{track.value=id;render();});
-    b.dataset.track=id;
-  }
-  track.addEventListener("change",render);
-  render();
 }
 
 export function dayFacts(date) {
