@@ -25,7 +25,7 @@ tags: [Rust, 编程]
 
 Analyze the notes folder to see titles, dates, aliases and tags in document summaries. Shared tags connect related notes. Link to the example from another note with `[[借用笔记]]`. Title and alias matches must be unique in the same analysis batch. Use relative paths across batches. Simple values and lists are supported. Complex YAML fields are skipped.
 
-Browse all 366 dates offline in 史海拾贝 or request additional research. The calendar adapts [TodayInHistory](https://github.com/PrintNow/TodayInHistory) and [Chinese Wikipedia contributors' date pages](https://zh.wikipedia.org/wiki/历史上的今天) with selections, abridgments and corrections under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Follow each day's source link to check details. The course list opens English and Rust lessons by stage.
+Browse all 366 dates offline in 史海拾贝 or request additional research. The calendar adapts [TodayInHistory](https://github.com/PrintNow/TodayInHistory) and [Chinese Wikipedia contributors' date pages](https://zh.wikipedia.org/wiki/历史上的今天) with selections, abridgments and corrections under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Follow each day's source link to check details. Open 学习工坊 (Learning Workshop) to choose English and Rust lessons by stage.
 
 ## Reading and study
 

@@ -1,5 +1,9 @@
 # Release Notes
 
+## 0.1.50 · 2026-12-18
+
+- Renamed the course menu and landing page to 学习工坊 (Learning Workshop). Existing English and Rust progress is preserved.
+
 ## 0.1.49 · 2026-12-18
 
 - Analyze Markdown from the project tree or editor tab. Follow outgoing links and backlinks to their source passages, including relative links, reference links and wiki links.

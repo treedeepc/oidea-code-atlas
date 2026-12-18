@@ -156,7 +156,8 @@ try {
   await click("中国史");
   await page.getByText("资料测试",{exact:true}).waitFor();
   assert.equal(await page.inputValue("#history-chapter"),"1");
-  await switchMode("语言学习");
+  await switchMode("学习工坊");
+  assert.equal(await page.innerText("#study-import > h2"),"学习工坊");
   const catalog = page.locator(".course-catalog");
   if (!await catalog.evaluate(el=>el.open)) await catalog.locator(":scope > summary").click();
   assert.equal(await catalog.locator(".course-stages button").count(),36);
@@ -378,7 +379,7 @@ try {
   assert.match(await page.innerText("#novel-body .reading-supplement-meta"),/搜索结果.*摘要已截短/);
   assert.equal(await page.innerText("#novel-body .reading-supplement-title"),"海岛故事");
   assert.equal(await page.evaluate(()=>window.openidea.requests.filter(r=>r.type==="novel-analyze").at(-1).query),"海岛故事");
-  await switchMode("语言学习");
+  await switchMode("学习工坊");
   await page.click("#study-batch summary");
   await page.selectOption("#study-range","all");
   assert.match(await page.innerText("#study-estimate"),/待补 36 条/);

@@ -721,7 +721,7 @@ function setupReader(host, uid, mode) {
   get("names").onkeydown = e => { if (e.key === "Enter") get("cast").querySelector("button").click(); };
   get("search").onchange = () => { queryBox.hidden = !get("search").checked; };
   if (study || history) {
-    const title = study ? "语言学习" : "史海拾贝";
+    const title = study ? "学习工坊" : "史海拾贝";
     get("panel").setAttribute("aria-label", title);
     get("import").querySelector("h2").textContent = title;
     get("topic").placeholder = study ? "输入语法或知识点" : "输入历史时期、人物或事件";

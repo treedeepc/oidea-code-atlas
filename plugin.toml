@@ -1,7 +1,7 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.49"
+version = "0.1.50"
 description = "Map source code, Markdown links and shared tags. Explore Document Vault notes, follow references and prepare files for Markdown Exporter. Read and annotate materials with AI."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
