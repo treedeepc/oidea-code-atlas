@@ -43,6 +43,7 @@ mod demand;
 mod global_ai;
 mod incremental;
 mod mcp_workspace;
+mod novel;
 mod overview;
 mod relation_batches;
 mod runtime_view;
@@ -261,6 +262,7 @@ pub struct AtlasBridge {
     mcp: crate::mcp::Service,
     sessions: BTreeMap<String, Session>,
     streams: ai::Streams,
+    novel_job: Option<novel::Job>,
     grants: Vec<String>,
     cancelled_requests: BTreeSet<(String, String)>,
     incoming: BTreeMap<String, IncomingTransfer>,
@@ -304,6 +306,8 @@ impl AtlasBridge {
 
     pub fn deactivate(&mut self) {
         self.mcp.clear();
+        self.novel_job = None;
+        host::cancel_schedule("atlas-reading-expire");
         self.streams = ai::Streams::default();
         self.incoming.clear();
         self.host_receivers.clear();
@@ -680,6 +684,12 @@ impl AtlasBridge {
                 Ok(None) => return Ok(()),
                 Err(error) => return self.post_error(Some(&request_id), "error", &error),
             }
+        }
+        if message.kind.starts_with("novel-") {
+            return match self.novel_message(&message.kind, &message.payload) {
+                Ok(data) => self.post(Some(&message.request_id), &message.kind, data),
+                Err(error) => self.post_error(Some(&message.request_id), &message.kind, &error),
+            };
         }
         // Model connections belong to plugin storage, independently of any project or graph.
         if matches!(message.kind.as_str(), "get-ai-config" | "save-ai-config") {
@@ -2735,6 +2745,10 @@ impl AtlasBridge {
 
     pub fn events(&mut self, events: &[Event], ctx: &Invocation) {
         for event in events {
+            if matches!(event, Event::Timer(id) if id == "atlas-reading-expire") {
+                self.expire_reading();
+                continue;
+            }
             if let Event::ProjectClosed(root) = event {
                 let root = normalize_root(root);
                 self.streams.cancel_project(&root);

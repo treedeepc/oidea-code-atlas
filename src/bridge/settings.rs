@@ -34,6 +34,17 @@ fn secret_value(payload: &Value) -> Result<Option<&str>> {
         None => Ok(None),
         Some(Value::String(value)) if value.is_empty() => Ok(None),
         Some(Value::String(value))
+            if value.trim() != value
+                || value.split_whitespace().next().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("authorization:")
+                }) =>
+        {
+            Err(BridgeError::new(
+                "INVALID_SECRET",
+                "请仅填写 API Key，去掉首尾空格、Authorization 和 Bearer 前缀。",
+            ))
+        }
+        Some(Value::String(value))
             if value.len() <= 16 * 1024
                 && !value.trim().is_empty()
                 && !value.chars().any(char::is_control) =>

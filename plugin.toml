@@ -1,8 +1,8 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.46"
-description = "A source-reading workspace for Rust, JVM, Python, Go, PHP, C#, C/C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, Zig, and frontend projects, with code maps, reading guides, notes, and AI assistance."
+version = "0.1.47"
+description = "Explore source code with interactive maps, reading guides, notes and AI. Read novels, compare Chinese and world history, or study English and Rust with guided lessons and optional web research."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"

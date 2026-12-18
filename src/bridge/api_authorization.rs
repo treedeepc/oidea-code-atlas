@@ -38,6 +38,11 @@ impl AtlasBridge {
         ctx: &Invocation,
         argument: Option<&str>,
     ) -> std::result::Result<Option<String>, Error> {
+        if id == CONTINUE_COMMAND
+            && let Some(token) = argument.and_then(|s| s.strip_prefix("novel-"))
+        {
+            return self.continue_novel(token);
+        }
         if id == PERMISSIONS_COMMAND {
             host::open_permissions()?;
             return Ok(None);

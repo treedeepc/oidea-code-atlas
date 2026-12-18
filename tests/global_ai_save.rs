@@ -310,6 +310,8 @@ fn invalid_model_or_key_never_changes_persisted_state() {
         json!({"ai":{"mode":"compatible-api","endpoint":"http://untrusted.example","model":"bad"},"secretValue":"new-fixture-key"}),
         json!({"ai":ai("after"),"secretValue":"bad\nkey"}),
         json!({"ai":ai("after"),"secretValue":" "}),
+        json!({"ai":ai("after"),"secretValue":"Bearer example"}),
+        json!({"ai":ai("after"),"secretValue":" example "}),
         json!({"ai":ai("after"),"secretValue":false}),
     ] {
         let response = reply(&mut plugin, &host, "save-ai-config", payload);

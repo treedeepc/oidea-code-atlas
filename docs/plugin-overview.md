@@ -1,10 +1,20 @@
 # Code Atlas
 
-**Understand project structure, follow the source to see how it works, and keep what you learn with the project.**
+**Explore source code, read novels, compare historical events and study English or Rust in one workspace.**
 
 Atlas provides a workspace for reading source code in OpenIDEA. It currently offers core analysis for Rust, Java, Kotlin, Groovy, TypeScript, JavaScript, React (TSX / JSX), and Vue; analysis of syntax structure and candidate static relationships for Python, Go, PHP, C#, C, C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, and Zig; and basic HTML / CSS analysis. Use it to get familiar with an unfamiliar project, find a starting point for development or maintenance, and study the project's architecture and design patterns.
 
 Sass / SCSS, Less, and Stylus support file recognition, dependencies, source reading, and AI context. Atlas does not run preprocessors, expand mixins, or calculate the final CSS.
+
+## Reading and study
+
+Choose a reading mode from the toolbar without running project analysis. Import TXT, Markdown or JSON files, or bring Rust source files into the Rust course.
+
+- **Novels** — Follow character relationships, plot timelines, foreshadowing, character development and worldbuilding with links to the text.
+- **History** — Compare 43 entries on Chinese history with 50 on world history. Explore people, causes, consequences and conflicting accounts.
+- **English and Rust** — Each course has 36 lessons across six stages with examples, exercises and review. Practice spoken English or read and rewrite Rust examples.
+
+Atlas saves progress and notes locally. Drag the divider to resize your notes. Optionally use your configured AI service for analysis and web research. Search requests use public topics and categories. Analysis sends the selected chapter, relevant earlier notes and applicable study material. Batches start on request, exclude exercise drafts and may incur model charges.
 
 ## Project Architecture Overview
 

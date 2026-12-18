@@ -1,3 +1,4 @@
+import { setupNovel } from "./atlas-novel.js";
 import {
   NODE_LABELS, EDGE_LABELS, AI_LABELS, REQUEST_LABELS, ACTIVE_REQUESTS, GRAPH_LIMIT, MIN_GRAPH_ZOOM, canUpdateRequest,
   text, array, clamp, shortHash, label, lines, prettyTime, currentProject, fullAnalysisCompletion, snapshot,
@@ -234,6 +235,9 @@ const ICON_PATHS = {
   chevron: ["m9 5 7 7-7 7"],
   pin: ["M9 3h6l-1 6 4 4v2H6v-2l4-4-1-6ZM12 15v6"],
   map: ["m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2V5Z", "M9 3v16M15 5v16"],
+  history: ["M3 9l9-6 9 6H3zM5 12v6m5-6v6m4-6v6m5-6v6M3 21h18"],
+  study: ["M2 8l10-5 10 5-10 5zM6 11v6q6 5 12 0v-6M22 8v9"],
+  novel: ["M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"],
   journal: ["M5 3h14v18H5zM8 7h8M8 11h8M8 15h5"],
   overview: ["M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
   save: ["M5 3h12l4 4v14H3V3h2Z", "M7 3v6h10V3M7 21v-8h10v8"],
@@ -266,7 +270,9 @@ function installActionIcons() {
     "import-open": "import", export: "export", "focus-back": "back", "reset-map": "restore",
     "format-map": "format", "toggle-node-list": "list" };
   for (const [id, name] of Object.entries(actions)) $(id).prepend(icon(name));
-  for (const tab of $$(".workspace-tab")) tab.prepend(icon(tab.dataset.tab === "records" ? "journal" : tab.dataset.tab));
+  for (const tab of $$("[data-tab]")) tab.prepend(icon(tab.dataset.tab === "records" ? "journal" : tab.dataset.tab));
+  $("reading-switch").prepend(icon("novel"));
+  $("reading-switch").append(icon("chevron","reading-chevron"));
   $("zoom-fit").replaceChildren(icon("fit"));
   $("inspector-pin").replaceChildren(icon("pin"));
 }
@@ -297,7 +303,7 @@ function dismissBanner() {
   if (focused) {
     const details = $("analysis-budget-review");
     const target = details.getClientRects().length && !details.disabled ? details :
-      document.querySelector('[data-tab="' + ui.tab + '"]');
+      document.querySelector('.workspace-tab.active');
     target?.focus({ preventScroll: true });
   }
 }
@@ -697,6 +703,7 @@ function applyAnalysisProgress(data) {
   }
 }
 function responseHasState(data) { return data && data.workspace && Object.hasOwn(data, "graph"); }
+let novelReply;
 async function receive(raw) {
   let message;
   try { message = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return; }
@@ -705,6 +712,7 @@ async function receive(raw) {
     if (assembled) return receive(assembled);
     return;
   }
+  if (novelReply?.(message)) return;
   const entry = gate.get(message?.requestId);
   // 切换节点、项目或源码快照之后，旧响应不得覆盖当前阅读栏或保存状态。
   const checked = responseHasState(message?.data) ? { ...message, type: "state", responseType: message.type } : message;
@@ -1044,7 +1052,7 @@ function acceptState(data, entry) {
     for (const dialog of $$("dialog[open]")) if (dialog.id !== "settings-dialog") dialog.close();
     view = restoreView(transient?.view || state.workspace.view, state.graph);
     ui.graphSelection = new Set(view.selectedNode ? [view.selectedNode] : []);
-    ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "overview";
+    ui.tab = ["overview", "map", "records", "novel", "history", "study"].includes(view.tab) ? view.tab : "overview";
     readFiltersFromView();
     ui.inspectorOpen = ui.inspectorPinned || Boolean(view.selectedNode); ui.canvasMaximized = false;
     ui.inspectorMaximized = false;
@@ -1386,9 +1394,61 @@ function setCanvasMaximized(maximized) {
 }
 function markViewDirty() { ui.viewDirty = true; updateFilters(); renderStatus(); runtimeView.schedule(); }
 function renderAll() { renderStatus(); renderTabs(); renderOverview(); renderMap(); renderInspector(); renderJournal(); }
+function setupReadingPicker() {
+  const picker = $("reading-picker"), trigger = $("reading-switch"), menu = $("reading-choices");
+  const items = [...menu.querySelectorAll("button")];
+  function close(restore = false) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    if (restore) trigger.focus();
+  }
+  function position() {
+    if (menu.hidden) return;
+    const box = trigger.getBoundingClientRect();
+    menu.style.left = Math.max(6, Math.min(box.left, innerWidth - menu.offsetWidth - 6)) + "px";
+    menu.style.top = (box.bottom + 4) + "px";
+    menu.style.maxHeight = Math.max(40, innerHeight - box.bottom - 10) + "px";
+  }
+  function open(index) {
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    position();
+    (items[index] || items.find(item => item.dataset.tab === ui.tab) || items[0]).focus();
+  }
+  trigger.onclick = () => menu.hidden ? open() : close();
+  picker.addEventListener("keydown", event => {
+    const key = event.key;
+    if (key === "Escape" && !menu.hidden) {
+      event.stopPropagation();
+      event.preventDefault();
+      close(true);
+    } else if (["ArrowDown","ArrowUp","Home","End"].includes(key)) {
+      event.preventDefault();
+      const i = items.indexOf(document.activeElement);
+      if (key === "Home" || (i < 0 && key === "ArrowDown")) open(0);
+      else if (key === "End" || i < 0) open(items.length-1);
+      else open((i + (key === "ArrowDown" ? 1 : -1) + items.length) % items.length);
+    }
+  });
+  menu.addEventListener("click", event => { if (event.target.closest("button")) close(true); });
+  for (const type of ["pointerdown","focusin"]) {
+    document.addEventListener(type, event => { if (!picker.contains(event.target)) close(); });
+  }
+  window.addEventListener("resize",position);
+  window.addEventListener("blur",() => close());
+}
 function renderTabs() {
   explorer.recordTab();
-  for (const tab of ["overview", "map", "records"]) $(tab + "-panel").hidden = ui.tab !== tab;
+  for (const tab of ["overview", "map", "records", "novel", "history", "study"]) $(tab + "-panel").hidden = ui.tab !== tab;
+  const choice = [...$$("#reading-choices button")].find(button => button.dataset.tab === ui.tab);
+  const trigger = $("reading-switch");
+  trigger.classList.toggle("active", Boolean(choice));
+  const label = choice?.textContent || "阅读与学习";
+  if ($("reading-label").textContent !== label) {
+    $("reading-label").textContent = label;
+    trigger.firstElementChild.replaceWith(icon(choice?.dataset.tab || "novel"));
+  }
   for (const button of $$("[data-tab]")) {
     const active = button.dataset.tab === ui.tab;
     button.classList.toggle("active", active);
@@ -3429,6 +3489,11 @@ function saveConfig(event) {
       setSettingsStatus("请输入 HTTPS 地址和明确模型名称；仅本机服务可使用 HTTP。地址中不能包含登录信息、查询参数或片段。", "error"); return;
     }
   }
+  if (secretValue && (secretValue !== secretValue.trim() || /^(?:Bearer|Authorization:)(?:\s|$)/i.test(secretValue))) {
+    setSettingsStatus("请仅填写 API Key，去掉首尾空格、Authorization 和 Bearer 前缀。","error");
+    $("config-secret-value").focus();
+    return;
+  }
   if (secretValue && (!secretValue.trim() || new TextEncoder().encode(secretValue).byteLength > 16 * 1024 || /[\x00-\x1f\x7f]/.test(secretValue))) {
     setSettingsStatus("API 密钥必须为不超过 16 KiB 的单行文本；留空会保留已保存密钥。", "error"); return;
   }
@@ -3583,7 +3648,7 @@ function restoreSavedView() {
   readFiltersFromView();
   if (ui.inspectorPinned || view.selectedNode) ui.inspectorOpen = true;
   ui.canvasMaximized = false;
-  ui.tab = ["overview", "map", "records"].includes(view.tab) ? view.tab : "map";
+  ui.tab = ["overview", "map", "records", "novel", "history", "study"].includes(view.tab) ? view.tab : "map";
   ui.focusHistory = []; ui.viewDirty = false; ui.detail = null;
   ui.fitPending = !array(state.workspace.view?.filters).includes("layout:compact-v2");
   ui.activeNoteId = ui.notePreferences.get(currentProject(state) + ":" + view.selectedNode) || null;
@@ -3598,6 +3663,8 @@ function setupEvents() {
   window.addEventListener("blur", checkpoint);
   window.addEventListener("pagehide", checkpoint);
   document.addEventListener("visibilitychange", () => { if (document.hidden) checkpoint(); });
+  setupReadingPicker();
+  novelReply = setupNovel(connected ? host : null, uid);
   for (const node of $$("[data-tab]")) node.addEventListener("click", () => setTab(node.dataset.tab));
   for (const node of $$("[data-go]")) node.addEventListener("click", () => setTab(node.dataset.go));
   for (const node of $$("[data-inspector]")) node.addEventListener("click", () => setInspector(node.dataset.inspector));
@@ -3844,28 +3911,53 @@ function applyPanelWidths() {
 }
 function setupPanelResizing() {
   let resizing = null;
+  let preferredNotesWidth = null;
+  const readers = [...document.querySelectorAll(".novel-columns")];
+  function fitReaders() {
+    for (const columns of readers) {
+      const width = columns.clientWidth;
+      if (!width) continue;
+      const handle = columns.querySelector(".panel-splitter");
+      const max = Math.max(290, width - 366);
+      const notes = Math.round(clamp(preferredNotesWidth ?? Math.min(440, width * .34), 290, max));
+      columns.style.setProperty("--notes-width", notes + "px");
+      handle.setAttribute("aria-controls", columns.querySelector("aside").id);
+      handle.setAttribute("aria-valuemin", "290");
+      handle.setAttribute("aria-valuemax", max);
+      handle.setAttribute("aria-valuenow", notes);
+      handle.setAttribute("aria-valuetext", notes + " 像素");
+    }
+  }
   const update = (name, width) => {
     const handle = $(name + "-splitter");
-    view.panelWidths = { ...sanitizePanelWidths(view.panelWidths), [name]:
-      clamp(width, PANEL_WIDTH_LIMITS[name].min, Number(handle.getAttribute("aria-valuemax"))) };
-    applyPanelWidths();
+    const value = clamp(width, Number(handle.getAttribute("aria-valuemin")), Number(handle.getAttribute("aria-valuemax")));
+    if (handle.closest(".novel-columns")) {
+      preferredNotesWidth = value;
+      fitReaders();
+    } else {
+      view.panelWidths = { ...sanitizePanelWidths(view.panelWidths), [name]: value };
+      applyPanelWidths();
+    }
   };
   const finish = (event, cancel = false) => {
     if (!resizing || event && event.pointerId !== resizing.pointer) return;
     const completed = resizing; resizing = null;
     document.body.classList.remove("panel-resizing"); completed.handle.classList.remove("resizing");
-    if (cancel) { view.panelWidths = completed.previous; applyPanelWidths(); }
+    if (completed.reader) {
+      if (cancel) { preferredNotesWidth = completed.previous; fitReaders(); }
+    } else if (cancel) { view.panelWidths = completed.previous; applyPanelWidths(); }
     else if (JSON.stringify(view.panelWidths) !== JSON.stringify(completed.previous)) markViewDirty();
     if (completed.handle.hasPointerCapture(completed.pointer)) completed.handle.releasePointerCapture(completed.pointer);
   };
   ui.cancelPanelResize = () => finish(null, true);
-  for (const name of ["navigation", "inspector"]) {
+  for (const name of ["navigation", "inspector", "novel", "history", "study"]) {
     const handle = $(name + "-splitter");
+    const reader = !!handle.closest(".novel-columns");
     handle.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || event.isPrimary === false || handle.hidden || window.innerWidth <= 850) return;
+      if (event.button !== 0 || event.isPrimary === false || handle.hidden || !handle.getClientRects().length) return;
       ui.cancelGraphDrag?.(); finish(null, true);
-      resizing = { name, handle, pointer: event.pointerId, startX: event.clientX,
-        startWidth: Number(handle.getAttribute("aria-valuenow")), previous: sanitizePanelWidths(view.panelWidths) };
+      resizing = { name, handle, reader, pointer: event.pointerId, startX: event.clientX,
+        startWidth: Number(handle.getAttribute("aria-valuenow")), previous: reader ? preferredNotesWidth : sanitizePanelWidths(view.panelWidths) };
       handle.classList.add("resizing"); document.body.classList.add("panel-resizing");
       handle.focus({ preventScroll: true }); event.preventDefault(); event.stopPropagation();
       try { handle.setPointerCapture(event.pointerId); } catch { /* 合成事件可能没有活动捕获，取消路径仍生效。 */ }
@@ -3880,6 +3972,7 @@ function setupPanelResizing() {
     handle.addEventListener("lostpointercapture", event => finish(event, true));
     handle.addEventListener("dblclick", () => {
       if (handle.hidden) return;
+      if (reader) { preferredNotesWidth = null; fitReaders(); return; }
       view.panelWidths = { ...sanitizePanelWidths(view.panelWidths), [name]: PANEL_WIDTH_LIMITS[name].default };
       applyPanelWidths(); markViewDirty();
     });
@@ -3888,17 +3981,23 @@ function setupPanelResizing() {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || handle.hidden) return;
       event.preventDefault();
       const step = (event.shiftKey ? 32 : 16) * (name === "navigation" ? 1 : -1);
-      const width = event.key === "Home" ? PANEL_WIDTH_LIMITS[name].min :
+      const width = event.key === "Home" ? Number(handle.getAttribute("aria-valuemin")) :
         event.key === "End" ? Number(handle.getAttribute("aria-valuemax")) :
           Number(handle.getAttribute("aria-valuenow")) + (event.key === "ArrowRight" ? step : -step);
-      update(name, width); markViewDirty();
+      update(name, width);
+      if (!reader) markViewDirty();
     });
   }
   window.addEventListener("pointerup", event => finish(event));
   window.addEventListener("pointercancel", event => finish(event, true));
   window.addEventListener("blur", () => finish(null, true));
-  window.addEventListener("resize", () => { if (resizing) finish(null, true); applyPanelWidths(); });
-  if (typeof ResizeObserver === "function") new ResizeObserver(applyPanelWidths).observe(document.querySelector(".map-workspace"));
+  window.addEventListener("resize", () => { if (resizing) finish(null, true); applyPanelWidths(); fitReaders(); });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(applyPanelWidths).observe(document.querySelector(".map-workspace"));
+    const observer = new ResizeObserver(fitReaders);
+    for (const columns of readers) observer.observe(columns);
+  }
+  fitReaders();
 }
 function setupGraphGestures() {
   const viewport = $("graph-viewport");

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod novel;
 pub mod overview;
 mod responses;
 pub mod scope;
@@ -429,6 +430,9 @@ pub fn make_request(
 }
 
 pub fn prompt(context: &Value) -> String {
+    if context["kind"] == novel::KIND || context["kind"] == "reading-search" {
+        return novel::prompt(context);
+    }
     if context["kind"].as_str() == Some(overview::KIND) {
         return overview::prompt(context);
     }
@@ -620,6 +624,48 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
+fn bearer_header() -> String {
+    format!("Bearer {{{{secret:{SECRET_NAME}}}}}")
+}
+
+fn authentication_error(origin: &str, phase: &str) -> Error {
+    let code = if origin == "api.deepseek.com" {
+        "DEEPSEEK_AUTH"
+    } else {
+        "AI_AUTH"
+    };
+    Error::Failed(format!(
+        "{code}: {phase}时，{origin} 拒绝了 API 密钥（HTTP 401）。请在 Atlas 的“分析与 AI 设置”重新填写该服务的有效 API Key 并保存，勿加 Bearer 前缀。"
+    ))
+}
+
+// Only the saved, official DeepSeek endpoint may opt into this explicit check.
+// Never send the supplied topic, source text, conversation or model prompt.
+pub(crate) fn check_deepseek_key(config: &AiConfig) -> Result<(), Error> {
+    let origin = "api.deepseek.com";
+    if !config.endpoint.starts_with("https://api.deepseek.com/")
+        || endpoint_host(&config.endpoint).map_err(Error::Invalid)? != origin
+    {
+        return Err(Error::Invalid(
+            "AI_CONFIG: 当前地址不是 DeepSeek 官方接口，未发送密钥。".into(),
+        ));
+    }
+    let mut request = HttpRequest::get("https://api.deepseek.com/models")
+        .header("Authorization", &bearer_header())
+        .header("Accept", "application/json");
+    request.timeout_ms = Some(10000);
+    let stream = host::fetch_stream(&request)?;
+    let status = stream.status();
+    stream.close();
+    match status {
+        200 => Ok(()),
+        401 => Err(authentication_error(origin, "检查已保存密钥")),
+        _ => Err(Error::Failed(format!(
+            "AI_HTTP: 模型列表接口返回 HTTP {status}，无法确认密钥是否有效。"
+        ))),
+    }
+}
+
 pub struct StreamJob {
     pub project_root: String,
     stream: host::ResponseStream,
@@ -635,9 +681,9 @@ pub struct StreamJob {
     pending_read_error: Option<String>,
 }
 
-pub struct StreamUpdate {
+pub struct StreamUpdate<T = AiResult> {
     pub delta: String,
-    pub result: Option<AiResult>,
+    pub result: Option<T>,
 }
 
 impl StreamJob {
@@ -646,11 +692,16 @@ impl StreamJob {
         let origin = endpoint_host(&endpoint).map_err(Error::Invalid)?;
         let protocol = ApiProtocol::from_endpoint(&endpoint).map_err(Error::Invalid)?;
         let body = protocol.request_body(config, context);
-        let authorization = format!("Bearer {{{{secret:{SECRET_NAME}}}}}");
-        let mut request = HttpRequest::post(&endpoint, body.to_string().into_bytes())
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream, application/json")
-            .header("Authorization", &authorization);
+        let authorization = bearer_header();
+        let mut request = HttpRequest::post(
+            &endpoint,
+            body.to_string()
+                .replace("{{secret:", r"\u007b{secret:")
+                .into_bytes(),
+        )
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream, application/json")
+        .header("Authorization", &authorization);
         // 两种协议都优先请求流式；忽略 stream 的兼容服务仍可返回受独立缓冲预算约束的 JSON。
         // 连接建立在公开任务预算内等待；正文仍由有界定时轮询处理。
         request.timeout_ms = Some(30_000);
@@ -659,6 +710,18 @@ impl StreamJob {
         if !(200..300).contains(&stream.status()) {
             let status = stream.status();
             stream.close();
+            if status == 401
+                && (context["kind"] == "reading-search" || context["kind"] == novel::KIND)
+            {
+                return Err(authentication_error(
+                    &origin,
+                    if context["kind"] == "reading-search" {
+                        "检索资料"
+                    } else {
+                        "分析材料"
+                    },
+                ));
+            }
             return Err(Error::Failed(format!(
                 "AI_HTTP: 模型服务返回 HTTP {status}"
             )));
@@ -708,7 +771,7 @@ impl StreamJob {
                 Vec::new()
             },
             parser: sse::Parser::new(),
-            decoder: ResponseDecoder::new(protocol),
+            decoder: ResponseDecoder::new(protocol, context["kind"] == "reading-search"),
             protocol,
             json_body,
             sse_budget: SseBudget::default(),
@@ -746,6 +809,21 @@ impl StreamJob {
     }
 
     fn poll(&mut self) -> Result<StreamUpdate, String> {
+        let update = self.poll_text()?;
+        Ok(StreamUpdate {
+            delta: update.delta,
+            result: update
+                .result
+                .map(|text| parse_result(&text, &self.architecture_keys))
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn search_sources(&self, text: &str) -> (Vec<Value>, &'static str) {
+        self.decoder.search_sources(text)
+    }
+
+    pub(crate) fn poll_text(&mut self) -> Result<StreamUpdate<String>, String> {
         self.polls += 1;
         if self.polls > 2400 {
             return Err("AI_TIMEOUT: 模型响应超过十分钟，请重新请求".into());
@@ -776,8 +854,9 @@ impl StreamJob {
             let value: Value = serde_json::from_slice(body)
                 .map_err(|_| "AI_PROTOCOL: 模型响应不是完整有效的 JSON")?;
             let text = self.protocol.json_text(&value)?;
+            self.decoder.capture_sources(&value);
             return Ok(StreamUpdate {
-                result: Some(parse_result(&text, &self.architecture_keys)?),
+                result: Some(text.clone()),
                 delta: text,
             });
         }
@@ -806,7 +885,7 @@ impl StreamJob {
         let result = if self.decoder.finished || chunk.done {
             // 网络 EOF 不能替代模型完成事件，防止将中断但恰好可解析的 JSON 误保存。
             self.decoder.finish()?;
-            Some(parse_result(&self.decoder.output, &self.architecture_keys)?)
+            Some(std::mem::take(&mut self.decoder.output))
         } else {
             None
         };

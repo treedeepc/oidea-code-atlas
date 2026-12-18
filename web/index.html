@@ -46,6 +46,16 @@
         <button class="workspace-tab active" data-tab="overview" aria-current="page">总览</button>
         <button class="workspace-tab" data-tab="map">地图探索</button>
         <button class="workspace-tab" data-tab="records">阅读记录<span class="count" id="records-count">0</span></button>
+        <div id="reading-picker">
+          <button class="workspace-tab" id="reading-switch" aria-expanded="false" aria-controls="reading-choices" title="切换阅读与学习模式">
+            <span id="reading-label">阅读与学习</span>
+          </button>
+          <div id="reading-choices" aria-label="阅读与学习" role="group" hidden>
+            <button data-tab="novel">小说阅读</button>
+            <button data-tab="history">人类历史</button>
+            <button data-tab="study">语言学习</button>
+          </div>
+        </div>
       </nav>
       <div class="navigation-actions">
         <button class="text-button" id="save-view" title="将当前选择、手工节点位置、图视角与阅读路径保存到项目">保存视图</button>
@@ -64,6 +74,72 @@
     <div id="analysis-budget-pending" class="analysis-budget-pending" role="status" hidden><span id="analysis-budget-pending-message"></span><button id="analysis-budget-review" class="text-button" type="button">查看预算差异</button></div>
 
     <main class="workspace">
+      <section id="novel-panel" class="page-panel" aria-label="小说阅读" hidden>
+        <div id="novel-import">
+          <h2>小说阅读</h2>
+          <div class="novel-bar">
+            <input id="novel-topic" maxlength="90" placeholder="输入公开书名或主题" aria-label="联网学习主题">
+            <button id="novel-lookup" class="button">联网查资料</button>
+          </div>
+          <p>只检索公开主题，结果会自动分析并保存。联网能力取决于当前模型服务，可能产生费用。</p>
+          <p>选择 UTF-8 的 TXT、Markdown 或 JSON 文件，或粘贴正文。按“第一章”“Chapter 1”或 Markdown 标题分章。</p>
+          <p>JSON 格式示例 [{"title":"标题","text":"正文"}]</p>
+          <textarea id="novel-text" aria-label="小说正文" placeholder="在这里粘贴小说正文…" rows="10"></textarea>
+          <div class="novel-bar">
+            <button class="button primary" id="novel-start">开始阅读</button>
+            <button class="button" id="novel-open">打开文件</button>
+            <input type="file" id="novel-file" accept=".txt,.md,.markdown,.json" hidden>
+            <button class="text-button" id="novel-back" hidden>返回原书</button>
+          </div>
+          <p id="novel-message" role="status"></p>
+          <p>最多 8 MiB。插件按正文内容保存进度、人物名单和分析笔记（含短引文）。重新打开同一正文可恢复。本地规则和 AI 解读都可能有误，请对照原文核实。</p>
+        </div>
+        <div id="novel-reader" hidden>
+          <div class="novel-bar">
+            <button class="text-button" id="novel-change">换书</button>
+            <select id="novel-stage" aria-label="学习阶段或历史时期" hidden></select>
+            <select id="novel-chapter" aria-label="章节"></select>
+            <button class="button" id="novel-prev">上一章</button>
+            <button class="button" id="novel-next">下一章</button>
+            <span id="novel-saved" role="status"></span>
+          </div>
+          <div class="novel-columns">
+            <article id="novel-body" tabindex="0" aria-label="本章原文"></article>
+            <div id="novel-splitter" class="panel-splitter" role="separator" tabindex="0" aria-label="调整阅读笔记宽度" aria-orientation="vertical" title="拖动调整笔记宽度，双击还原"></div>
+            <aside id="novel-notes" aria-label="阅读线索">
+              <div class="novel-bar">
+                <button class="button primary" id="novel-analyze">AI 分析本章</button>
+                <button class="button" id="novel-stop" hidden>取消</button>
+                <button class="text-button" id="novel-save">保存进度</button>
+              </div>
+              <p>点击分析会将本章、指定人物及最多 12 个前章的笔记节选发至 Atlas 设置中的兼容 API。</p>
+              <label><input type="checkbox" id="novel-search"> 分析时自动联网补充（可能额外计费或剧透）</label>
+              <input id="novel-query" maxlength="160" aria-label="公开检索主题" placeholder="仅输入可公开的书名或主题" hidden>
+              <details id="novel-batch" class="reading-batch" hidden>
+                <summary>自动联网补充</summary>
+                <select id="novel-range" aria-label="联网补充范围">
+                  <option value="stage">当前阶段</option>
+                  <option value="all">全册</option>
+                </select>
+                <p id="novel-estimate"></p>
+                <p>逐条检索公开标题，再发送对应内置材料和前章笔记节选。跳过已完成的条目，待分析的条目复用已存资料。可能产生费用。不会发送练习草稿。</p>
+                <button id="novel-fill" class="button">开始联网补充</button>
+              </details>
+              <div id="novel-state" role="status"></div>
+              <div id="novel-practice"></div>
+              <div id="novel-ai"></div>
+              <h3>本章本地线索</h3>
+              <p>点击线索查看原文，点击人物筛选。</p>
+              <div id="novel-cast">
+                <input id="novel-names" aria-label="指定人物名单" maxlength="400" placeholder="指定人物，如 林舟、阿月">
+                <button class="button">应用</button>
+              </div>
+              <p>留空自动识别。指定名单后仅追踪这些人物，最多 30 人。</p>
+              <div id="novel-results"></div>
+            </aside>
+          </div>
+        </div>
+      </section>
       <section id="overview-panel" class="page-panel overview-panel" aria-label="项目总览">
         <div class="section-heading"><div><h1>项目总览</h1><p id="overview-intro">从当前项目建立可追溯的源码阅读地图。</p></div><span class="snapshot-chip" id="overview-snapshot">尚未分析</span></div>
         <div id="empty-overview" class="empty-overview">

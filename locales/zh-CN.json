@@ -1,6 +1,6 @@
 {
   "Code Atlas": "代码地图",
-  "A source-reading workspace for Rust, JVM, Python, Go, PHP, C#, C/C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, Zig, and frontend projects, with code maps, reading guides, notes, and AI assistance.": "Rust、JVM、Python、Go、PHP、C#、C/C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 与前端源码阅读工作区，支持代码地图、阅读向导、笔记与 AI 协作。",
+  "Explore source code with interactive maps, reading guides, notes and AI. Read novels, compare Chinese and world history, or study English and Rust with guided lessons and optional web research.": "用代码地图、阅读向导、笔记与 AI 探索多语言源码。支持小说情节和人物分析、中外历史时间线、英语与 Rust 分级课程，可导入材料或联网补充资料。",
   "Atlas: Analyze Current": "Atlas：分析当前",
   "Atlas: Open Source Reading Workspace": "Atlas：打开源码阅读工作区",
   "Atlas: Refresh Project Directory": "Atlas：更新当前项目目录",

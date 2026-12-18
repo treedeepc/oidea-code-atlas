@@ -1,5 +1,13 @@
 # Release Notes
 
+## 0.1.47 · 2026-12-18
+
+- Switch between novels, history and language study from the reading menu. Explore character relationships, plot timelines, foreshadowing, character development and worldbuilding.
+- Browse 43 entries on Chinese history and 50 on world history. Compare periods and trace people, causes and consequences.
+- Study English or Rust through 36 lessons per course across six stages, with examples, practice and review. English lessons include read-aloud practice.
+- Import material or use your configured AI service to research public topics. Review sources, run batches and use native DeepSeek search. Progress and analyses are saved locally. Retry failed citation checks with saved research.
+- Read Markdown supplements with a single title and a flexible reading area. Drag the divider to resize the notes pane or double-click to reset it.
+
 ## 0.1.46 · 2026-12-17
 
 - Preview Markdown notes before saving. Expand the reading pane across the workspace or drag it past the former 720 px limit.
