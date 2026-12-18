@@ -234,7 +234,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
     let rows = visibleItems(notes, through, category);
     if (relations) {
       const cast = reader.names().split("、").filter(Boolean);
-      rows = rows.filter(r=>[r.subject,r.target].every(n=>cast.length ? cast.includes(n) : plausibleName(n)));
+      rows = rows.filter(r=>[r.subject,r.target].every(n=>!session.excluded.has(n) && (cast.length ? cast.includes(n) : plausibleName(n))));
     }
     if (study) rows = rows.filter(row => row.chapter === chapter);
     if (history && category === "event") rows.sort((a,b) => (a.year ?? initial.get(a.chapter)?.year ?? Infinity)-(b.year ?? initial.get(b.chapter)?.year ?? Infinity));
@@ -388,12 +388,30 @@ export function createNovelAI(host, uid, get, mode, reader) {
       if (queue === plan) { queue = null; controls(); }
     }
   };
+  const reviewNames = () => reader.names().split("、").filter(name=>!session.excluded.has(name)).join("、");
+  async function excludePerson(name, exclude, expanded) {
+    const s = session;
+    if (s.updatingPeople) throw Error("正在保存，请稍后再试。");
+    s.updatingPeople = true;
+    try {
+      if (host) {
+        if (!s.ready) throw Error("本书记录尚未载入，请重新打开。");
+        const data = await rpc("exclude-person", {book:s.book,name,exclude});
+        if (s!==session) return;
+        if (!Array.isArray(data?.excludedPeople)) throw Error("未能保存人物排除记录。");
+        s.excluded = new Set(data.excludedPeople);
+      } else if (exclude) s.excluded.add(name);
+      else s.excluded.delete(name);
+      render();
+      reader.exclusionsChanged(name, expanded);
+    } finally { s.updatingPeople = false; }
+  }
   function canReview() { return mode==="novel" && session?.loaded && !queue && !task; }
   function reviewBook() {
     if (!canReview()) return;
     const s = session;
     const all = Array.from({length:s.length},(_,i)=>i+1).filter(n=>reader.at(n).lines.length);
-    const pending = all.filter(n=>s.notes.get(n)?.reviewedCast!==reader.names());
+    const pending = all.filter(n=>s.notes.get(n)?.reviewedCast!==reviewNames());
     const dialog = element("dialog",null,"review-book");
     dialog.setAttribute("aria-label","AI 分析全文");
     const estimate = element("p");
@@ -452,7 +470,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
     state.textContent = progress + skipped + (search ? "正在联网检索…" : "正在连接模型…");
     try {
       const localGraph = mode === "novel" ? reader.review(chapter) : undefined;
-      let data = await rpc("analyze", { ...active, history, track:reader.track(), draft:progress ? "" : reader.at(chapter).draft || "", search, query: search ? query : "", lines, title, localGraph, names: progress && !fullBook ? "" : reader.names() });
+      let data = await rpc("analyze", { ...active, history, track:reader.track(), draft:progress ? "" : reader.at(chapter).draft || "", search, query: search ? query : "", lines, title, localGraph, names: progress && !fullBook ? "" : reviewNames() });
       let searching = search;
       while (task === active && !data.result) {
         if (data.searched) searching = false;
@@ -488,7 +506,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
     clearTimeout(session?.timer);
     get("batch").open = false;
     get("range").value = "stage";
-    const s = session = { initial, length, updated:new Set(), chapter: 1, ratio: 0, notes: new Map(initial), sequence: 0 };
+    const s = session = { initial, length, excluded:new Set(), updated:new Set(), chapter: 1, ratio: 0, notes: new Map(initial), sequence: 0 };
     state.textContent = "";
     category = history ? "event" : study ? "grammar" : "relation";
     controls();
@@ -502,6 +520,7 @@ export function createNovelAI(host, uid, get, mode, reader) {
         const data = await rpc("load", { book: s.book });
         if (s !== session) return;
         position = data.position;
+        if (mode==="novel" && Array.isArray(data.excludedPeople)) s.excluded = new Set(data.excludedPeople);
         reader.bookmarks?.(data.bookmarks || []);
         s.ready = true;
         s.ids = data.chapters;
@@ -537,12 +556,14 @@ export function createNovelAI(host, uid, get, mode, reader) {
     if (session.loaded && !session.notes.size) get("analyze").click();
   }
   return { open, receive, move, save, stop, lookup, link, reviewBook, canReview,
+    excludePerson, excludedPeople: () => session.excluded,
     relations: chapter => {
       const rows = [];
       for (const [n,note] of session.notes) {
         if (chapter != null && n !== chapter) continue;
         for (const item of note.items) {
-          if (["relation","notPerson","unlink"].includes(item.kind) && item.paragraph !== note.webParagraph)
+          if (["relation","notPerson","unlink"].includes(item.kind) && item.paragraph !== note.webParagraph
+            && !session.excluded.has(item.subject) && !session.excluded.has(item.target))
             rows.push({...item,chapter:n});
         }
       }

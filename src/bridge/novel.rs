@@ -75,6 +75,27 @@ fn save(key: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn update_excluded_person(key: &str, p: &Value) -> Result<Value> {
+    let name = p["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 120 && !s.contains(char::is_control))
+        .ok_or_else(invalid)?;
+    let exclude = p["exclude"].as_bool().ok_or_else(invalid)?;
+    let mut names = match load(key)? {
+        Value::Array(names) => names,
+        Value::Null => Vec::new(),
+        _ => return Err(BridgeError::new("NOVEL_STORAGE", "人物排除记录无法解析")),
+    };
+    names.retain(|n| n != name);
+    if exclude {
+        names.push(json!(name));
+    }
+    let names = Value::Array(names);
+    save(key, &names)?;
+    Ok(json!({"excludedPeople":names}))
+}
+
 fn update_bookmark(key: &str, p: &Value) -> Result<Value> {
     let chapter = number(&p["chapter"])?;
     let paragraph = number(&p["paragraph"])?;
@@ -209,14 +230,17 @@ impl AtlasBridge {
         let prefix = format!("{base}chapter/");
         let position = format!("{base}position");
         let bookmarks = format!("{base}bookmarks");
+        let excluded = format!("{base}excluded-people");
         match kind {
             "novel-load" => {
                 return Ok(json!({
                     "position":load(&position)?,
                     "chapters":history(&prefix)?,
-                    "bookmarks":load(&bookmarks)?
+                    "bookmarks":load(&bookmarks)?,
+                    "excludedPeople":load(&excluded)?
                 }));
             }
+            "novel-exclude-person" => return update_excluded_person(&excluded, p),
             "novel-bookmark" => return update_bookmark(&bookmarks, p),
             // Private reflections are never part of the chapter/ AI context prefix.
             "novel-reflection" => {
@@ -717,6 +741,35 @@ mod tests {
         p["book"] = json!("b".repeat(64));
         assert!(fresh.novel_message("novel-reflection", &p).unwrap()["text"].is_null());
     }
+    #[test]
+    fn manual_person_exclusions_are_reversible_and_scoped_to_the_book() {
+        let host = MockHost::install().with_capabilities(&["storage"]);
+        let mut b = AtlasBridge::default();
+        b.activate(&host.context("treedeep.atlas")).unwrap();
+        let mut p = json!({"book":"a".repeat(64),"name":"方要","exclude":true});
+        for _ in 0..2 {
+            b.novel_message("novel-exclude-person", &p).unwrap();
+        }
+        let mut fresh = AtlasBridge::default();
+        fresh.activate(&host.context("treedeep.atlas")).unwrap();
+        let data = fresh.novel_message("novel-load", &p).unwrap();
+        assert_eq!(data["excludedPeople"], json!(["方要"]));
+        assert_eq!(data["chapters"], json!([]));
+        assert!(
+            fresh
+                .novel_message("novel-load", &json!({"book":"b".repeat(64)}))
+                .unwrap()["excludedPeople"]
+                .is_null()
+        );
+        p["exclude"] = json!(false);
+        assert_eq!(
+            fresh.novel_message("novel-exclude-person", &p).unwrap()["excludedPeople"],
+            json!([])
+        );
+        p["name"] = json!(" ");
+        assert!(fresh.novel_message("novel-exclude-person", &p).is_err());
+    }
+
     #[test]
     fn bookmarks_survive_progress_and_are_scoped_to_the_book() {
         let host = MockHost::install().with_capabilities(&["storage"]);

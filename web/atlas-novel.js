@@ -1,6 +1,6 @@
 import { setupBookmarks } from "./atlas-bookmarks.js";
 import { plausibleName } from "./atlas-person.js";
-import { characterNetwork, drawCharacterMap } from "./atlas-character-map.js";
+import { characterNetwork, drawCharacterMap, personMenu } from "./atlas-character-map.js";
 import { createNovelAI } from "./atlas-novel-ai.js";
 import { historyBook, importData, nearbyEvents } from "./atlas-history.js";
 import { course, practice, reviewStage } from "./atlas-lessons.js";
@@ -317,16 +317,26 @@ function setupReader(host, uid, mode) {
     },
     go, bookmarks,
     review: chapter => {
+      const excluded = ai.excludedPeople();
       const data = graph ? graph.links.flatMap(edge => {
+        if (excluded.has(edge.a) || excluded.has(edge.b)) return [];
         const hit = edge.passages.find(p=>p.chapter === chapter);
         return hit ? [{subject:edge.a,target:edge.b,detail:edge.label,paragraph:hit.paragraph}] : [];
       }) : [];
       const local = chapter === current+1 ? summary : analyze(book[chapter-1].lines,fixed);
-      if (!graph) for (const edge of local.links)
+      if (!graph) for (const edge of local.links) {
+        if (excluded.has(edge.a) || excluded.has(edge.b)) continue;
         data.push({subject:edge.a,target:edge.b,detail:edge.label,paragraph:edge.evidence.index+1});
+      }
       const paired = new Set(data.flatMap(row=>[row.subject,row.target]));
-      for (const p of local.people) if (!paired.has(p.name)) data.push({subject:p.name,paragraph:p.evidence.index+1});
+      for (const p of local.people) if (!paired.has(p.name) && !excluded.has(p.name)) data.push({subject:p.name,paragraph:p.evidence.index+1});
       return data.slice(0,60);
+    },
+    exclusionsChanged: (name,expanded) => {
+      if (name===focus) focus="";
+      if (name===centerName) centerName="";
+      if (name===chapterPerson) chapterPerson="";
+      notes(expanded);
     },
     relationsChanged: () => { if (mode === "novel") notes(); },
     showMap: full => {
@@ -471,7 +481,7 @@ function setupReader(host, uid, mode) {
     parent.append(button);
     return button;
   }
-  async function fullGraph(box) {
+  async function fullGraph(box,expanded) {
     if (!graph) {
       const status = node("p", "正在本地统计全文人物关系…");
       status.setAttribute("role", "status");
@@ -486,7 +496,9 @@ function setupReader(host, uid, mode) {
       status.remove();
     }
     const rows = ai.relations();
-    const network = characterNetwork(graph,rows,current+1,fixed,palette);
+    const excluded = ai.excludedPeople();
+    const local = excluded.size ? {...graph,links:graph.links.filter(e=>!excluded.has(e.a) && !excluded.has(e.b))} : graph;
+    const network = characterNetwork(local,rows,current+1,fixed,palette);
     const ignored = new Set(network.corrections.filter(r=>r.kind==="notPerson" && r.chapter===current+1).map(r=>r.subject));
     const highlights = whole ? null : new Set();
     if (highlights) {
@@ -501,12 +513,15 @@ function setupReader(host, uid, mode) {
     box.append(node("p", "全文共 " + book.length + " 章 · 含后续情节" + (whole ? "" : " · 高亮「"+book[current].title+"」中的人物")));
     if (network.edges.length) {
       disposeMap = drawCharacterMap(box, network,{
-        title: n => book[n-1].title, go, highlights,
+        title: n => book[n-1].title, go, highlights, expanded, excluded, excludePerson:ai.excludePerson,
         selected: whole ? centerName : chapterPerson,
         choose: name => { if (whole) centerName = name; else chapterPerson = name; },
       });
-      box.append(node("p","拖动人物或画布，滚轮缩放。点连线查看关系摘要和原文，点人物高亮相关连线。点击图例高亮一类关系，再点取消。灰色虚线仅表示同句出现。"));
-    } else box.append(node("p", "全文暂无关系线索。可指定人物，或用 AI 分析全文。"));
+      box.append(node("p","右键点击人物可标记为识别错误，本书内生效。拖动人物或画布，滚轮缩放。点连线查看关系摘要和原文，点人物高亮相关连线。点击图例高亮一类关系，再点取消。灰色虚线仅表示同句出现。"));
+    } else {
+      if (excluded.size) personMenu(box,excluded,ai.excludePerson);
+      box.append(node("p", "全文暂无关系线索。可指定人物，或用 AI 分析全文。"));
+    }
     if (network.corrections.length) {
       const details = node("details","");
       details.className = "graph-evidence";
@@ -519,13 +534,13 @@ function setupReader(host, uid, mode) {
       box.append(details);
     }
   }
-  function notes() {
+  function notes(expanded) {
     disposeMap?.();
     disposeMap = graphTask = undefined;
     results.replaceChildren();
     const { links, plot } = summary;
     const invalid = new Set(history ? [] : ai.relations(current+1).filter(r=>r.kind==="notPerson" && !fixed.includes(r.subject)).map(r=>r.subject));
-    const people = summary.people.filter(p=>!invalid.has(p.name));
+    const people = summary.people.filter(p=>!invalid.has(p.name) && !ai.excludedPeople().has(p.name));
     const heading = title => results.append(node("h3", title));
     const clue = (caption, evidence) => {
       const button = action(results, caption, () => jump(evidence.index));
@@ -550,7 +565,7 @@ function setupReader(host, uid, mode) {
       update.disabled = !ai.canReview();
       const box = node("div","");
       results.append(bar,box);
-      fullGraph(box);
+      fullGraph(box,expanded);
       if (whole) return;
     }
     heading("本章人物 · 提及次数");

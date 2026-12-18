@@ -1217,6 +1217,11 @@ dialog .field { margin: 15px 0; }
 }
 .character-canvas:active { cursor: grabbing; }
 .map-person { cursor: pointer; }
+.person-menu[popover] { inset: auto; margin: 0; width: min(222px,calc(100vw - 12px)); max-height: min(360px,80vh); overflow-wrap: anywhere; }
+.person-menu > :is(strong,small,div) { display: block; padding: 6px 8px; white-space: normal; }
+.person-menu > small { color: var(--muted); line-height: 1.55; }
+#novel-results .person-menu > button { border: 0; white-space: normal; color: var(--fg); }
+#novel-results .person-menu > button:focus-visible { background: var(--hover); }
 .map-person .map-dot { fill: var(--person-color); stroke: var(--surface); stroke-width: 1.5; }
 .map-person:is(.graph-center,:hover,:focus,.in-chapter) .map-dot { stroke-width: 2.5; filter: drop-shadow(0 0 3px var(--person-color)); }
 .map-edge-hit { stroke: transparent; stroke-width: 12px; pointer-events: stroke; cursor: pointer; }

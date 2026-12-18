@@ -19,11 +19,16 @@ try {
         const b = books[p.book] ||= {notes:{}};
         let data = {};
         if (type === "novel-document") data = window.selectedDocument;
-        if (type === "novel-load") data = {position:b.position,bookmarks:b.bookmarks,chapters:Object.keys(b.notes).map(Number)};
+        if (type === "novel-load") data = {position:b.position,bookmarks:b.bookmarks,excludedPeople:b.excludedPeople,chapters:Object.keys(b.notes).map(Number)};
         if (type === "novel-reflection") {
           b.reflections ||= {};
           if ("text" in p) b.reflections[p.chapter] = p.text;
           data = {text:b.reflections[p.chapter]};
+        }
+        if (type === "novel-exclude-person") {
+          b.excludedPeople = (b.excludedPeople || []).filter(name=>name!==p.name);
+          if (p.exclude) b.excludedPeople.push(p.name);
+          data.excludedPeople=b.excludedPeople;
         }
         if (type === "novel-bookmark") {
           b.bookmarks = (b.bookmarks || []).filter(m => m.chapter !== p.chapter || m.paragraph !== p.paragraph);
@@ -303,11 +308,38 @@ try {
   const reviewPayload = await page.evaluate(()=>window.openidea.requests.filter(r=>r.type==="novel-analyze").at(-1));
   assert.equal(reviewPayload.search,false);
   assert.ok(reviewPayload.localGraph.some(l=>l.detail==="救助"));
+  const wrongNode = localGraph.locator('.map-person[aria-label="林舟"]');
+  await wrongNode.locator("circle").click({button:"right"});
+  const markWrong = page.getByRole("button",{name:"标记为识别错误"});
+  await markWrong.click();
+  await page.waitForSelector(".map-excluded");
+  assert.equal(await wrongNode.count(),0);
+  assert.equal(await localGraph.locator("path.ai").count(),1);
+  await page.click("#novel-change");
+  await page.fill("#novel-text",story);
+  await page.click("#novel-start");
+  await page.waitForSelector(".map-excluded");
+  await page.waitForSelector("#novel-results .map-line.ai",{state:"attached"});
+  assert.equal(await wrongNode.count(),0);
+  await localGraph.locator('.map-person[aria-label="苏月"] circle').click({button:"right"});
+  await markWrong.click();
+  await page.waitForSelector(".map-excluded:has-text('已排除 2')");
+  assert.equal(await localGraph.count(),0);
+  await page.click(".map-excluded");
+  await page.getByRole("button",{name:"恢复 · 苏月"}).click();
+  await page.click(".map-excluded:has-text('已排除 1')");
+  await page.getByRole("button",{name:"恢复 · 林舟"}).click();
+  await wrongNode.waitFor();
   await page.click("#novel-notes .reading-maximize");
   await page.waitForSelector(".reading-fullside[open] #novel-notes");
   await page.click("#novel-results .map-toolbar button:has-text('全窗口')");
   await page.waitForSelector(".character-dialog[open] .character-canvas");
   assert.ok((await localGraph.boundingBox()).width>page.viewportSize().width*.85);
+  await wrongNode.press("Shift+F10");
+  await markWrong.click();
+  await page.click(".character-dialog[open] .map-excluded");
+  await page.getByRole("button",{name:"恢复 · 林舟"}).click();
+  await page.waitForSelector(".character-dialog[open] .map-person[aria-label='林舟']");
   await aiChoice.click();
   assert.equal(await localGraph.locator("path.ai.hot").count(),2);
   await aiChoice.click();

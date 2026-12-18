@@ -10,7 +10,7 @@ Sass / SCSS, Less, and Stylus support file recognition, dependencies, source rea
 
 Choose a reading mode from the toolbar or use Atlas: Read in the project tree. Atlas detects plain-text encodings and hands complex documents to the host viewer. Import TXT, Markdown or JSON files, or bring Rust source files into the Rust course.
 
-- **Novels** — Each character has a distinct color on the whole-book map. Highlight the current cast or select a legend entry to focus on AI analysis, local estimates or mentions in the same sentence. Select a line to see how two characters are related, how that changes and which passages support it. Drag, zoom or expand the map. Explore the plot, foreshadowing, character development and worldbuilding.
+- **Novels** — Each character has a distinct color on the whole-book map. Highlight the current cast or select a legend entry to focus on AI analysis, local estimates or mentions in the same sentence. Select a line to see how two characters are related, how that changes and which passages support it. Right-click a misidentified character to hide the name and its connections throughout the book. Exclusions are saved locally and can be undone from the map toolbar. Drag, zoom or expand the map. Explore the plot, foreshadowing, character development and worldbuilding.
 - **History** — Compare 43 entries on Chinese history with 50 on world history. Explore people, causes, consequences and conflicting accounts.
 - **English and Rust** — Each course has 36 lessons across six stages with examples, exercises and review. Practice spoken English or read and rewrite Rust examples.
 

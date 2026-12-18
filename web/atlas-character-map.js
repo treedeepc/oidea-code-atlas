@@ -173,7 +173,67 @@ export function relationshipDigest(edge) {
   return {entries,summary,labels,latest};
 }
 
-export function drawCharacterMap(parent, network, {go, title, selected, choose, highlights}) {
+// A native popover stays above both the sidebar and the full-window dialog.
+export function personMenu(parent, excluded, update) {
+  const menu = element("div",null,"node-context-menu person-menu");
+  menu.popover = "auto";
+  menu.setAttribute("role","dialog");
+  parent.append(menu);
+  function open(anchor,person,y) {
+    const title = person || "本书已排除的人物";
+    menu.setAttribute("aria-label",title);
+    menu.replaceChildren(element("strong",title));
+    const action = (caption,name,exclude) => button(menu,caption,async event=>{
+      const choice = event.currentTarget;
+      choice.disabled = true;
+      menu.querySelector("[role=alert]")?.remove();
+      try {
+        const dialog = parent.closest(".character-dialog[open]");
+        await update(name,exclude,dialog ? {canvasOnly:dialog.classList.contains("canvas-only")} : null);
+        if (menu.matches(":popover-open")) menu.hidePopover();
+      } catch (error) {
+        choice.disabled = false;
+        const message = element("div",error.message);
+        message.setAttribute("role","alert");
+        menu.append(message);
+      }
+    });
+    if (person) {
+      action("标记为识别错误",person,true);
+      menu.append(element("small","仅在本书隐藏，可从「已排除」恢复。"));
+    } else {
+      for (const name of [...excluded].reverse()) action("恢复 · "+name,name,false);
+    }
+    const rect = anchor.getBoundingClientRect();
+    menu.showPopover();
+    const left = person && rect.right+menu.offsetWidth+14>innerWidth
+      ? rect.left-menu.offsetWidth-8 : person ? rect.right+8 : rect.left;
+    menu.style.left = Math.max(6,Math.min(left,innerWidth-menu.offsetWidth-6))+"px";
+    menu.style.top = Math.max(6,Math.min(y ?? rect.bottom,innerHeight-menu.offsetHeight-6))+"px";
+    menu.querySelector("button").focus({preventScroll:true});
+  }
+  if (excluded.size) {
+    const restore = button(parent,"已排除 "+excluded.size,()=>open(restore));
+    restore.className = "map-excluded";
+    restore.setAttribute("aria-haspopup","dialog");
+  }
+  return (el,name)=>{
+    el.setAttribute("aria-haspopup","dialog");
+    el.oncontextmenu = event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      open(el,name,event.clientY);
+    };
+    el.addEventListener("keydown",event=>{
+      if (event.key==="ContextMenu" || (event.shiftKey && event.key==="F10")) {
+        event.preventDefault();
+        open(el,name);
+      }
+    });
+  };
+}
+
+export function drawCharacterMap(parent, network, {go, title, selected, choose, highlights, expanded, excluded, excludePerson}) {
   const {people,edges} = network;
   arrangeCharacters(network);
   const container = element("div",null,"character-map");
@@ -242,6 +302,7 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
     expand.textContent = "退出全窗口";
     fit();
   });
+  const bindPerson = personMenu(bar,excluded,excludePerson);
   dialog.onclose = () => {
     if (dialog.isConnected) parent.insertBefore(container,dialog);
     hideList.hidden = true;
@@ -388,6 +449,7 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
     p.text.setAttribute("y",p.radius+15);
     const activate = ()=>select(p===active ? undefined : p);
     interactive(p.el,p.name,activate);
+    bindPerson(p.el,p.name);
     targets.set(p.el,{p,activate});
   }
   function paint() {
@@ -474,5 +536,9 @@ export function drawCharacterMap(parent, network, {go, title, selected, choose, 
   observer.observe(svg);
   fit();
   select(active);
+  if (expanded) {
+    expand.click();
+    if (!expanded.canvasOnly) hideList.click();
+  }
   return () => { observer.disconnect(); if (dialog.open) dialog.close(); };
 }
