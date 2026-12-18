@@ -1,6 +1,6 @@
 # Code Atlas
 
-**从项目地图读懂源码，也可以在同一工作区读小说、看历史、学英语和 Rust。**
+**从项目地图读懂源码，也可以在同一工作区读小说、看历史、学新语言。**
 
 Atlas 为 OpenIDEA 提供源码阅读工作区。当前支持 Rust、Java、Kotlin、Groovy、TypeScript、JavaScript、React（TSX / JSX）与 Vue 核心分析，以及 Python、Go、PHP、C#、C、C++、Objective-C、Dart、Swift、Elixir、Haskell、Scala、Ruby、Odin、Zig 的语法结构与静态关系候选分析，并提供 HTML / CSS 基础分析，适合接手陌生项目、定位开发或维护的入手点，以及学习项目的架构和设计模式。
 

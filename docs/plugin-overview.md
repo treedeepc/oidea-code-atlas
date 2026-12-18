@@ -1,6 +1,6 @@
 # Code Atlas
 
-**Explore source code, read novels, compare historical events and study English or Rust in one workspace.**
+**Explore source code, read novels, compare historical events and learn new languages in one workspace.**
 
 Atlas provides a workspace for reading source code in OpenIDEA. It currently offers core analysis for Rust, Java, Kotlin, Groovy, TypeScript, JavaScript, React (TSX / JSX), and Vue; analysis of syntax structure and candidate static relationships for Python, Go, PHP, C#, C, C++, Objective-C, Dart, Swift, Elixir, Haskell, Scala, Ruby, Odin, and Zig; and basic HTML / CSS analysis. Use it to get familiar with an unfamiliar project, find a starting point for development or maintenance, and study the project's architecture and design patterns.
 
