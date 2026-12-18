@@ -1,3 +1,4 @@
+import { setupToday, setupCourses } from "./atlas-reading-home.js";
 import { setupBookmarks } from "./atlas-bookmarks.js";
 import { plausibleName } from "./atlas-person.js";
 import { characterNetwork, drawCharacterMap, personMenu } from "./atlas-character-map.js";
@@ -720,7 +721,7 @@ function setupReader(host, uid, mode) {
   get("names").onkeydown = e => { if (e.key === "Enter") get("cast").querySelector("button").click(); };
   get("search").onchange = () => { queryBox.hidden = !get("search").checked; };
   if (study || history) {
-    const title = study ? "语言学习" : "人类历史";
+    const title = study ? "语言学习" : "史海拾贝";
     get("panel").setAttribute("aria-label", title);
     get("import").querySelector("h2").textContent = title;
     get("topic").placeholder = study ? "输入语法或知识点" : "输入历史时期、人物或事件";
@@ -754,13 +755,22 @@ function setupReader(host, uid, mode) {
     }
     for (const name of study ? ["英语课程","Rust 课程"] : ["世界史","中国史"]) {
       const button = action(box, name, () => {
-        if (study) get("track").value = name.startsWith("Rust") ? "rust" : "english";
+        if (study) {
+          get("track").value = name.startsWith("Rust") ? "rust" : "english";
+          get("track").dispatchEvent(new Event("change"));
+        }
         const data = study ? course(get("track").value) : historyBook(name);
         if (!get("start").disabled) open(data.text, data.notes);
       });
       button.className = "button primary";
     }
+    if (history) setupToday(box,get,ai);
     if (study) {
+      setupCourses(get,async (data,n)=>{
+        if (get("start").disabled) return;
+        await open(data.text,data.notes);
+        if (lessons===data.notes && !get("reader").hidden) read(n-1);
+      });
       for (let n = get("ai").nextElementSibling; n; n = n.nextElementSibling) n.hidden = true;
     }
   }

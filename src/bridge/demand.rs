@@ -1091,6 +1091,7 @@ pub(super) fn context_paths(
 
     let mut known = known_paths.clone();
     known.extend(targets.iter().cloned());
+    let mut markdown_index = None;
     let mut queue: VecDeque<_> = targets
         .iter()
         .filter(|path| !path.ends_with(".rs"))
@@ -1223,8 +1224,17 @@ pub(super) fn context_paths(
             continue;
         }
         scanned_bytes += text.len();
-        if language::is_jvm_path(&path) || language::is_polyglot_path(&path) {
-            let dependencies = analysis::static_dependency_paths(&path, &text, &known);
+        if language::is_jvm_path(&path)
+            || language::is_polyglot_path(&path)
+            || language::is_markdown(&path)
+        {
+            let dependencies = if language::is_markdown(&path) {
+                markdown_index
+                    .get_or_insert_with(|| analysis::markdown::Index::new(known.iter()))
+                    .dependencies(&path, &text)
+            } else {
+                analysis::static_dependency_paths(&path, &text, &known)
+            };
             if dependencies.len() >= 128 {
                 collector.notice("dependency-window", &path, 128, dependencies.len() as u64);
             }

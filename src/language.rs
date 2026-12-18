@@ -1,6 +1,10 @@
 //! Shared source admission for discovery, analysis, and incremental cache invalidation.
 //! React is expressed by JSX/TSX syntax; it is not a separate source language.
 pub const SOURCE_GLOBS: &[&str] = &[
+    "**/*.md",
+    "**/*.MD",
+    "**/*.markdown",
+    "**/*.MARKDOWN",
     "**/*.rs",
     "**/*.java",
     "**/*.kt",
@@ -137,6 +141,10 @@ pub const MANIFEST_NAMES: &[&str] = &[
 ];
 
 pub const ANALYSIS_GLOBS: &[&str] = &[
+    "**/*.md",
+    "**/*.MD",
+    "**/*.markdown",
+    "**/*.MARKDOWN",
     "**/*.rs",
     "**/*.java",
     "**/*.kt",
@@ -434,6 +442,7 @@ pub fn language_id(path: &str) -> Option<&'static str> {
         return Some("groovy");
     }
     match file_name(path).rsplit_once('.')?.1 {
+        "md" | "MD" | "markdown" | "MARKDOWN" => Some("markdown"),
         "rs" => Some("rust"),
         "dart" => Some("dart"),
         "swift" => Some("swift"),
@@ -486,6 +495,10 @@ pub fn is_jvm_path(path: &str) -> bool {
     matches!(language_id(path), Some("java" | "kotlin" | "groovy"))
 }
 
+pub fn is_markdown(path: &str) -> bool {
+    language_id(path) == Some("markdown")
+}
+
 pub fn is_web_path(path: &str) -> bool {
     is_script_path(path) || is_markup_path(path) || is_style_path(path)
 }
@@ -523,6 +536,9 @@ pub fn is_analysis_input(path: &str) -> bool {
 }
 
 pub fn is_entry_path(path: &str) -> bool {
+    if matches!(path, "首页.md" | "README.md" | "index.md") {
+        return true;
+    }
     let name = file_name(path);
     if matches!(
         name,

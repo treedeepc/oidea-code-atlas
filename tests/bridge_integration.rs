@@ -2532,8 +2532,8 @@ fn file_analysis_command_editor_body_uses_editor_invocation() {
     );
 
     host.open_editor(
-        "/project/README.md",
-        "markdown",
+        "/project/README.md.oivault",
+        "encrypted",
         "# readme",
         &[(0, 0, 0, 0)],
     );

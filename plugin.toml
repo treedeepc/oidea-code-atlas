@@ -1,8 +1,8 @@
 id = "treedeep.atlas"
 name = "Code Atlas"
 # 本地链接用版本号生成页面地址；交付前端修改时同步递增，确保宿主切换页面与缓存。
-version = "0.1.48"
-description = "Map source code and explore novels with AI. Highlight relationships, check passages and hide misidentified characters. Save bookmarks and reflections, compare timelines and learn new languages."
+version = "0.1.49"
+description = "Map source code, Markdown links and shared tags. Explore Document Vault notes, follow references and prepare files for Markdown Exporter. Read and annotate materials with AI."
 authors = ["TreeDeep <shushen@treedeep.cn>"]
 homepage = "https://treedeep.cn"
 description-file = "docs/plugin-overview.md"
@@ -219,7 +219,7 @@ hidden = true
 [[contributes.menus]]
 menu = "editor.context"
 command = "analyze-editor-file"
-when = "editorLangId==rust||editorLangId==java||editorLangId==kotlin||editorLangId==groovy||editorLangId==typescript||editorLangId==javascript||editorLangId==typescriptreact||editorLangId==javascriptreact||editorLangId==tsx||editorLangId==jsx||editorLangId==vue||editorLangId==html||editorLangId==css||editorLangId==scss||editorLangId==sass||editorLangId==less||editorLangId==stylus"
+when = "editorLangId==rust||editorLangId==java||editorLangId==kotlin||editorLangId==groovy||editorLangId==typescript||editorLangId==javascript||editorLangId==typescriptreact||editorLangId==javascriptreact||editorLangId==tsx||editorLangId==jsx||editorLangId==vue||editorLangId==html||editorLangId==css||editorLangId==scss||editorLangId==sass||editorLangId==less||editorLangId==stylus||editorLangId==markdown||editorLangId==md"
 
 # 每条 when 最多 512 字节；范围与源码使用不同命令，避免宿主按 menu/command 去重覆盖。
 [[contributes.menus]]
@@ -297,7 +297,7 @@ hidden = true
 [[contributes.menus]]
 menu = "projectView.context"
 command = "analyze-polyglot-file"
-when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.py||resourceExtname==.pyi||resourceExtname==.pyw||resourceExtname==.go||resourceExtname==.php||resourceExtname==.phtml||resourceExtname==.php3||resourceExtname==.php4||resourceExtname==.php5||resourceExtname==.php7||resourceExtname==.php8||resourceExtname==.cs||resourceExtname==.csx)"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.py||resourceExtname==.pyi||resourceExtname==.pyw||resourceExtname==.go||resourceExtname==.php||resourceExtname==.phtml||resourceExtname==.php3||resourceExtname==.php4||resourceExtname==.php5||resourceExtname==.php7||resourceExtname==.php8||resourceExtname==.cs||resourceExtname==.csx||resourceExtname==.md||resourceExtname==.MD||resourceExtname==.markdown||resourceExtname==.MARKDOWN)"
 
 [[contributes.menus]]
 menu = "projectView.context"
@@ -322,7 +322,7 @@ when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceFilename==CMakeLists
 [[contributes.menus]]
 menu = "editorTab.context"
 command = "analyze-polyglot-file"
-when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.py||resourceExtname==.pyi||resourceExtname==.pyw||resourceExtname==.go||resourceExtname==.php||resourceExtname==.phtml||resourceExtname==.php3||resourceExtname==.php4||resourceExtname==.php5||resourceExtname==.php7||resourceExtname==.php8||resourceExtname==.cs||resourceExtname==.csx)"
+when = "resourceSelectionCount==1&&!resourceIsDir&&(resourceExtname==.py||resourceExtname==.pyi||resourceExtname==.pyw||resourceExtname==.go||resourceExtname==.php||resourceExtname==.phtml||resourceExtname==.php3||resourceExtname==.php4||resourceExtname==.php5||resourceExtname==.php7||resourceExtname==.php8||resourceExtname==.cs||resourceExtname==.csx||resourceExtname==.md||resourceExtname==.MD||resourceExtname==.markdown||resourceExtname==.MARKDOWN)"
 
 [[contributes.menus]]
 menu = "editorTab.context"

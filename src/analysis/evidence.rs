@@ -56,6 +56,8 @@ pub(super) fn build(mut engine: Engine<'_>, catalog: cargo::Catalog) -> Result<G
                 engine.graph.packages.push(record.identity.clone());
             }
             record.identity
+        } else if crate::language::is_markdown(&path) {
+            markdown::package(&mut engine)
         } else if crate::language::is_jvm_path(&path) {
             let catalog = java_catalog.as_ref().expect("Java source catalog");
             let package = catalog.owner(&path).clone();

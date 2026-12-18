@@ -1,5 +1,12 @@
 # Release Notes
 
+## 0.1.49 · 2026-12-18
+
+- Analyze Markdown from the project tree or editor tab. Follow outgoing links and backlinks to their source passages, including relative links, reference links and wiki links.
+- Read YAML titles, dates, aliases and tags. Connect notes through shared tags and resolve unique wiki aliases within a batch.
+- Browse an offline daily history calendar with source links and optional AI research. Jump to English or Rust lessons by stage.
+- Renamed the reading and history tabs to 材料阅读 and 史海拾贝 while keeping existing progress, bookmarks and reflections. Added a guide to using Document Vault and Markdown Exporter with Atlas.
+
 ## 0.1.48 · 2026-12-18
 
 - Open plain text from the project tree with Atlas: Read. Detect GBK, GB18030, Big5 and common Unicode encodings, or choose one manually. PDFs, Office files and ebooks open through the host viewer.

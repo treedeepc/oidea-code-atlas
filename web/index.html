@@ -51,8 +51,8 @@
             <span id="reading-label">阅读与学习</span>
           </button>
           <div id="reading-choices" aria-label="阅读与学习" role="group" hidden>
-            <button data-tab="novel">小说阅读</button>
-            <button data-tab="history">人类历史</button>
+            <button data-tab="novel">材料阅读</button>
+            <button data-tab="history">史海拾贝</button>
             <button data-tab="study">语言学习</button>
           </div>
         </div>
@@ -74,9 +74,9 @@
     <div id="analysis-budget-pending" class="analysis-budget-pending" role="status" hidden><span id="analysis-budget-pending-message"></span><button id="analysis-budget-review" class="text-button" type="button">查看预算差异</button></div>
 
     <main class="workspace">
-      <section id="novel-panel" class="page-panel" aria-label="小说阅读" hidden>
+      <section id="novel-panel" class="page-panel" aria-label="材料阅读" hidden>
         <div id="novel-import">
-          <h2>小说阅读</h2>
+          <h2>材料阅读</h2>
           <div class="novel-bar">
             <input id="novel-topic" maxlength="90" placeholder="输入公开书名或主题" aria-label="联网学习主题">
             <button id="novel-lookup" class="button">联网查资料</button>
@@ -84,7 +84,7 @@
           <p>只检索公开主题，结果会自动分析并保存。联网能力取决于当前模型服务，可能产生费用。</p>
           <p>打开 TXT、Markdown 或 JSON 文件，或粘贴正文。按“第一章”“Chapter 1”或 Markdown 标题分章。</p>
           <p>JSON 格式示例 [{"title":"标题","text":"正文"}]</p>
-          <textarea id="novel-text" aria-label="小说正文" placeholder="在这里粘贴小说正文…" rows="10"></textarea>
+          <textarea id="novel-text" aria-label="材料正文" placeholder="在这里粘贴材料正文…" rows="10"></textarea>
           <div class="novel-bar">
             <button class="button primary" id="novel-start">开始阅读</button>
             <button class="button" id="novel-open">打开文件</button>

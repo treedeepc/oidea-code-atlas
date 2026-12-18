@@ -5,7 +5,7 @@
 import { analysisArchiveBudget } from "./atlas-budgets.js";
 
 export const NODE_LABELS = {
-  project: "项目", package: "包", target: "目标", directory: "目录", module: "模块", file: "文件", configuration: "配置文件",
+  project: "项目", package: "包", target: "目标", directory: "目录", module: "模块", file: "文件", tag: "标签", configuration: "配置文件",
   struct: "结构体", enum: "枚举", trait: "Trait", impl: "实现", function: "函数",
   method: "方法", constructor: "构造器", field: "字段", property: "属性", object: "单例对象", record: "记录类", annotation: "注解",
   component: "组件", class: "类", interface: "接口", element: "元素", selector: "选择器",

@@ -27,6 +27,8 @@ mod zig;
 pub use partition::RelationPartition;
 #[cfg(test)]
 mod json_bytes_tests;
+mod frontmatter;
+pub(crate) mod markdown;
 mod rust;
 pub(crate) mod schedule;
 mod script;
@@ -46,7 +48,7 @@ use std::{
 
 const MAX_EXCERPT_BYTES: usize = 2048;
 const MAX_RELATION_EXCERPT_BYTES: usize = 256;
-const ANALYSIS_SEMANTICS: &str = "atlas-multilanguage-polyglot-v1";
+const ANALYSIS_SEMANTICS: &str = "atlas-multilanguage-markdown-v2";
 
 /// Source anchors identify both the configured limits and the analysis semantics.
 pub(crate) fn config_fingerprint(config: &AnalysisConfig) -> String {
@@ -579,6 +581,17 @@ fn analyze_inner_with_targets(
             engine.add_package(record);
         }
     }
+    let markdown_first = requested_focus.is_some_and(|f| {
+        engine
+            .files
+            .keys()
+            .any(|path| crate::language::is_markdown(path) && f.contains(path))
+    });
+    let mut md_protection = if markdown_first {
+        markdown::analyze(&mut engine, requested_focus)
+    } else {
+        script::ScriptAnalysis::default()
+    };
     let mut web_protection = script::ScriptAnalysis::default();
     let mut java_protection = script::ScriptAnalysis::default();
     let mut kotlin_protection = script::ScriptAnalysis::default();
@@ -629,6 +642,9 @@ fn analyze_inner_with_targets(
     if has_polyglot && !polyglot_first {
         polyglot_protection = analyze_polyglot_sources(&mut engine, requested_focus)
             .map_err(|error| budget_failure(error, &engine.graph.coverage))?;
+    }
+    if !markdown_first {
+        md_protection = markdown::analyze(&mut engine, requested_focus);
     }
     let jvm_protection = jvm::resolve(&mut engine, requested_focus);
     // 代码阅读优先：结构与源码调用先获得预算，Cargo 声明/锁依赖最后补入。
@@ -706,6 +722,7 @@ fn analyze_inner_with_targets(
     let mut protected_edges = focus
         .as_ref()
         .map_or_else(BTreeSet::new, |plan| plan.protected_edges.clone());
+    protected_nodes.extend(md_protection.protected_nodes);
     protected_nodes.extend(web_protection.protected_nodes);
     protected_edges.extend(web_protection.protected_edges);
     protected_nodes.extend(java_protection.protected_nodes);

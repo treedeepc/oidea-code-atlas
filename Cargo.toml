@@ -1,6 +1,6 @@
 [package]
 name = "openidea-plugin-treedeep-atlas"
-version = "0.1.48"
+version = "0.1.49"
 edition = "2024"
 publish = false
 
@@ -11,6 +11,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+pulldown-cmark = { version = "0.13.6", default-features = false }
+percent-encoding = "2.3.2"
 openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.60" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

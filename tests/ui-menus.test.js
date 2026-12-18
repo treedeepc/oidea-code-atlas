@@ -11,10 +11,10 @@ describe('Atlas 原生菜单贡献', () => {
   });
   test('新增语言在正文、项目树和标签页中具有完整入口', () => {
     const editor = menus.filter(menu => menu.menu === 'editor.context').map(menu => menu.when).join('||');
-    for (const language of ['python', 'go', 'php', 'csharp', 'c', 'cpp', 'dart', 'swift', 'elixir', 'haskell', 'scala', 'ruby', 'odin', 'zig', 'objc', 'objective-c', 'objective-cpp']) {
+    for (const language of ['markdown', 'python', 'go', 'php', 'csharp', 'c', 'cpp', 'dart', 'swift', 'elixir', 'haskell', 'scala', 'ruby', 'odin', 'zig', 'objc', 'objective-c', 'objective-cpp']) {
       expect(editor).toContain('editorLangId==' + language);
     }
-    const polyglot = ['.py', '.pyi', '.pyw', '.go', '.php', '.phtml', '.php3', '.php4', '.php5', '.php7', '.php8', '.cs', '.csx'];
+    const polyglot = ['.py', '.pyi', '.pyw', '.go', '.php', '.phtml', '.php3', '.php4', '.php5', '.php7', '.php8', '.cs', '.csx', '.md', '.MD', '.markdown', '.MARKDOWN'];
     const native = ['.c', '.h', '.C', '.cc', '.cpp', '.cxx', '.c++', '.cp', '.hh', '.hpp', '.hxx', '.h++', '.H', '.inl', '.ipp', '.tpp', '.m', '.mm'];
     const manifests = ['pyproject.toml', 'setup.cfg', 'requirements.txt', 'Pipfile',
       'go.mod', 'composer.json', 'CMakeLists.txt', 'meson.build', 'Makefile', 'makefile', 'vcpkg.json', 'conanfile.txt', 'Podfile', 'project.pbxproj',

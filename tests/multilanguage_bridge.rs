@@ -153,13 +153,15 @@ fn catalog_admits_all_supported_web_sources_without_parsing_and_excludes_depende
         "src/a.less",
         "src/a.styl",
         "src/a.stylus",
+        "src/readme.md",
+        "src/book.markdown",
     ];
     let files: Vec<_> = sources
         .iter()
         .map(|path| (*path, "not parsed during listing"))
         .chain([
             ("node_modules/dependency/index.ts", "excluded"),
-            ("src/readme.md", "unsupported"),
+            ("src/readme.md.oivault", "encrypted"),
         ])
         .collect();
     let (host, _, state) = setup(&files);
@@ -175,7 +177,7 @@ fn catalog_admits_all_supported_web_sources_without_parsing_and_excludes_depende
     );
     assert_eq!(state["graph"]["coverage"]["filesAnalyzed"], 0);
     assert!(!state.to_string().contains("node_modules/dependency"));
-    assert!(!state.to_string().contains("src/readme.md"));
+    assert!(!state.to_string().contains("src/readme.md.oivault"));
     assert!(host.tasks().is_empty());
     assert!(host.requests().is_empty());
 }
@@ -682,4 +684,81 @@ fn imported_neighbor_uses_its_own_package_and_nearest_alias_configuration() {
                 && edge["from"] == entry["id"]
                 && edge["to"] == helper["id"])
     );
+}
+
+#[test]
+fn vault_notes_follow_real_links_with_bidirectional_evidence() {
+    let (host, mut plugin, catalog) = setup(&[
+        (
+            "首页.md",
+            "# 我的文档库\n[笔记](笔记/第一篇笔记.md#摘要) · [[日记/索引|日志]]\n[附件][a]\n\n[a]: 附件/说明%20A.markdown\n\n`[代码](忽略.md)`\n```\n[[忽略]]\n```\n[外站](https://example.org/忽略.md)\n[越界](../忽略.md)\n[[重名]]\n[锁定](密文.md.oivault)",
+        ),
+        ("笔记/第一篇笔记.md", "## 摘要\n[返回首页](../首页.md)"),
+        ("日记/索引.md", "[[第一篇笔记#摘要]]"),
+        ("附件/说明 A.markdown", "附件"),
+        ("甲/重名.md", "a"),
+        ("乙/重名.md", "b"),
+        ("忽略.md", "not linked"),
+        ("密文.md.oivault", "never read"),
+    ]);
+    let state = analyze(&mut plugin, &host, &catalog, "首页.md");
+    let paths = source_paths(&state);
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    let edges: Vec<_> = state["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "references")
+        .collect();
+    let home = file_id(&state, "首页.md");
+    let note = file_id(&state, "笔记/第一篇笔记.md");
+    assert!(
+        edges.iter().any(|e| e["from"] == home
+            && e["to"] == note
+            && e["source"]["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("第一篇笔记.md#摘要")),
+        "{edges:?}"
+    );
+    assert!(edges.iter().any(|e| e["from"] == note && e["to"] == home));
+    assert_eq!(edges.len(), 5, "{edges:?}");
+    assert!(host.requests().is_empty());
+}
+
+#[test]
+fn vault_metadata_connects_shared_tags_and_unique_aliases() {
+    let (host, mut plugin, _) = setup(&[
+        (
+            "首页.md",
+            "---\ntags: [项目, 读书]\n---\n[[阅读记录]]\n[[歧义]]",
+        ),
+        (
+            "笔记/一.md",
+            "---\ntitle: 读书笔记\ndate: 2026-12-18\naliases: [阅读记录, 歧义]\ntags:\n  - 读书\n---\n正文",
+        ),
+        ("笔记/二.md", "---\naliases: [歧义]\n---\n正文"),
+    ]);
+    let started = request(&mut plugin, &host, "analyze-project", json!({}));
+    let state = finish(&mut plugin, &host, &started);
+    let notes = state["graph"]["nodes"].as_array().unwrap();
+    let tag = notes.iter().find(|n| n["name"] == "#读书").expect("tag");
+    let first = file_id(&state, "笔记/一.md");
+    let home = file_id(&state, "首页.md");
+    let summary = notes.iter().find(|n| n["id"] == first).unwrap()["summary"]
+        .as_str()
+        .unwrap();
+    assert!(summary.contains("2026-12-18") && summary.contains("读书笔记"));
+    let edges: Vec<_> = state["graph"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "references")
+        .collect();
+    assert_eq!(edges.iter().filter(|e| e["to"] == tag["id"]).count(), 2);
+    assert!(
+        edges.iter().any(|e| e["from"] == home && e["to"] == first),
+        "{edges:?}"
+    );
+    assert_eq!(edges.len(), 4);
 }

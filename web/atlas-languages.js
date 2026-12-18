@@ -2,7 +2,7 @@ import { descendants, indexGraph } from './atlas-core.js';
 
 // 语言由已发现的文件路径识别；目录清单与已载入源码分开计数，不推断解析成功。
 const extensions = new Map(Object.entries({
-  rs: 'Rust', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', groovy: 'Groovy', gvy: 'Groovy', gy: 'Groovy', gsh: 'Groovy', gradle: 'Groovy', ts: 'TypeScript', tsx: 'TypeScript', mts: 'TypeScript', cts: 'TypeScript',
+  md: 'Markdown', markdown: 'Markdown', rs: 'Rust', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', groovy: 'Groovy', gvy: 'Groovy', gy: 'Groovy', gsh: 'Groovy', gradle: 'Groovy', ts: 'TypeScript', tsx: 'TypeScript', mts: 'TypeScript', cts: 'TypeScript',
   js: 'JavaScript', jsx: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', py: 'Python', pyi: 'Python', pyw: 'Python', go: 'Go', c: 'C', h: 'C',
   cc: 'C++', cpp: 'C++', cxx: 'C++', 'c++': 'C++', cp: 'C++', hh: 'C++', hpp: 'C++', hxx: 'C++',
   'h++': 'C++', ipp: 'C++', inl: 'C++', tpp: 'C++', cs: 'C#', csx: 'C#', swift: 'Swift',

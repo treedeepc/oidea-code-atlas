@@ -6,6 +6,27 @@ Atlas provides a workspace for reading source code in OpenIDEA. It currently off
 
 Sass / SCSS, Less, and Stylus support file recognition, dependencies, source reading, and AI context. Atlas does not run preprocessors, expand mixins, or calculate the final CSS.
 
+## Using Document Vault, Code Atlas and Markdown Exporter together
+
+Open `首页.md` in **Document Vault** and link a note with `[First note](笔记/第一篇笔记.md)`. Right-click the home page or folder in the project tree and choose **Atlas: Analyze Current** to inspect links and backlinks. Open the note you want to share and use **Markdown Exporter** to create a PDF, PNG, editable Word document or offline HTML.
+
+Each plugin works independently. They share ordinary Markdown files in the project. Encrypted `.oivault` files are excluded from analysis and export.
+
+Place YAML metadata at the start of a Markdown file. Document Vault's tag editor also writes the `tags` field.
+
+```markdown
+---
+title: 所有权与借用
+date: 2026-12-18
+aliases: [借用笔记]
+tags: [Rust, 编程]
+---
+```
+
+Analyze the notes folder to see titles, dates, aliases and tags in document summaries. Shared tags connect related notes. Link to the example from another note with `[[借用笔记]]`. Title and alias matches must be unique in the same analysis batch. Use relative paths across batches. Simple values and lists are supported. Complex YAML fields are skipped.
+
+Browse all 366 dates offline in 史海拾贝 or request additional research. The calendar adapts [TodayInHistory](https://github.com/PrintNow/TodayInHistory) and [Chinese Wikipedia contributors' date pages](https://zh.wikipedia.org/wiki/历史上的今天) with selections, abridgments and corrections under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Follow each day's source link to check details. The course list opens English and Rust lessons by stage.
+
 ## Reading and study
 
 Choose a reading mode from the toolbar or use Atlas: Read in the project tree. Atlas detects plain-text encodings and hands complex documents to the host viewer. Import TXT, Markdown or JSON files, or bring Rust source files into the Rust course.

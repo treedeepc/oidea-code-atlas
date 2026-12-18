@@ -1307,3 +1307,30 @@ dialog.reading-fullside { padding: 0; overflow: hidden; }
 .reading-marks p.mark-status[data-kind="ok"] { color: var(--accent); font-weight: 600; }
 .reading-marks p.mark-status[data-kind="error"] { color: var(--danger); }
 .reading-mark-list .mark-current { background: var(--subtle-fill); border-left: 3px solid var(--accent); padding-left: 6px; }
+
+/* Course navigation and the local calendar share the reader's theme. */
+.course-catalog, .history-today { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 14px; margin: 0 0 16px; }
+.course-catalog > summary { font-size: 15px; font-weight: 600; color: var(--fg); cursor: pointer; }
+.course-catalog > summary::marker { color: var(--accent); }
+.course-tabs, .today-heading, .today-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.course-tabs { margin: 14px 0; }
+.course-tabs button { flex: 1; }
+.course-tabs button[aria-pressed=true] { background: var(--subtle-fill); border-color: var(--accent); color: var(--accent); }
+.course-stages { max-height: 50vh; overflow-y: auto; }
+.course-stages summary { color: var(--fg); font-weight: 600; padding: 10px 0; line-height: 1.5; cursor: pointer; }
+.course-stages details + details { border-top: 1px solid var(--border); }
+.course-stages .button { width: 100%; display: flex; gap: 10px; height: auto; line-height: 1.55; padding: 7px; background: transparent; border-color: transparent; color: var(--fg); justify-content: start; white-space: normal; text-align: left; }
+.course-stages .button:hover { background: var(--hover); }
+.course-stages span { font-variant-numeric: tabular-nums; color: var(--muted); }
+@container (min-width: 860px) {
+  #study-import { position: relative; width: min(660px,65%); margin-left: max(32%,calc(50% - 245px)); }
+  #study-import .course-catalog { position: absolute; top: 20px; right: calc(100% + 12px); width: clamp(240px,28cqw,320px); }
+  .course-stages { max-height: 66vh; }
+}
+.today-heading,.today-footer { justify-content: space-between; }
+.today-heading strong { font-size: 15px; }
+.today-heading .button { min-height: 26px; padding: 3px 7px; }
+.today-entries { list-style: none; padding: 0; margin: 12px 0; }
+.today-entries li { display: grid; grid-template-columns: 78px minmax(0,1fr); gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); line-height: 1.6; }
+.today-entries time { color: var(--accent); font-variant-numeric: tabular-nums; }
+.today-footer .reading-link { border: none; padding: 0; background: transparent; color: var(--accent); }
